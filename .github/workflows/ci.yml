@@ -1,0 +1,54 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+jobs:
+  frontend-and-secrets:
+    name: Frontend Build & Secret Guardrail
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+          cache: npm
+
+      - run: npm ci
+      - run: npm run build
+      - run: npm run test:secrets
+      - run: npm run check:secrets
+
+  rust-tests:
+    name: Rust Tests (Vulkan + sherpa-onnx)
+    runs-on: windows-latest
+    env:
+      CARGO_TERM_COLOR: always
+      CARGO_TARGET_DIR: D:/t/kotha
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - name: Install Vulkan SDK
+        uses: humbletim/setup-vulkan-sdk@v1.2.0
+        with:
+          vulkan-version: 1.4.304.0
+          vulkan-components: Vulkan-Headers,Vulkan-Loader,shaderc
+
+      - name: Run cargo test with portable Vulkan build env
+        shell: pwsh
+        run: |
+          $env:CMAKE_TOOLCHAIN_FILE = ((Resolve-Path "scripts/vulkan-toolchain.cmake").Path -replace '\\', '/')
+          if (Test-Path "C:\Program Files\LLVM\bin") { $env:LIBCLANG_PATH = "C:\Program Files\LLVM\bin" }
+          Push-Location src-tauri
+          cargo test
+          Pop-Location

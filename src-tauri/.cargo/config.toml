@@ -1,6 +1,0 @@
-[build]
-# Keep nested CMake / MSBuild ggml-vulkan paths under Windows 260-char MAX_PATH (avoids FTK1011).
-target-dir = "C:/t/kotha"
-
-[env]
-CMAKE_TOOLCHAIN_FILE = "C:/Users/princ/Documents/whisper-suite-rust/scripts/vulkan-toolchain.cmake"
