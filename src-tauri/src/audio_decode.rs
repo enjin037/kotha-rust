@@ -65,7 +65,8 @@ fn decode_with_symphonia(path: &Path) -> Result<Vec<f32>, String> {
         .make(&track.codec_params, &DecoderOptions::default())
         .map_err(|err| format!("Failed to initialize audio decoder: {err}"))?;
 
-    let mut out_16k: Vec<f32> = Vec::new();
+    let mut mono_native: Vec<f32> = Vec::new();
+    let mut detected_rate: Option<u32> = None;
     let mut sample_buf: Option<SampleBuffer<f32>> = None;
 
     loop {
@@ -95,23 +96,33 @@ fn decode_with_symphonia(path: &Path) -> Result<Vec<f32>, String> {
 
         let spec = *decoded.spec();
         let channels = spec.channels.count();
-        let src_rate = spec.rate;
+        detected_rate.get_or_insert(spec.rate);
 
         let buf = sample_buf.get_or_insert_with(|| {
             SampleBuffer::<f32>::new(decoded.capacity() as u64, spec)
         });
         buf.copy_interleaved_ref(decoded);
 
-        let chunk = downmix_and_resample_to_mono(
+        // Downmix to mono at native rate first, then resample the contiguous stream once
+        // to eliminate cumulative per-packet rounding drift over 3-hour meetings.
+        let mono_chunk = downmix_and_resample_to_mono(
             buf.samples(),
             channels,
-            src_rate,
-            TARGET_SAMPLE_RATE,
+            spec.rate,
+            spec.rate,
         );
-        out_16k.extend_from_slice(&chunk);
+        mono_native.extend_from_slice(&mono_chunk);
     }
 
-    Ok(out_16k)
+    let Some(src_rate) = detected_rate else {
+        return Ok(Vec::new());
+    };
+    Ok(downmix_and_resample_to_mono(
+        &mono_native,
+        1,
+        src_rate,
+        TARGET_SAMPLE_RATE,
+    ))
 }
 
 fn decode_with_ffmpeg(path: &Path) -> Result<Vec<f32>, String> {

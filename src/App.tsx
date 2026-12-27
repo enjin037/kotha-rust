@@ -149,7 +149,7 @@ export default function App() {
           <div className="brand-mark">ক</div>
           <div>
             <h1>Kotha</h1>
-            <span className="brand-sub">কথা · v0.4</span>
+            <span className="brand-sub">কথা · v0.1.0</span>
           </div>
         </div>
 

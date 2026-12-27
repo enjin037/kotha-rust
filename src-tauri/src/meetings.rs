@@ -356,11 +356,6 @@ async fn transcribe_meeting_cloud(
     let upload_json: Value = serde_json::from_str(&upload_text)
         .map_err(|err| format!("Invalid Files API JSON: {err}"))?;
     let file_obj = upload_json.get("file").unwrap_or(&upload_json);
-    let file_uri = file_obj
-        .get("uri")
-        .and_then(|v| v.as_str())
-        .ok_or_else(|| "Files API response missing file.uri.".to_string())?
-        .to_string();
     let file_name = file_obj
         .get("name")
         .and_then(|v| v.as_str())
@@ -368,6 +363,12 @@ async fn transcribe_meeting_cloud(
 
     // Run transcription and ALWAYS delete the uploaded file afterward (try/finally guarantee).
     let outcome = async {
+        let file_uri = file_obj
+            .get("uri")
+            .and_then(|v| v.as_str())
+            .ok_or_else(|| "Files API response missing file.uri.".to_string())?
+            .to_string();
+
         emit_progress(
             app,
             "transcribing",
@@ -375,14 +376,22 @@ async fn transcribe_meeting_cloud(
             Some(25),
         );
 
-        let mut transcription_cfg = json!({ "mode": "smart" });
-        if diarize {
-            transcription_cfg["diarization_mode"] = json!("speaker");
-        }
-        if !custom_vocabulary.is_empty() {
-            let capped: Vec<&String> = custom_vocabulary.iter().take(1000).collect();
-            transcription_cfg["custom_vocabulary"] = json!(capped);
-        }
+        let transcription_cfg = if diarize {
+            // Verbatim mode is required for speaker diarization (and does not accept custom_vocabulary).
+            json!({
+                "mode": {
+                    "type": "verbatim",
+                    "diarization_mode": "speaker"
+                }
+            })
+        } else {
+            let mut cfg = json!({ "mode": "smart" });
+            if !custom_vocabulary.is_empty() {
+                let capped: Vec<&String> = custom_vocabulary.iter().take(1000).collect();
+                cfg["custom_vocabulary"] = json!(capped);
+            }
+            cfg
+        };
 
         let create_payload = json!({
             "model": DEFAULT_UNARY_MODEL,
@@ -461,18 +470,41 @@ async fn transcribe_meeting_cloud(
             tokio::time::sleep(Duration::from_secs(5)).await;
 
             let poll_url = format!("{INTERACTIONS_URL}/{interaction_id}");
-            let poll_resp = client
-                .get(&poll_url)
-                .header("x-goog-api-key", api_key)
-                .send()
-                .await
-                .map_err(|err| format!("Polling interaction failed: {err}"))?;
-            let poll_text = poll_resp
-                .text()
-                .await
-                .map_err(|err| format!("Failed reading poll response: {err}"))?;
-            interaction = serde_json::from_str(&poll_text)
-                .map_err(|err| format!("Invalid poll JSON: {err}"))?;
+            let mut consecutive_poll_errors = 0u32;
+            loop {
+                match client
+                    .get(&poll_url)
+                    .header("x-goog-api-key", api_key)
+                    .send()
+                    .await
+                {
+                    Ok(poll_resp) if poll_resp.status().is_success() => {
+                        let poll_text = poll_resp
+                            .text()
+                            .await
+                            .map_err(|err| format!("Failed reading poll response: {err}"))?;
+                        interaction = serde_json::from_str(&poll_text)
+                            .map_err(|err| format!("Invalid poll JSON: {err}"))?;
+                        break;
+                    }
+                    Ok(poll_resp) => {
+                        consecutive_poll_errors += 1;
+                        let st = poll_resp.status();
+                        if consecutive_poll_errors >= 5 || !st.is_server_error() {
+                            let body = poll_resp.text().await.unwrap_or_default();
+                            return Err(format!("Cloud poll HTTP {st}: {body}"));
+                        }
+                        tokio::time::sleep(Duration::from_secs(5)).await;
+                    }
+                    Err(err) => {
+                        consecutive_poll_errors += 1;
+                        if consecutive_poll_errors >= 5 {
+                            return Err(format!("Polling interaction failed after retries: {err}"));
+                        }
+                        tokio::time::sleep(Duration::from_secs(5)).await;
+                    }
+                }
+            }
         }
     }
     .await;
@@ -514,6 +546,7 @@ async fn polish_markdown_with_gemini(
 
     let total = chunks.len();
     let mut polished = Vec::with_capacity(total);
+    let mut succeeded_chunks: usize = 0;
 
     for (idx, chunk) in chunks.iter().enumerate() {
         let pct = (((idx + 1) * 100) / total) as u8;
@@ -544,6 +577,7 @@ async fn polish_markdown_with_gemini(
                         if out.is_empty() {
                             chunk.clone()
                         } else {
+                            succeeded_chunks += 1;
                             out
                         }
                     } else {
@@ -557,6 +591,10 @@ async fn polish_markdown_with_gemini(
         };
 
         polished.push(cleaned);
+    }
+
+    if succeeded_chunks == 0 {
+        return Err("Transcript polish failed on every chunk (gemini-helium unreachable or returned an error). Raw .md transcript was still saved.".to_string());
     }
 
     Ok(format!("{prefix}{}\n", polished.join("\n\n")))

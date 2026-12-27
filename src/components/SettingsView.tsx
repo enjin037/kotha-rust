@@ -130,13 +130,23 @@ export function SettingsView({
     }
   }
 
+  async function selectLocalModel(modelId: string) {
+    setLocalModelId(modelId);
+    try {
+      await onSaveSettings({ ...settings, localModelId: modelId });
+    } catch (err) {
+      setError(String(err));
+    }
+  }
+
   async function triggerDownload(modelId: string) {
     setError(null);
     setFeedback(null);
     try {
       await onDownloadModel(modelId);
       setLocalModelId(modelId);
-      setFeedback(`Model '${modelId}' downloaded and ready for offline Vulkan GPU dictation.`);
+      await onSaveSettings({ ...settings, localModelId: modelId });
+      setFeedback(`Model '${modelId}' downloaded and selected for offline Vulkan GPU dictation.`);
     } catch (err) {
       setError(String(err));
     }
@@ -244,7 +254,7 @@ export function SettingsView({
                     name="localModel"
                     value={m.id}
                     checked={isSelected}
-                    onChange={() => setLocalModelId(m.id)}
+                    onChange={() => selectLocalModel(m.id)}
                   />
                   <div>
                     <div className="model-title">

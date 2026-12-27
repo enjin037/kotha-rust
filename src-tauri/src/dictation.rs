@@ -268,6 +268,7 @@ fn stop_dictation(app: &AppHandle) -> DictationStatus {
         }
 
         // 4. Tier 2: Unary `gemini-transcribe-1` fallback (when Cloud/Auto with API key)
+        let mut cloud_confirmed_silence = false;
         if final_text.is_empty() && session.settings.mode != TranscriptionMode::Local {
             if let Some(api_key) = &session.api_key {
                 if !errors.is_empty() {
@@ -289,7 +290,10 @@ fn stop_dictation(app: &AppHandle) -> DictationStatus {
                         backend_used = DEFAULT_UNARY_MODEL.to_string();
                     }
                     Ok(_) => {
-                        // Silence/blank audio
+                        // Cloud succeeded cleanly with empty output (silence / accidental tap);
+                        // do not wake the local dGPU worker unnecessarily.
+                        cloud_confirmed_silence = true;
+                        errors.clear();
                     }
                     Err(unary_err) => {
                         errors.push(format!("Unary: {unary_err}"));
@@ -298,9 +302,10 @@ fn stop_dictation(app: &AppHandle) -> DictationStatus {
             }
         }
 
-        // 5. Tier 3: Isolated local `whisper-rs` Vulkan GPU worker (Local mode, or Auto fallback)
+        // 5. Tier 3: Isolated local `whisper-rs` Vulkan GPU worker (Local mode, or Auto fallback on real cloud error/no key)
         let allow_local = session.settings.mode == TranscriptionMode::Local
             || (session.settings.mode == TranscriptionMode::Auto
+                && !cloud_confirmed_silence
                 && (session.api_key.is_none() || !errors.is_empty()));
 
         if final_text.is_empty() && allow_local {
