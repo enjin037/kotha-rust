@@ -1,0 +1,237 @@
+//! Isolated Vulkan GPU / CPU Whisper inference worker for Kotha.
+//!
+//! Running `whisper-rs` inside a dedicated child process allows the parent tray
+//! app to release 100% of GPU VRAM on idle (terminating this process so Optimus
+//! laptops such as Zephyrus G14 enter true D3cold dGPU sleep).
+
+use base64::engine::general_purpose::STANDARD as BASE64;
+use base64::Engine;
+use serde::{Deserialize, Serialize};
+use std::io::{self, BufRead, Write};
+use std::time::Instant;
+use whisper_rs::{FullParams, SamplingStrategy, WhisperContext, WhisperContextParameters};
+
+#[derive(Debug, Deserialize)]
+#[serde(tag = "cmd", rename_all = "lowercase")]
+enum WorkerCommand {
+    Transcribe {
+        #[serde(rename = "audioB64")]
+        audio_b64: String,
+        #[serde(default)]
+        language: Option<String>,
+        #[serde(default, rename = "initialPrompt")]
+        initial_prompt: Option<String>,
+    },
+    Shutdown,
+}
+
+#[derive(Debug, Serialize)]
+#[serde(tag = "event", rename_all = "lowercase")]
+enum WorkerEvent {
+    Ready {
+        device: String,
+        #[serde(rename = "loadSeconds")]
+        load_seconds: f64,
+        #[serde(rename = "fallbackReason")]
+        fallback_reason: Option<String>,
+    },
+    Result {
+        text: String,
+        #[serde(rename = "elapsedMs")]
+        elapsed_ms: u64,
+    },
+    Error {
+        error: String,
+    },
+    Bye,
+}
+
+fn emit(event: &WorkerEvent) {
+    if let Ok(line) = serde_json::to_string(event) {
+        let mut stdout = io::stdout().lock();
+        let _ = writeln!(stdout, "{line}");
+        let _ = stdout.flush();
+    }
+}
+
+fn decode_f32_le(audio_b64: &str) -> Result<Vec<f32>, String> {
+    let bytes = BASE64
+        .decode(audio_b64)
+        .map_err(|err| format!("Invalid base64 audio payload: {err}"))?;
+    if bytes.len() % 4 != 0 {
+        return Err(format!(
+            "Audio byte length ({}) is not a multiple of 4 (f32).",
+            bytes.len()
+        ));
+    }
+    let mut samples = Vec::with_capacity(bytes.len() / 4);
+    for chunk in bytes.chunks_exact(4) {
+        samples.push(f32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]));
+    }
+    Ok(samples)
+}
+
+fn load_context(
+    model_path: &str,
+    cpu_only: bool,
+) -> Result<(WhisperContext, String, Option<String>), String> {
+    if !cpu_only {
+        let mut gpu_params = WhisperContextParameters::default();
+        gpu_params.use_gpu(true);
+        match WhisperContext::new_with_params(model_path, gpu_params) {
+            Ok(ctx) => return Ok((ctx, "vulkan".to_string(), None)),
+            Err(gpu_err) => {
+                let mut cpu_params = WhisperContextParameters::default();
+                cpu_params.use_gpu(false);
+                let ctx = WhisperContext::new_with_params(model_path, cpu_params).map_err(
+                    |cpu_err| {
+                        format!(
+                            "Failed to load Whisper model on Vulkan ({gpu_err}) and CPU ({cpu_err})"
+                        )
+                    },
+                )?;
+                return Ok((ctx, "cpu".to_string(), Some(gpu_err.to_string())));
+            }
+        }
+    }
+
+    let mut cpu_params = WhisperContextParameters::default();
+    cpu_params.use_gpu(false);
+    let ctx = WhisperContext::new_with_params(model_path, cpu_params)
+        .map_err(|err| format!("Failed to load Whisper model on CPU: {err}"))?;
+    Ok((ctx, "cpu".to_string(), None))
+}
+
+fn transcribe(
+    ctx: &WhisperContext,
+    samples: &[f32],
+    language: Option<&str>,
+    initial_prompt: Option<&str>,
+) -> Result<String, String> {
+    let mut state = ctx
+        .create_state()
+        .map_err(|err| format!("Failed to create whisper state: {err}"))?;
+
+    let mut params = FullParams::new(SamplingStrategy::Greedy { best_of: 1 });
+    // Explicitly transcribe (never translate) so code-switched Bengali + English is preserved.
+    params.set_translate(false);
+    params.set_language(language);
+    params.set_no_context(true);
+    params.set_print_special(false);
+    params.set_print_progress(false);
+    params.set_print_realtime(false);
+    params.set_print_timestamps(false);
+
+    if let Some(prompt) = initial_prompt {
+        if !prompt.trim().is_empty() {
+            params.set_initial_prompt(prompt);
+        }
+    }
+
+    state
+        .full(params, samples)
+        .map_err(|err| format!("Whisper inference failed: {err}"))?;
+
+    let num_segments = state.full_n_segments();
+    let mut parts = Vec::new();
+    for i in 0..num_segments {
+        if let Some(seg) = state.get_segment(i) {
+            if let Ok(text) = seg.to_str_lossy() {
+                let trimmed = text.trim();
+                if !trimmed.is_empty() {
+                    parts.push(trimmed.to_string());
+                }
+            }
+        }
+    }
+
+    Ok(parts.join(" ").trim().to_string())
+}
+
+fn main() {
+    let mut args = std::env::args().skip(1);
+    let mut model_path: Option<String> = None;
+    let mut cpu_only = false;
+
+    while let Some(arg) = args.next() {
+        match arg.as_str() {
+            "--model-path" => {
+                model_path = args.next();
+            }
+            "--cpu-only" => {
+                cpu_only = true;
+            }
+            _ => {}
+        }
+    }
+
+    let Some(model_path) = model_path else {
+        emit(&WorkerEvent::Error {
+            error: "Missing required --model-path argument.".to_string(),
+        });
+        std::process::exit(1);
+    };
+
+    let t0 = Instant::now();
+    let (ctx, device, fallback_reason) = match load_context(&model_path, cpu_only) {
+        Ok(loaded) => loaded,
+        Err(err) => {
+            emit(&WorkerEvent::Error { error: err });
+            std::process::exit(1);
+        }
+    };
+
+    emit(&WorkerEvent::Ready {
+        device,
+        load_seconds: (t0.elapsed().as_secs_f64() * 100.0).round() / 100.0,
+        fallback_reason,
+    });
+
+    let stdin = io::stdin();
+    for line_res in stdin.lock().lines() {
+        let Ok(line) = line_res else {
+            break;
+        };
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let cmd: WorkerCommand = match serde_json::from_str(trimmed) {
+            Ok(c) => c,
+            Err(err) => {
+                emit(&WorkerEvent::Error {
+                    error: format!("Invalid worker command JSON: {err}"),
+                });
+                continue;
+            }
+        };
+
+        match cmd {
+            WorkerCommand::Shutdown => {
+                emit(&WorkerEvent::Bye);
+                break;
+            }
+            WorkerCommand::Transcribe {
+                audio_b64,
+                language,
+                initial_prompt,
+            } => {
+                let t1 = Instant::now();
+                match decode_f32_le(&audio_b64).and_then(|samples| {
+                    transcribe(
+                        &ctx,
+                        &samples,
+                        language.as_deref(),
+                        initial_prompt.as_deref(),
+                    )
+                }) {
+                    Ok(text) => emit(&WorkerEvent::Result {
+                        text,
+                        elapsed_ms: t1.elapsed().as_millis() as u64,
+                    }),
+                    Err(err) => emit(&WorkerEvent::Error { error: err }),
+                }
+            }
+        }
+    }
+}

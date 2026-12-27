@@ -1,11 +1,14 @@
 use crate::audio::{encode_wav_pcm16_mono, AudioRecorder, TARGET_SAMPLE_RATE};
 use crate::gemini_live::{self, DEFAULT_LIVE_MODEL};
 use crate::gemini_unary::{self, DEFAULT_UNARY_MODEL};
+use crate::models;
 use crate::paste;
 use crate::secrets;
 use crate::settings::{self, AppSettings, TranscriptionMode};
 use crate::state::{DictationState, DictationStatus};
+use crate::whisper_worker::WhisperWorkerManager;
 use serde::Serialize;
+use std::path::PathBuf;
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 use tauri::{AppHandle, Emitter, Manager};
@@ -50,7 +53,8 @@ struct ActiveSession {
     pcm_tx: Option<UnboundedSender<Vec<u8>>>,
     live_task: Option<tauri::async_runtime::JoinHandle<Result<String, String>>>,
     settings: AppSettings,
-    api_key: String,
+    api_key: Option<String>,
+    local_model_path: Option<PathBuf>,
 }
 
 #[derive(Default)]
@@ -84,6 +88,11 @@ fn load_current_settings(app: &AppHandle) -> Result<AppSettings, String> {
     settings::load_settings(&config_dir)
 }
 
+fn resolve_local_model(app: &AppHandle, model_id: &str) -> Option<PathBuf> {
+    let data_dir = app.path().app_data_dir().ok()?;
+    models::resolve_model_path(&data_dir, model_id)
+}
+
 pub fn toggle_dictation(app: &AppHandle) -> DictationStatus {
     let current = app.state::<DictationState>().get();
     match current {
@@ -102,57 +111,83 @@ fn start_dictation(app: &AppHandle) -> DictationStatus {
         }
     };
 
-    if app_settings.mode == TranscriptionMode::Local {
-        emit_error(
-            app,
-            "Local offline Vulkan GPU worker arrives in Phase 3. Switch mode to Auto or Cloud in Settings to dictate now.",
-        );
-        return DictationStatus::Idle;
-    }
-
+    let local_model_path = resolve_local_model(app, &app_settings.local_model_id);
     let api_key = match secrets::get_gemini_api_key() {
-        Ok(Some(key)) => key,
-        Ok(None) => {
+        Ok(k) => k,
+        Err(err) => {
+            eprintln!("[Kotha Dictation] Credential Manager warning: {err}");
+            None
+        }
+    };
+
+    match app_settings.mode {
+        TranscriptionMode::Cloud if api_key.is_none() => {
             emit_error(
                 app,
-                "No Gemini API key configured. Open Settings and save your Gemini API key first.",
+                "Cloud mode requires a Gemini API key. Open Settings to save one.",
             );
             return DictationStatus::Idle;
         }
-        Err(err) => {
-            emit_error(app, err);
+        TranscriptionMode::Local if local_model_path.is_none() => {
+            emit_error(
+                app,
+                format!(
+                    "Local model '{}' is not downloaded yet. Open Settings → Local Models to download it.",
+                    app_settings.local_model_id
+                ),
+            );
             return DictationStatus::Idle;
         }
+        TranscriptionMode::Auto if api_key.is_none() && local_model_path.is_none() => {
+            emit_error(
+                app,
+                "Configure a Gemini API key or download a local Whisper model in Settings to start dictating.",
+            );
+            return DictationStatus::Idle;
+        }
+        _ => {}
+    }
+
+    let use_cloud = app_settings.mode != TranscriptionMode::Local && api_key.is_some();
+
+    let (pcm_tx, live_task) = if use_cloud {
+        let (tx, rx) = mpsc::unbounded_channel::<Vec<u8>>();
+        let app_for_interim = app.clone();
+        let key = api_key.clone().expect("checked above");
+        let task = tauri::async_runtime::spawn(gemini_live::run_live_session(
+            key,
+            app_settings.custom_vocabulary.clone(),
+            rx,
+            move |interim_text| {
+                let _ = app_for_interim.emit(
+                    EVENT_DICTATION_INTERIM,
+                    DictationInterimPayload { text: interim_text },
+                );
+            },
+        ));
+        (Some(tx), Some(task))
+    } else {
+        (None, None)
     };
 
-    let (pcm_tx, pcm_rx) = mpsc::unbounded_channel::<Vec<u8>>();
-    let recorder = match AudioRecorder::start(Some(pcm_tx.clone())) {
+    let recorder = match AudioRecorder::start(pcm_tx.clone()) {
         Ok(rec) => rec,
         Err(err) => {
+            if let Some(handle) = live_task {
+                handle.abort();
+            }
             emit_error(app, err);
             return DictationStatus::Idle;
         }
     };
-
-    let app_for_interim = app.clone();
-    let live_task = tauri::async_runtime::spawn(gemini_live::run_live_session(
-        api_key.clone(),
-        app_settings.custom_vocabulary.clone(),
-        pcm_rx,
-        move |interim_text| {
-            let _ = app_for_interim.emit(
-                EVENT_DICTATION_INTERIM,
-                DictationInterimPayload { text: interim_text },
-            );
-        },
-    ));
 
     let session = ActiveSession {
         recorder,
-        pcm_tx: Some(pcm_tx),
-        live_task: Some(live_task),
+        pcm_tx,
+        live_task,
         settings: app_settings,
         api_key,
+        local_model_path,
     };
 
     {
@@ -206,64 +241,104 @@ fn stop_dictation(app: &AppHandle) -> DictationStatus {
             return;
         }
 
-        // 3. Tier 1: Await streaming result from `gemini-transcribe-live-1`
         let mut final_text = String::new();
-        let mut backend_used = DEFAULT_LIVE_MODEL.to_string();
-        let mut live_error: Option<String> = None;
+        let mut backend_used = String::new();
+        let mut errors: Vec<String> = Vec::new();
 
+        // 3. Tier 1: Streaming `gemini-transcribe-live-1` (when Cloud/Auto with API key)
         if let Some(live_handle) = session.live_task.take() {
             match tokio::time::timeout(Duration::from_secs(6), live_handle).await {
                 Ok(Ok(Ok(text))) if !text.trim().is_empty() => {
                     final_text = text.trim().to_string();
+                    backend_used = DEFAULT_LIVE_MODEL.to_string();
                 }
                 Ok(Ok(Ok(_))) => {
-                    live_error = Some("Live WebSocket returned empty transcript".to_string());
+                    errors.push("Live WS returned empty transcript".to_string());
                 }
                 Ok(Ok(Err(err))) => {
-                    live_error = Some(err);
+                    errors.push(format!("Live WS: {err}"));
                 }
                 Ok(Err(join_err)) => {
-                    live_error = Some(format!("Live task panicked/cancelled: {join_err}"));
+                    errors.push(format!("Live WS task error: {join_err}"));
                 }
                 Err(_) => {
-                    live_error = Some("Live WebSocket finalize timed out".to_string());
+                    errors.push("Live WS finalize timed out".to_string());
                 }
             }
         }
 
-        // 4. Tier 2 fallback: Unary `gemini-transcribe-1` (20s timeout, store=false)
-        if final_text.is_empty() {
-            if let Some(reason) = &live_error {
-                eprintln!("[Kotha Dictation] Tier 1 Live fallback triggered: {reason}");
-            }
-            let wav_bytes = encode_wav_pcm16_mono(&recorded, TARGET_SAMPLE_RATE);
-            match gemini_unary::transcribe_wav_unary(
-                &session.api_key,
-                &wav_bytes,
-                &session.settings.custom_vocabulary,
-            )
-            .await
-            {
-                Ok(text) if !text.trim().is_empty() => {
-                    final_text = text.trim().to_string();
-                    backend_used = DEFAULT_UNARY_MODEL.to_string();
+        // 4. Tier 2: Unary `gemini-transcribe-1` fallback (when Cloud/Auto with API key)
+        if final_text.is_empty() && session.settings.mode != TranscriptionMode::Local {
+            if let Some(api_key) = &session.api_key {
+                if !errors.is_empty() {
+                    eprintln!(
+                        "[Kotha Dictation] Tier 1 fallback triggered: {}",
+                        errors.join("; ")
+                    );
                 }
-                Ok(_) => {
-                    // Blank/silence audio — nothing to paste
-                }
-                Err(unary_err) => {
-                    let combined = match live_error {
-                        Some(live_err) => {
-                            format!("Cloud dictation failed (Live: {live_err} | Unary: {unary_err})")
-                        }
-                        None => unary_err,
-                    };
-                    emit_error(&app_handle, combined);
+                let wav_bytes = encode_wav_pcm16_mono(&recorded, TARGET_SAMPLE_RATE);
+                match gemini_unary::transcribe_wav_unary(
+                    api_key,
+                    &wav_bytes,
+                    &session.settings.custom_vocabulary,
+                )
+                .await
+                {
+                    Ok(text) if !text.trim().is_empty() => {
+                        final_text = text.trim().to_string();
+                        backend_used = DEFAULT_UNARY_MODEL.to_string();
+                    }
+                    Ok(_) => {
+                        // Silence/blank audio
+                    }
+                    Err(unary_err) => {
+                        errors.push(format!("Unary: {unary_err}"));
+                    }
                 }
             }
         }
 
-        // 5. Deliver transcript via clipboard + Win32 modifier-safe Ctrl+V auto-paste
+        // 5. Tier 3: Isolated local `whisper-rs` Vulkan GPU worker (Local mode, or Auto fallback)
+        let allow_local = session.settings.mode == TranscriptionMode::Local
+            || (session.settings.mode == TranscriptionMode::Auto
+                && (session.api_key.is_none() || !errors.is_empty()));
+
+        if final_text.is_empty() && allow_local {
+            if let Some(model_path) = session.local_model_path.clone() {
+                let worker_mgr = app_handle.state::<WhisperWorkerManager>().inner().clone();
+                let audio_for_local = recorded.clone();
+                let prompt = if session.settings.custom_vocabulary.is_empty() {
+                    None
+                } else {
+                    Some(session.settings.custom_vocabulary.join(", "))
+                };
+
+                let local_res = tauri::async_runtime::spawn_blocking(move || {
+                    worker_mgr.transcribe(&model_path, &audio_for_local, prompt.as_deref())
+                })
+                .await;
+
+                match local_res {
+                    Ok(Ok((text, device))) if !text.trim().is_empty() => {
+                        final_text = text.trim().to_string();
+                        backend_used = format!("whisper-rs ({device})");
+                    }
+                    Ok(Ok(_)) => {
+                        // Silence/blank
+                    }
+                    Ok(Err(err)) => {
+                        errors.push(format!("Local worker: {err}"));
+                    }
+                    Err(join_err) => {
+                        errors.push(format!("Local worker join error: {join_err}"));
+                    }
+                }
+            } else if session.settings.mode == TranscriptionMode::Local {
+                errors.push("Selected local Whisper model is not downloaded.".to_string());
+            }
+        }
+
+        // 6. Deliver transcript or report errors
         if !final_text.is_empty() {
             let latency_ms = stop_started.elapsed().as_millis() as u64;
             let text_to_paste = final_text.clone();
@@ -287,6 +362,8 @@ fn stop_dictation(app: &AppHandle) -> DictationStatus {
                     latency_ms,
                 },
             );
+        } else if !errors.is_empty() {
+            emit_error(&app_handle, errors.join(" | "));
         }
 
         set_status_and_notify(&app_handle, DictationStatus::Idle);

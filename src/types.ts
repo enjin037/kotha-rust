@@ -8,6 +8,8 @@ export interface AppSettings {
   hotkey: string;
   autoPaste: boolean;
   restoreClipboard: boolean;
+  localModelId: string;
+  workerIdleUnloadSecs: number;
 }
 
 export interface DictationEventPayload {
@@ -26,4 +28,29 @@ export interface DictationCompletedPayload {
 
 export interface DictationErrorPayload {
   message: string;
+}
+
+export interface ModelCatalogEntry {
+  id: string;
+  name: string;
+  filename: string;
+  sizeLabel: string;
+  description: string;
+  downloadUrl: string | null;
+  recommended: boolean;
+  installed: boolean;
+  fileSizeBytes: number | null;
+}
+
+export interface ModelDownloadProgress {
+  modelId: string;
+  downloadedBytes: number;
+  totalBytes: number | null;
+  percent: number | null;
+}
+
+export interface WorkerStatusInfo {
+  running: boolean;
+  device: string | null;
+  modelPath: string | null;
 }

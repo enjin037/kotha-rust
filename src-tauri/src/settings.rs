@@ -1,3 +1,4 @@
+use crate::models::DEFAULT_LOCAL_MODEL_ID;
 use serde::{Deserialize, Serialize};
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -29,6 +30,10 @@ pub struct AppSettings {
     pub auto_paste: bool,
     #[serde(default = "default_true")]
     pub restore_clipboard: bool,
+    #[serde(default = "default_local_model_id")]
+    pub local_model_id: String,
+    #[serde(default = "default_idle_unload_secs")]
+    pub worker_idle_unload_secs: u64,
 }
 
 fn default_hotkey() -> String {
@@ -39,6 +44,14 @@ fn default_true() -> bool {
     true
 }
 
+fn default_local_model_id() -> String {
+    DEFAULT_LOCAL_MODEL_ID.to_string()
+}
+
+fn default_idle_unload_secs() -> u64 {
+    300
+}
+
 impl Default for AppSettings {
     fn default() -> Self {
         Self {
@@ -47,6 +60,8 @@ impl Default for AppSettings {
             hotkey: default_hotkey(),
             auto_paste: true,
             restore_clipboard: true,
+            local_model_id: default_local_model_id(),
+            worker_idle_unload_secs: default_idle_unload_secs(),
         }
     }
 }
@@ -61,6 +76,12 @@ impl AppSettings {
             .collect();
         if self.hotkey.trim().is_empty() {
             self.hotkey = default_hotkey();
+        }
+        if self.local_model_id.trim().is_empty() {
+            self.local_model_id = default_local_model_id();
+        }
+        if self.worker_idle_unload_secs < 30 {
+            self.worker_idle_unload_secs = 30;
         }
         self
     }
@@ -121,12 +142,15 @@ mod tests {
             hotkey: "Ctrl+Alt+Space".to_string(),
             auto_paste: true,
             restore_clipboard: false,
+            local_model_id: "large-v3-q5_0".to_string(),
+            worker_idle_unload_secs: 300,
         };
 
         let saved = save_settings(&dir, input).expect("save should succeed");
         assert_eq!(saved.custom_vocabulary, vec!["কথা", "বিএনপি", "Tauri"]);
         assert!(saved.auto_paste);
         assert!(!saved.restore_clipboard);
+        assert_eq!(saved.local_model_id, "large-v3-q5_0");
 
         let raw = fs::read_to_string(settings_path(&dir)).expect("file should exist");
         assert!(!raw.contains("apiKey"));

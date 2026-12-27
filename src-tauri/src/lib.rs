@@ -2,20 +2,27 @@ mod audio;
 mod dictation;
 mod gemini_live;
 mod gemini_unary;
+mod models;
 mod paste;
 mod secrets;
 mod settings;
 mod state;
+mod whisper_worker;
 
 use dictation::{DictationController, TRAY_ID};
+use models::ModelCatalogEntry;
 use settings::AppSettings;
 use state::{DictationState, DictationStatus};
+use std::time::Duration;
 use tauri::{
     menu::{Menu, MenuItem, PredefinedMenuItem},
     tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent},
-    AppHandle, Manager, State, WindowEvent,
+    AppHandle, Emitter, Manager, State, WindowEvent,
 };
 use tauri_plugin_global_shortcut::{Code, GlobalShortcutExt, Modifiers, Shortcut, ShortcutState};
+use whisper_worker::{WhisperWorkerManager, WorkerStatusInfo};
+
+const EVENT_MODEL_DOWNLOAD_PROGRESS: &str = "model-download-progress";
 
 fn toggle_main_window(app: &AppHandle) {
     if let Some(window) = app.get_webview_window("main") {
@@ -81,6 +88,72 @@ fn clear_api_key() -> Result<(), String> {
     secrets::clear_gemini_api_key()
 }
 
+#[tauri::command]
+fn list_models(app: AppHandle) -> Result<Vec<ModelCatalogEntry>, String> {
+    let data_dir = app
+        .path()
+        .app_data_dir()
+        .map_err(|err| format!("Failed to resolve app data dir: {err}"))?;
+    Ok(models::list_models(&data_dir))
+}
+
+#[tauri::command]
+async fn download_model(app: AppHandle, model_id: String) -> Result<Vec<ModelCatalogEntry>, String> {
+    let data_dir = app
+        .path()
+        .app_data_dir()
+        .map_err(|err| format!("Failed to resolve app data dir: {err}"))?;
+    let app_for_progress = app.clone();
+    models::download_model(&data_dir, &model_id, move |progress| {
+        let _ = app_for_progress.emit(EVENT_MODEL_DOWNLOAD_PROGRESS, progress);
+    })
+    .await?;
+    Ok(models::list_models(&data_dir))
+}
+
+#[tauri::command]
+fn delete_model(app: AppHandle, model_id: String) -> Result<Vec<ModelCatalogEntry>, String> {
+    let data_dir = app
+        .path()
+        .app_data_dir()
+        .map_err(|err| format!("Failed to resolve app data dir: {err}"))?;
+    models::delete_model(&data_dir, &model_id)?;
+    Ok(models::list_models(&data_dir))
+}
+
+#[tauri::command]
+fn get_worker_status(worker: State<'_, WhisperWorkerManager>) -> WorkerStatusInfo {
+    worker.status()
+}
+
+#[tauri::command]
+fn unload_local_worker(worker: State<'_, WhisperWorkerManager>) -> WorkerStatusInfo {
+    worker.unload();
+    worker.status()
+}
+
+fn spawn_worker_idle_watchdog(app: AppHandle) {
+    tauri::async_runtime::spawn(async move {
+        let mut interval = tokio::time::interval(Duration::from_secs(15));
+        loop {
+            interval.tick().await;
+            let idle_secs = app
+                .path()
+                .app_config_dir()
+                .ok()
+                .and_then(|dir| settings::load_settings(&dir).ok())
+                .map(|s| s.worker_idle_unload_secs)
+                .unwrap_or(300);
+
+            let worker = app.state::<WhisperWorkerManager>().inner().clone();
+            let _ = tauri::async_runtime::spawn_blocking(move || {
+                worker.unload_if_idle(Duration::from_secs(idle_secs));
+            })
+            .await;
+        }
+    });
+}
+
 fn setup_tray(app: &tauri::App) -> tauri::Result<()> {
     let show_item = MenuItem::with_id(app, "show_hide", "Show / Hide Kotha", true, None::<&str>)?;
     let toggle_item = MenuItem::with_id(
@@ -90,10 +163,20 @@ fn setup_tray(app: &tauri::App) -> tauri::Result<()> {
         true,
         None::<&str>,
     )?;
+    let unload_item = MenuItem::with_id(
+        app,
+        "unload_worker",
+        "Unload Local GPU Worker (0 MB VRAM)",
+        true,
+        None::<&str>,
+    )?;
     let separator = PredefinedMenuItem::separator(app)?;
     let quit_item = MenuItem::with_id(app, "quit", "Quit Kotha", true, None::<&str>)?;
 
-    let menu = Menu::with_items(app, &[&show_item, &toggle_item, &separator, &quit_item])?;
+    let menu = Menu::with_items(
+        app,
+        &[&show_item, &toggle_item, &unload_item, &separator, &quit_item],
+    )?;
 
     let mut builder = TrayIconBuilder::with_id(TRAY_ID)
         .menu(&menu)
@@ -104,7 +187,11 @@ fn setup_tray(app: &tauri::App) -> tauri::Result<()> {
             "toggle_dictation" => {
                 dictation::toggle_dictation(app);
             }
+            "unload_worker" => {
+                app.state::<WhisperWorkerManager>().unload();
+            }
             "quit" => {
+                app.state::<WhisperWorkerManager>().unload();
                 app.exit(0);
             }
             _ => {}
@@ -143,12 +230,14 @@ pub fn run() {
     tauri::Builder::default()
         .manage(DictationState::default())
         .manage(DictationController::default())
+        .manage(WhisperWorkerManager::new())
         .plugin(tauri_plugin_global_shortcut::Builder::new().build())
         .setup(|app| {
             setup_tray(app)?;
             if let Err(err) = setup_global_hotkey(app) {
                 eprintln!("Warning: could not register global shortcut Ctrl+Alt+Space: {err}");
             }
+            spawn_worker_idle_watchdog(app.handle().clone());
             Ok(())
         })
         .on_window_event(|window, event| {
@@ -165,6 +254,11 @@ pub fn run() {
             has_api_key,
             set_api_key,
             clear_api_key,
+            list_models,
+            download_model,
+            delete_model,
+            get_worker_status,
+            unload_local_worker,
         ])
         .run(tauri::generate_context!())
         .expect("error while running Kotha");
