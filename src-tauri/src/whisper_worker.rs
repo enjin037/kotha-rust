@@ -5,7 +5,7 @@ use std::io::{BufRead, BufReader, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 #[cfg(windows)]
 use std::os::windows::process::CommandExt;
@@ -21,6 +21,16 @@ pub struct WorkerStatusInfo {
     pub model_path: Option<String>,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TimedSegment {
+    pub start_sec: f64,
+    pub end_sec: f64,
+    pub text: String,
+    #[serde(default)]
+    pub speaker: Option<String>,
+}
+
 #[derive(Debug, Deserialize)]
 #[serde(tag = "event", rename_all = "lowercase")]
 enum WorkerEvent {
@@ -31,8 +41,16 @@ enum WorkerEvent {
         #[serde(rename = "fallbackReason")]
         fallback_reason: Option<String>,
     },
+    Progress {
+        percent: i32,
+    },
     Result {
         text: String,
+        #[serde(rename = "elapsedMs")]
+        elapsed_ms: u64,
+    },
+    Segments {
+        segments: Vec<TimedSegment>,
         #[serde(rename = "elapsedMs")]
         elapsed_ms: u64,
     },
@@ -92,6 +110,28 @@ fn encode_f32_le_b64(samples: &[f32]) -> String {
         bytes.extend_from_slice(&s.to_le_bytes());
     }
     BASE64.encode(&bytes)
+}
+
+fn write_temp_f32_file(samples: &[f32]) -> Result<PathBuf, String> {
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_err(|err| format!("Clock error: {err}"))?
+        .as_nanos();
+    let path = std::env::temp_dir().join(format!("kotha_meeting_{nanos}.f32"));
+    let mut file = std::fs::File::create(&path)
+        .map_err(|err| format!("Failed creating temp audio file {}: {err}", path.display()))?;
+    let mut chunk_bytes = Vec::with_capacity(65_536);
+    for chunk in samples.chunks(16_384) {
+        chunk_bytes.clear();
+        for &s in chunk {
+            chunk_bytes.extend_from_slice(&s.to_le_bytes());
+        }
+        file.write_all(&chunk_bytes)
+            .map_err(|err| format!("Failed writing temp audio file: {err}"))?;
+    }
+    file.flush()
+        .map_err(|err| format!("Failed flushing temp audio file: {err}"))?;
+    Ok(path)
 }
 
 impl WhisperWorkerManager {
@@ -225,16 +265,10 @@ impl WhisperWorkerManager {
         }
     }
 
-    /// Transcribe 16 kHz mono f32 audio using the isolated local Vulkan/CPU worker.
-    /// Returns `(text, active_device)`.
-    pub fn transcribe(
-        &self,
+    fn ensure_worker<'a>(
+        guard: &'a mut Option<RunningWorker>,
         model_path: &Path,
-        samples_16k: &[f32],
-        initial_prompt: Option<&str>,
-    ) -> Result<(String, String), String> {
-        let mut guard = self.inner.lock().expect("worker mutex poisoned");
-
+    ) -> Result<&'a mut RunningWorker, String> {
         let needs_restart = match guard.as_mut() {
             Some(w) => {
                 w.model_path != model_path || w.child.try_wait().ok().flatten().is_some()
@@ -250,7 +284,20 @@ impl WhisperWorkerManager {
             *guard = Some(fresh);
         }
 
-        let worker = guard.as_mut().expect("worker initialized");
+        Ok(guard.as_mut().expect("worker initialized"))
+    }
+
+    /// Transcribe short 16 kHz mono f32 audio (dictation) using the isolated local Vulkan/CPU worker.
+    /// Returns `(text, active_device)`.
+    pub fn transcribe(
+        &self,
+        model_path: &Path,
+        samples_16k: &[f32],
+        initial_prompt: Option<&str>,
+    ) -> Result<(String, String), String> {
+        let mut guard = self.inner.lock().expect("worker mutex poisoned");
+        let worker = Self::ensure_worker(&mut guard, model_path)?;
+
         let req = serde_json::json!({
             "cmd": "transcribe",
             "audioB64": encode_f32_le_b64(samples_16k),
@@ -302,6 +349,89 @@ impl WhisperWorkerManager {
                 _ => continue,
             }
         }
+    }
+
+    /// Transcribe a long-form meeting (up to 3+ hours) into timestamped segments,
+    /// streaming progress percentages via `on_progress`.
+    pub fn transcribe_meeting_segments<F>(
+        &self,
+        model_path: &Path,
+        samples_16k: &[f32],
+        initial_prompt: Option<&str>,
+        on_progress: F,
+    ) -> Result<(Vec<TimedSegment>, String), String>
+    where
+        F: Fn(u8),
+    {
+        let temp_path = write_temp_f32_file(samples_16k)?;
+        let result = (|| {
+            let mut guard = self.inner.lock().expect("worker mutex poisoned");
+            let worker = Self::ensure_worker(&mut guard, model_path)?;
+
+            let req = serde_json::json!({
+                "cmd": "transcribe_segments",
+                "audioPath": temp_path.display().to_string(),
+                "language": serde_json::Value::Null,
+                "initialPrompt": initial_prompt,
+            });
+
+            if let Err(err) = writeln!(worker.stdin, "{req}").and_then(|_| worker.stdin.flush()) {
+                if let Some(dead) = guard.take() {
+                    dead.shutdown();
+                }
+                return Err(format!("Failed sending meeting job to local worker: {err}"));
+            }
+
+            let mut line = String::new();
+            loop {
+                line.clear();
+                let read = worker
+                    .stdout
+                    .read_line(&mut line)
+                    .map_err(|err| format!("Failed reading worker output: {err}"))?;
+                if read == 0 {
+                    if let Some(dead) = guard.take() {
+                        dead.shutdown();
+                    }
+                    return Err("Whisper worker terminated unexpectedly during meeting transcription.".to_string());
+                }
+                let trimmed = line.trim();
+                if trimmed.is_empty() {
+                    continue;
+                }
+                match serde_json::from_str::<WorkerEvent>(trimmed) {
+                    Ok(WorkerEvent::Progress { percent }) => {
+                        on_progress(percent.clamp(0, 100) as u8);
+                    }
+                    Ok(WorkerEvent::Segments {
+                        segments,
+                        elapsed_ms,
+                    }) => {
+                        worker.last_used = Instant::now();
+                        let device = worker.device.clone();
+                        eprintln!(
+                            "[Kotha Worker] Transcribed {} meeting segments on {device} in {elapsed_ms}ms.",
+                            segments.len()
+                        );
+                        return Ok((segments, device));
+                    }
+                    Ok(WorkerEvent::Error { error }) => {
+                        worker.last_used = Instant::now();
+                        return Err(error);
+                    }
+                    Ok(WorkerEvent::Bye) => {
+                        if let Some(dead) = guard.take() {
+                            dead.shutdown();
+                        }
+                        return Err("Whisper worker shut down before returning segments.".to_string());
+                    }
+                    _ => continue,
+                }
+            }
+        })();
+
+        let _ = std::fs::remove_file(&temp_path);
+        result
     }
 }
 

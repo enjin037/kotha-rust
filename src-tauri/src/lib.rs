@@ -1,7 +1,10 @@
 mod audio;
+mod audio_decode;
+mod diarization;
 mod dictation;
 mod gemini_live;
 mod gemini_unary;
+mod meetings;
 mod models;
 mod paste;
 mod secrets;
@@ -9,8 +12,11 @@ mod settings;
 mod state;
 mod whisper_worker;
 
+use diarization::DiarizationStatus;
 use dictation::{DictationController, TRAY_ID};
+use meetings::{MeetingJobRequest, MeetingJobResult};
 use models::ModelCatalogEntry;
+use serde::Serialize;
 use settings::AppSettings;
 use state::{DictationState, DictationStatus};
 use std::time::Duration;
@@ -23,6 +29,14 @@ use tauri_plugin_global_shortcut::{Code, GlobalShortcutExt, Modifiers, Shortcut,
 use whisper_worker::{WhisperWorkerManager, WorkerStatusInfo};
 
 const EVENT_MODEL_DOWNLOAD_PROGRESS: &str = "model-download-progress";
+const EVENT_DIARIZATION_DOWNLOAD_PROGRESS: &str = "diarization-download-progress";
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct DiarizationDownloadPayload {
+    label: String,
+    percent: u8,
+}
 
 fn toggle_main_window(app: &AppHandle) {
     if let Some(window) = app.get_webview_window("main") {
@@ -132,6 +146,43 @@ fn unload_local_worker(worker: State<'_, WhisperWorkerManager>) -> WorkerStatusI
     worker.status()
 }
 
+#[tauri::command]
+fn get_diarization_status(app: AppHandle) -> Result<DiarizationStatus, String> {
+    let data_dir = app
+        .path()
+        .app_data_dir()
+        .map_err(|err| format!("Failed to resolve app data dir: {err}"))?;
+    Ok(diarization::diarization_status(&data_dir))
+}
+
+#[tauri::command]
+async fn download_diarization_models(app: AppHandle) -> Result<DiarizationStatus, String> {
+    let data_dir = app
+        .path()
+        .app_data_dir()
+        .map_err(|err| format!("Failed to resolve app data dir: {err}"))?;
+    let app_for_progress = app.clone();
+    diarization::download_diarization_models(&data_dir, move |label, percent| {
+        let _ = app_for_progress.emit(
+            EVENT_DIARIZATION_DOWNLOAD_PROGRESS,
+            DiarizationDownloadPayload {
+                label: label.to_string(),
+                percent,
+            },
+        );
+    })
+    .await?;
+    Ok(diarization::diarization_status(&data_dir))
+}
+
+#[tauri::command]
+async fn transcribe_meeting(
+    app: AppHandle,
+    request: MeetingJobRequest,
+) -> Result<MeetingJobResult, String> {
+    meetings::run_meeting_job(app, request).await
+}
+
 fn spawn_worker_idle_watchdog(app: AppHandle) {
     tauri::async_runtime::spawn(async move {
         let mut interval = tokio::time::interval(Duration::from_secs(15));
@@ -232,6 +283,7 @@ pub fn run() {
         .manage(DictationController::default())
         .manage(WhisperWorkerManager::new())
         .plugin(tauri_plugin_global_shortcut::Builder::new().build())
+        .plugin(tauri_plugin_dialog::init())
         .setup(|app| {
             setup_tray(app)?;
             if let Err(err) = setup_global_hotkey(app) {
@@ -259,6 +311,9 @@ pub fn run() {
             delete_model,
             get_worker_status,
             unload_local_worker,
+            get_diarization_status,
+            download_diarization_models,
+            transcribe_meeting,
         ])
         .run(tauri::generate_context!())
         .expect("error while running Kotha");

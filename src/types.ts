@@ -54,3 +54,29 @@ export interface WorkerStatusInfo {
   device: string | null;
   modelPath: string | null;
 }
+
+export interface DiarizationStatus {
+  installed: boolean;
+  sizeLabel: string;
+}
+
+export interface DiarizationDownloadPayload {
+  label: string;
+  percent: number;
+}
+
+export interface MeetingProgressEvent {
+  stage: string;
+  detail: string;
+  percent: number | null;
+}
+
+export interface MeetingJobResult {
+  outputPath: string;
+  polishedPath: string | null;
+  markdownPreview: string;
+  elapsedSec: number;
+  speakerCount: number;
+  segmentCount: number;
+  mode: string;
+}

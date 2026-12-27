@@ -7,12 +7,13 @@
 use base64::engine::general_purpose::STANDARD as BASE64;
 use base64::Engine;
 use serde::{Deserialize, Serialize};
+use std::fs;
 use std::io::{self, BufRead, Write};
 use std::time::Instant;
 use whisper_rs::{FullParams, SamplingStrategy, WhisperContext, WhisperContextParameters};
 
 #[derive(Debug, Deserialize)]
-#[serde(tag = "cmd", rename_all = "lowercase")]
+#[serde(tag = "cmd", rename_all = "snake_case")]
 enum WorkerCommand {
     Transcribe {
         #[serde(rename = "audioB64")]
@@ -22,7 +23,23 @@ enum WorkerCommand {
         #[serde(default, rename = "initialPrompt")]
         initial_prompt: Option<String>,
     },
+    TranscribeSegments {
+        #[serde(rename = "audioPath")]
+        audio_path: String,
+        #[serde(default)]
+        language: Option<String>,
+        #[serde(default, rename = "initialPrompt")]
+        initial_prompt: Option<String>,
+    },
     Shutdown,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct SegmentOut {
+    start_sec: f64,
+    end_sec: f64,
+    text: String,
 }
 
 #[derive(Debug, Serialize)]
@@ -35,8 +52,16 @@ enum WorkerEvent {
         #[serde(rename = "fallbackReason")]
         fallback_reason: Option<String>,
     },
+    Progress {
+        percent: i32,
+    },
     Result {
         text: String,
+        #[serde(rename = "elapsedMs")]
+        elapsed_ms: u64,
+    },
+    Segments {
+        segments: Vec<SegmentOut>,
         #[serde(rename = "elapsedMs")]
         elapsed_ms: u64,
     },
@@ -54,10 +79,7 @@ fn emit(event: &WorkerEvent) {
     }
 }
 
-fn decode_f32_le(audio_b64: &str) -> Result<Vec<f32>, String> {
-    let bytes = BASE64
-        .decode(audio_b64)
-        .map_err(|err| format!("Invalid base64 audio payload: {err}"))?;
+fn bytes_to_f32_le(bytes: &[u8]) -> Result<Vec<f32>, String> {
     if bytes.len() % 4 != 0 {
         return Err(format!(
             "Audio byte length ({}) is not a multiple of 4 (f32).",
@@ -69,6 +91,18 @@ fn decode_f32_le(audio_b64: &str) -> Result<Vec<f32>, String> {
         samples.push(f32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]));
     }
     Ok(samples)
+}
+
+fn decode_f32_le(audio_b64: &str) -> Result<Vec<f32>, String> {
+    let bytes = BASE64
+        .decode(audio_b64)
+        .map_err(|err| format!("Invalid base64 audio payload: {err}"))?;
+    bytes_to_f32_le(&bytes)
+}
+
+fn load_f32_file(path: &str) -> Result<Vec<f32>, String> {
+    let bytes = fs::read(path).map_err(|err| format!("Failed reading audio file {path}: {err}"))?;
+    bytes_to_f32_le(&bytes)
 }
 
 fn load_context(
@@ -102,12 +136,13 @@ fn load_context(
     Ok((ctx, "cpu".to_string(), None))
 }
 
-fn transcribe(
+fn transcribe_segments(
     ctx: &WhisperContext,
     samples: &[f32],
     language: Option<&str>,
     initial_prompt: Option<&str>,
-) -> Result<String, String> {
+    report_progress: bool,
+) -> Result<Vec<SegmentOut>, String> {
     let mut state = ctx
         .create_state()
         .map_err(|err| format!("Failed to create whisper state: {err}"))?;
@@ -128,24 +163,34 @@ fn transcribe(
         }
     }
 
+    if report_progress {
+        params.set_progress_callback_safe(|percent| {
+            emit(&WorkerEvent::Progress { percent });
+        });
+    }
+
     state
         .full(params, samples)
         .map_err(|err| format!("Whisper inference failed: {err}"))?;
 
     let num_segments = state.full_n_segments();
-    let mut parts = Vec::new();
+    let mut segments = Vec::new();
     for i in 0..num_segments {
         if let Some(seg) = state.get_segment(i) {
             if let Ok(text) = seg.to_str_lossy() {
                 let trimmed = text.trim();
                 if !trimmed.is_empty() {
-                    parts.push(trimmed.to_string());
+                    segments.push(SegmentOut {
+                        start_sec: (seg.start_timestamp() as f64) * 0.01,
+                        end_sec: (seg.end_timestamp() as f64) * 0.01,
+                        text: trimmed.to_string(),
+                    });
                 }
             }
         }
     }
 
-    Ok(parts.join(" ").trim().to_string())
+    Ok(segments)
 }
 
 fn main() {
@@ -218,15 +263,45 @@ fn main() {
             } => {
                 let t1 = Instant::now();
                 match decode_f32_le(&audio_b64).and_then(|samples| {
-                    transcribe(
+                    transcribe_segments(
                         &ctx,
                         &samples,
                         language.as_deref(),
                         initial_prompt.as_deref(),
+                        false,
                     )
                 }) {
-                    Ok(text) => emit(&WorkerEvent::Result {
-                        text,
+                    Ok(segs) => {
+                        let text = segs
+                            .into_iter()
+                            .map(|s| s.text)
+                            .collect::<Vec<_>>()
+                            .join(" ");
+                        emit(&WorkerEvent::Result {
+                            text,
+                            elapsed_ms: t1.elapsed().as_millis() as u64,
+                        });
+                    }
+                    Err(err) => emit(&WorkerEvent::Error { error: err }),
+                }
+            }
+            WorkerCommand::TranscribeSegments {
+                audio_path,
+                language,
+                initial_prompt,
+            } => {
+                let t1 = Instant::now();
+                match load_f32_file(&audio_path).and_then(|samples| {
+                    transcribe_segments(
+                        &ctx,
+                        &samples,
+                        language.as_deref(),
+                        initial_prompt.as_deref(),
+                        true,
+                    )
+                }) {
+                    Ok(segments) => emit(&WorkerEvent::Segments {
+                        segments,
                         elapsed_ms: t1.elapsed().as_millis() as u64,
                     }),
                     Err(err) => emit(&WorkerEvent::Error { error: err }),

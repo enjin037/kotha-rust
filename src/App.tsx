@@ -149,7 +149,7 @@ export default function App() {
           <div className="brand-mark">ক</div>
           <div>
             <h1>Kotha</h1>
-            <span className="brand-sub">কথা · v0.3</span>
+            <span className="brand-sub">কথা · v0.4</span>
           </div>
         </div>
 
@@ -214,7 +214,7 @@ export default function App() {
           />
         )}
 
-        {activeTab === "meetings" && <MeetingsView />}
+        {activeTab === "meetings" && <MeetingsView hasApiKey={hasApiKey} />}
 
         {activeTab === "settings" && (
           <SettingsView
