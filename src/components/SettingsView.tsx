@@ -27,7 +27,7 @@ const MODE_OPTIONS: Array<{
   {
     value: "local",
     title: "Local Offline (Vulkan GPU)",
-    description: "100% private local inference via whisper-rs in an isolated auto-sleep worker.",
+    description: "100% private local inference via whisper-rs in an isolated auto-sleep worker (Phase 3).",
   },
 ];
 
@@ -40,6 +40,8 @@ export function SettingsView({
 }: SettingsViewProps) {
   const [mode, setMode] = useState<TranscriptionMode>(settings.mode);
   const [vocabText, setVocabText] = useState<string>(settings.customVocabulary.join("\n"));
+  const [autoPaste, setAutoPaste] = useState<boolean>(settings.autoPaste);
+  const [restoreClipboard, setRestoreClipboard] = useState<boolean>(settings.restoreClipboard);
   const [apiKeyInput, setApiKeyInput] = useState<string>("");
   const [feedback, setFeedback] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
@@ -59,6 +61,8 @@ export function SettingsView({
         ...settings,
         mode,
         customVocabulary,
+        autoPaste,
+        restoreClipboard,
       });
       setFeedback("Preferences saved.");
     } catch (err) {
@@ -186,6 +190,26 @@ export function SettingsView({
             onChange={(e) => setVocabText(e.target.value)}
             placeholder={"কথা\nঢাকা\nTauri\nWhisper"}
           />
+        </div>
+
+        <div className="checkbox-group">
+          <label className="checkbox-row">
+            <input
+              type="checkbox"
+              checked={autoPaste}
+              onChange={(e) => setAutoPaste(e.target.checked)}
+            />
+            <span>Auto-paste transcript into the focused window (modifier-safe Ctrl+V)</span>
+          </label>
+          <label className="checkbox-row">
+            <input
+              type="checkbox"
+              checked={restoreClipboard}
+              onChange={(e) => setRestoreClipboard(e.target.checked)}
+              disabled={!autoPaste}
+            />
+            <span>Restore previous text clipboard after pasting (never overwrites images/files)</span>
+          </label>
         </div>
 
         <div className="field">

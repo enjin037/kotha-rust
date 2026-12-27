@@ -25,10 +25,18 @@ pub struct AppSettings {
     pub custom_vocabulary: Vec<String>,
     #[serde(default = "default_hotkey")]
     pub hotkey: String,
+    #[serde(default = "default_true")]
+    pub auto_paste: bool,
+    #[serde(default = "default_true")]
+    pub restore_clipboard: bool,
 }
 
 fn default_hotkey() -> String {
     "Ctrl+Alt+Space".to_string()
+}
+
+fn default_true() -> bool {
+    true
 }
 
 impl Default for AppSettings {
@@ -37,6 +45,8 @@ impl Default for AppSettings {
             mode: TranscriptionMode::Auto,
             custom_vocabulary: Vec::new(),
             hotkey: default_hotkey(),
+            auto_paste: true,
+            restore_clipboard: true,
         }
     }
 }
@@ -109,10 +119,14 @@ mod tests {
                 "Tauri".to_string(),
             ],
             hotkey: "Ctrl+Alt+Space".to_string(),
+            auto_paste: true,
+            restore_clipboard: false,
         };
 
         let saved = save_settings(&dir, input).expect("save should succeed");
         assert_eq!(saved.custom_vocabulary, vec!["কথা", "বিএনপি", "Tauri"]);
+        assert!(saved.auto_paste);
+        assert!(!saved.restore_clipboard);
 
         let raw = fs::read_to_string(settings_path(&dir)).expect("file should exist");
         assert!(!raw.contains("apiKey"));

@@ -4,7 +4,14 @@ import { listen } from "@tauri-apps/api/event";
 import { DictationView } from "./components/DictationView";
 import { MeetingsView } from "./components/MeetingsView";
 import { SettingsView } from "./components/SettingsView";
-import type { AppSettings, DictationEventPayload, DictationStatus } from "./types";
+import type {
+  AppSettings,
+  DictationCompletedPayload,
+  DictationErrorPayload,
+  DictationEventPayload,
+  DictationInterimPayload,
+  DictationStatus,
+} from "./types";
 
 type Tab = "dictation" | "meetings" | "settings";
 
@@ -12,6 +19,8 @@ const DEFAULT_SETTINGS: AppSettings = {
   mode: "auto",
   customVocabulary: [],
   hotkey: "Ctrl+Alt+Space",
+  autoPaste: true,
+  restoreClipboard: true,
 };
 
 export default function App() {
@@ -19,10 +28,13 @@ export default function App() {
   const [status, setStatus] = useState<DictationStatus>("idle");
   const [settings, setSettings] = useState<AppSettings>(DEFAULT_SETTINGS);
   const [hasApiKey, setHasApiKey] = useState<boolean>(false);
+  const [interimText, setInterimText] = useState<string>("");
+  const [lastResult, setLastResult] = useState<DictationCompletedPayload | null>(null);
+  const [dictationError, setDictationError] = useState<string | null>(null);
   const [bootError, setBootError] = useState<string | null>(null);
 
   useEffect(() => {
-    let unlisten: (() => void) | undefined;
+    const unlisteners: Array<() => void> = [];
 
     async function hydrate() {
       try {
@@ -35,11 +47,24 @@ export default function App() {
         setSettings(loadedSettings);
         setHasApiKey(keyPresent);
 
-        unlisten = await listen<DictationEventPayload>(
-          "dictation-state-changed",
-          (event) => {
+        unlisteners.push(
+          await listen<DictationEventPayload>("dictation-state-changed", (event) => {
             setStatus(event.payload.status);
-          },
+            if (event.payload.status === "listening") {
+              setDictationError(null);
+            }
+          }),
+          await listen<DictationInterimPayload>("dictation-interim", (event) => {
+            setInterimText(event.payload.text);
+          }),
+          await listen<DictationCompletedPayload>("dictation-completed", (event) => {
+            setLastResult(event.payload);
+            setInterimText("");
+            setDictationError(null);
+          }),
+          await listen<DictationErrorPayload>("dictation-error", (event) => {
+            setDictationError(event.payload.message);
+          }),
         );
       } catch (err) {
         setBootError(String(err));
@@ -48,11 +73,14 @@ export default function App() {
 
     hydrate();
     return () => {
-      if (unlisten) unlisten();
+      for (const unlisten of unlisteners) {
+        unlisten();
+      }
     };
   }, []);
 
   async function handleToggleDictation() {
+    setDictationError(null);
     const next = await invoke<DictationStatus>("toggle_dictation");
     setStatus(next);
   }
@@ -65,6 +93,7 @@ export default function App() {
   async function handleSaveApiKey(apiKey: string) {
     await invoke("set_api_key", { apiKey });
     setHasApiKey(true);
+    setDictationError(null);
   }
 
   async function handleClearApiKey() {
@@ -79,7 +108,7 @@ export default function App() {
           <div className="brand-mark">ক</div>
           <div>
             <h1>Kotha</h1>
-            <span className="brand-sub">কথা · v0.1</span>
+            <span className="brand-sub">কথা · v0.2</span>
           </div>
         </div>
 
@@ -109,8 +138,14 @@ export default function App() {
 
         <div className="sidebar-footer">
           <div className="tray-hint">
-            <span className={`status-dot ${status === "listening" ? "listening" : "idle"}`} />
-            <span>{status === "listening" ? "Listening…" : "Minimizes to tray"}</span>
+            <span className={`status-dot ${status}`} />
+            <span>
+              {status === "listening"
+                ? "Listening…"
+                : status === "transcribing"
+                  ? "Transcribing…"
+                  : "Minimizes to tray"}
+            </span>
           </div>
         </div>
       </aside>
@@ -128,6 +163,9 @@ export default function App() {
             hotkey={settings.hotkey}
             mode={settings.mode}
             hasApiKey={hasApiKey}
+            interimText={interimText}
+            lastResult={lastResult}
+            error={dictationError}
             onToggle={handleToggleDictation}
             onGoToSettings={() => setActiveTab("settings")}
           />

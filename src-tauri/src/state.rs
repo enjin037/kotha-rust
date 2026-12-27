@@ -6,13 +6,15 @@ use std::sync::Mutex;
 pub enum DictationStatus {
     Idle,
     Listening,
+    Transcribing,
 }
 
 impl DictationStatus {
     pub fn tray_tooltip(self) -> &'static str {
         match self {
             DictationStatus::Idle => "Kotha (কথা) — Idle",
-            DictationStatus::Listening => "Kotha (কথা) — Listening…",
+            DictationStatus::Listening => "Kotha (কথা) — Listening… (press Ctrl+Alt+Space to stop)",
+            DictationStatus::Transcribing => "Kotha (কথা) — Transcribing…",
         }
     }
 }
@@ -34,13 +36,10 @@ impl DictationState {
         *self.status.lock().expect("dictation state mutex poisoned")
     }
 
-    pub fn toggle(&self) -> DictationStatus {
+    pub fn set(&self, next: DictationStatus) -> DictationStatus {
         let mut guard = self.status.lock().expect("dictation state mutex poisoned");
-        *guard = match *guard {
-            DictationStatus::Idle => DictationStatus::Listening,
-            DictationStatus::Listening => DictationStatus::Idle,
-        };
-        *guard
+        *guard = next;
+        next
     }
 }
 
@@ -49,13 +48,12 @@ mod tests {
     use super::*;
 
     #[test]
-    fn toggles_between_idle_and_listening() {
+    fn transitions_across_idle_listening_and_transcribing() {
         let state = DictationState::default();
         assert_eq!(state.get(), DictationStatus::Idle);
-        assert_eq!(state.toggle(), DictationStatus::Listening);
-        assert_eq!(state.get(), DictationStatus::Listening);
-        assert_eq!(state.toggle(), DictationStatus::Idle);
-        assert_eq!(state.get(), DictationStatus::Idle);
+        assert_eq!(state.set(DictationStatus::Listening), DictationStatus::Listening);
+        assert_eq!(state.set(DictationStatus::Transcribing), DictationStatus::Transcribing);
+        assert_eq!(state.set(DictationStatus::Idle), DictationStatus::Idle);
     }
 
     #[test]
@@ -64,5 +62,8 @@ mod tests {
         assert!(DictationStatus::Listening
             .tray_tooltip()
             .contains("Listening"));
+        assert!(DictationStatus::Transcribing
+            .tray_tooltip()
+            .contains("Transcribing"));
     }
 }

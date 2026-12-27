@@ -8,13 +8,24 @@ fn entry() -> Result<Entry, String> {
         .map_err(|err| format!("Failed to access Windows Credential Manager: {err}"))
 }
 
-pub fn has_gemini_api_key() -> Result<bool, String> {
+pub fn get_gemini_api_key() -> Result<Option<String>, String> {
     let entry = entry()?;
     match entry.get_password() {
-        Ok(value) => Ok(!value.trim().is_empty()),
-        Err(KeyringError::NoEntry) => Ok(false),
-        Err(err) => Err(format!("Failed to check Credential Manager: {err}")),
+        Ok(value) => {
+            let trimmed = value.trim().to_string();
+            if trimmed.is_empty() {
+                Ok(None)
+            } else {
+                Ok(Some(trimmed))
+            }
+        }
+        Err(KeyringError::NoEntry) => Ok(None),
+        Err(err) => Err(format!("Failed to read Credential Manager: {err}")),
     }
+}
+
+pub fn has_gemini_api_key() -> Result<bool, String> {
+    Ok(get_gemini_api_key()?.is_some())
 }
 
 pub fn set_gemini_api_key(api_key: &str) -> Result<(), String> {

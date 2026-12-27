@@ -1,25 +1,21 @@
+mod audio;
+mod dictation;
+mod gemini_live;
+mod gemini_unary;
+mod paste;
 mod secrets;
 mod settings;
 mod state;
 
-use serde::Serialize;
+use dictation::{DictationController, TRAY_ID};
 use settings::AppSettings;
 use state::{DictationState, DictationStatus};
 use tauri::{
     menu::{Menu, MenuItem, PredefinedMenuItem},
     tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent},
-    AppHandle, Emitter, Manager, State, WindowEvent,
+    AppHandle, Manager, State, WindowEvent,
 };
 use tauri_plugin_global_shortcut::{Code, GlobalShortcutExt, Modifiers, Shortcut, ShortcutState};
-
-const TRAY_ID: &str = "kotha-tray";
-const EVENT_DICTATION_STATE: &str = "dictation-state-changed";
-
-#[derive(Debug, Clone, Serialize)]
-#[serde(rename_all = "camelCase")]
-struct DictationEventPayload {
-    status: DictationStatus,
-}
 
 fn toggle_main_window(app: &AppHandle) {
     if let Some(window) = app.get_webview_window("main") {
@@ -42,18 +38,6 @@ fn show_main_window(app: &AppHandle) {
     }
 }
 
-fn toggle_dictation_inner(app: &AppHandle) -> DictationStatus {
-    let state = app.state::<DictationState>();
-    let next = state.toggle();
-
-    if let Some(tray) = app.tray_by_id(TRAY_ID) {
-        let _ = tray.set_tooltip(Some(next.tray_tooltip()));
-    }
-
-    let _ = app.emit(EVENT_DICTATION_STATE, DictationEventPayload { status: next });
-    next
-}
-
 #[tauri::command]
 fn get_dictation_state(state: State<'_, DictationState>) -> DictationStatus {
     state.get()
@@ -61,7 +45,7 @@ fn get_dictation_state(state: State<'_, DictationState>) -> DictationStatus {
 
 #[tauri::command]
 fn toggle_dictation(app: AppHandle) -> DictationStatus {
-    toggle_dictation_inner(&app)
+    dictation::toggle_dictation(&app)
 }
 
 #[tauri::command]
@@ -118,7 +102,7 @@ fn setup_tray(app: &tauri::App) -> tauri::Result<()> {
         .on_menu_event(|app, event| match event.id.as_ref() {
             "show_hide" => toggle_main_window(app),
             "toggle_dictation" => {
-                toggle_dictation_inner(app);
+                dictation::toggle_dictation(app);
             }
             "quit" => {
                 app.exit(0);
@@ -148,7 +132,7 @@ fn setup_global_hotkey(app: &tauri::App) -> Result<(), Box<dyn std::error::Error
     let shortcut = Shortcut::new(Some(Modifiers::CONTROL | Modifiers::ALT), Code::Space);
     app.global_shortcut().on_shortcut(shortcut, |app, _shortcut, event| {
         if event.state == ShortcutState::Pressed {
-            toggle_dictation_inner(app);
+            dictation::toggle_dictation(app);
         }
     })?;
     Ok(())
@@ -158,6 +142,7 @@ fn setup_global_hotkey(app: &tauri::App) -> Result<(), Box<dyn std::error::Error
 pub fn run() {
     tauri::Builder::default()
         .manage(DictationState::default())
+        .manage(DictationController::default())
         .plugin(tauri_plugin_global_shortcut::Builder::new().build())
         .setup(|app| {
             setup_tray(app)?;
