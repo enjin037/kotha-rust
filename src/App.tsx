@@ -27,7 +27,7 @@ import type {
   ModelDownloadProgress,
   WorkerStatusInfo,
 } from "./types";
-import { resolveActiveEngineBadge } from "./utils";
+import { formatHotkeyLabel, resolveActiveEngineBadge } from "./utils";
 
 type StageId = "dictation" | "meetings" | "settings";
 
@@ -53,6 +53,7 @@ const DEFAULT_SETTINGS: AppSettings = {
   activeVocabPacks: [],
   batterySaver: false,
   phoneticKeyboardEnabled: false,
+  phoneticHotkey: "Ctrl+Alt+B",
   meetingCloud: false,
   meetingDiarize: true,
   meetingPolish: false,
@@ -316,6 +317,15 @@ export default function App() {
           >
             {activeEngine}
           </span>
+          {settings.phoneticKeyboardEnabled && (
+            <span
+              className="dock-status-pill dock-drag-pass"
+              title={`phonetic keyboard active (${formatHotkeyLabel(settings.phoneticHotkey)})`}
+            >
+              <span className="status-dot listening" />
+              <span lang="bn">phonetic · বাংলা</span>
+            </span>
+          )}
         </div>
 
         <nav className="dock-center" aria-label="stages" data-tauri-drag-region>

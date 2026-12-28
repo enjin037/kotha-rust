@@ -10,6 +10,8 @@ mod meeting_moments;
 mod meetings;
 mod models;
 mod paste;
+mod phonetic;
+mod phonetic_hook;
 mod secrets;
 mod settings;
 mod state;
@@ -22,9 +24,11 @@ use llama_worker::LlamaWorkerManager;
 use meeting_moments::MeetingMomentsResult;
 use meetings::{MeetingAudioProbe, MeetingJobRequest, MeetingJobResult};
 use models::ModelCatalogEntry;
+use phonetic_hook::PhoneticKeyboardManager;
 use serde::Serialize;
-use settings::{AppSettings, OutputStyle, TranscriptionMode};
+use settings::{AppSettings, OutputStyle, TranscriptionMode, DEFAULT_PHONETIC_HOTKEY};
 use state::{DictationState, DictationStatus};
+use std::sync::Mutex;
 use std::time::Duration;
 use tauri::{
     menu::{CheckMenuItem, Menu, MenuItem, PredefinedMenuItem},
@@ -38,6 +42,14 @@ use whisper_worker::{WhisperWorkerManager, WorkerStatusInfo};
 const EVENT_MODEL_DOWNLOAD_PROGRESS: &str = "model-download-progress";
 const EVENT_DIARIZATION_DOWNLOAD_PROGRESS: &str = "diarization-download-progress";
 const EVENT_SETTINGS_CHANGED: &str = "settings-changed";
+
+struct ActivePhoneticShortcut(Mutex<Option<Shortcut>>);
+
+impl Default for ActivePhoneticShortcut {
+    fn default() -> Self {
+        Self(Mutex::new(None))
+    }
+}
 
 struct TrayMenuHandles {
     mode_auto: CheckMenuItem<Wry>,
@@ -66,6 +78,19 @@ fn sync_tray_menu(app: &AppHandle, s: &AppSettings) {
         let _ = handles
             .phonetic_keyboard
             .set_checked(s.phonetic_keyboard_enabled);
+        let _ = handles.phonetic_keyboard.set_text(format!(
+            "phonetic keyboard ({})",
+            s.phonetic_hotkey.to_lowercase()
+        ));
+    }
+}
+
+fn apply_phonetic_enabled(app: &AppHandle, enabled: bool) {
+    let mgr = app.state::<PhoneticKeyboardManager>();
+    if mgr.is_enabled() != enabled {
+        if let Err(err) = mgr.set_enabled(enabled) {
+            eprintln!("Warning: could not update phonetic keyboard hook: {err}");
+        }
     }
 }
 
@@ -76,6 +101,7 @@ fn update_settings_from_tray(app: &AppHandle, mutate: impl FnOnce(&mut AppSettin
     let mut current = settings::load_settings(&config_dir).unwrap_or_default();
     mutate(&mut current);
     if let Ok(saved) = settings::save_settings(&config_dir, current) {
+        apply_phonetic_enabled(app, saved.phonetic_keyboard_enabled);
         sync_tray_menu(app, &saved);
         let _ = app.emit(EVENT_SETTINGS_CHANGED, &saved);
     }
@@ -136,8 +162,21 @@ fn save_settings(app: AppHandle, new_settings: AppSettings) -> Result<AppSetting
         .map_err(|err| format!("Failed to resolve app config dir: {err}"))?;
     let prev = settings::load_settings(&config_dir).ok();
     let saved = settings::save_settings(&config_dir, new_settings)?;
-    if prev.is_some_and(|p| p.gpu_backend != saved.gpu_backend) {
+    if prev
+        .as_ref()
+        .is_some_and(|p| p.gpu_backend != saved.gpu_backend)
+    {
         app.state::<LlamaWorkerManager>().unload();
+    }
+    app.state::<PhoneticKeyboardManager>()
+        .set_enabled(saved.phonetic_keyboard_enabled)?;
+    if prev
+        .as_ref()
+        .is_none_or(|p| p.phonetic_hotkey != saved.phonetic_hotkey)
+    {
+        if let Err(err) = register_phonetic_hotkey(&app, &saved.phonetic_hotkey) {
+            eprintln!("Warning: could not register phonetic hotkey '{}': {err}", saved.phonetic_hotkey);
+        }
     }
     sync_tray_menu(&app, &saved);
     let _ = app.emit(EVENT_SETTINGS_CHANGED, &saved);
@@ -420,7 +459,7 @@ fn setup_tray(app: &tauri::App) -> tauri::Result<()> {
     let phonetic_keyboard = CheckMenuItem::with_id(
         app,
         "phonetic_keyboard",
-        "phonetic keyboard",
+        format!("phonetic keyboard ({})", initial.phonetic_hotkey.to_lowercase()),
         true,
         initial.phonetic_keyboard_enabled,
         None::<&str>,
@@ -503,6 +542,7 @@ fn setup_tray(app: &tauri::App) -> tauri::Result<()> {
                 app.state::<LlamaWorkerManager>().unload();
             }
             "quit" => {
+                app.state::<PhoneticKeyboardManager>().shutdown();
                 app.state::<WhisperWorkerManager>().unload();
                 app.state::<LlamaWorkerManager>().unload();
                 app.exit(0);
@@ -528,6 +568,121 @@ fn setup_tray(app: &tauri::App) -> tauri::Result<()> {
     Ok(())
 }
 
+pub(crate) fn parse_shortcut_string(raw: &str) -> Result<Shortcut, String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err("shortcut string cannot be empty".to_string());
+    }
+
+    let mut modifiers = Modifiers::empty();
+    let mut code: Option<Code> = None;
+
+    for token in trimmed.split('+').map(|part| part.trim()).filter(|p| !p.is_empty()) {
+        let lower = token.to_ascii_lowercase();
+        match lower.as_str() {
+            "ctrl" | "control" => modifiers |= Modifiers::CONTROL,
+            "alt" => modifiers |= Modifiers::ALT,
+            "shift" => modifiers |= Modifiers::SHIFT,
+            "super" | "win" | "meta" | "cmd" => modifiers |= Modifiers::SUPER,
+            other => {
+                let parsed = match other {
+                    "space" => Code::Space,
+                    "a" => Code::KeyA,
+                    "b" => Code::KeyB,
+                    "c" => Code::KeyC,
+                    "d" => Code::KeyD,
+                    "e" => Code::KeyE,
+                    "f" => Code::KeyF,
+                    "g" => Code::KeyG,
+                    "h" => Code::KeyH,
+                    "i" => Code::KeyI,
+                    "j" => Code::KeyJ,
+                    "k" => Code::KeyK,
+                    "l" => Code::KeyL,
+                    "m" => Code::KeyM,
+                    "n" => Code::KeyN,
+                    "o" => Code::KeyO,
+                    "p" => Code::KeyP,
+                    "q" => Code::KeyQ,
+                    "r" => Code::KeyR,
+                    "s" => Code::KeyS,
+                    "t" => Code::KeyT,
+                    "u" => Code::KeyU,
+                    "v" => Code::KeyV,
+                    "w" => Code::KeyW,
+                    "x" => Code::KeyX,
+                    "y" => Code::KeyY,
+                    "z" => Code::KeyZ,
+                    "0" => Code::Digit0,
+                    "1" => Code::Digit1,
+                    "2" => Code::Digit2,
+                    "3" => Code::Digit3,
+                    "4" => Code::Digit4,
+                    "5" => Code::Digit5,
+                    "6" => Code::Digit6,
+                    "7" => Code::Digit7,
+                    "8" => Code::Digit8,
+                    "9" => Code::Digit9,
+                    "f1" => Code::F1,
+                    "f2" => Code::F2,
+                    "f3" => Code::F3,
+                    "f4" => Code::F4,
+                    "f5" => Code::F5,
+                    "f6" => Code::F6,
+                    "f7" => Code::F7,
+                    "f8" => Code::F8,
+                    "f9" => Code::F9,
+                    "f10" => Code::F10,
+                    "f11" => Code::F11,
+                    "f12" => Code::F12,
+                    _ => return Err(format!("unsupported shortcut key '{token}'")),
+                };
+                if code.replace(parsed).is_some() {
+                    return Err(format!("multiple key tokens in shortcut '{raw}'"));
+                }
+            }
+        }
+    }
+
+    let key = code.ok_or_else(|| format!("shortcut '{raw}' is missing a trigger key"))?;
+    let mods = if modifiers.is_empty() {
+        None
+    } else {
+        Some(modifiers)
+    };
+    Ok(Shortcut::new(mods, key))
+}
+
+fn register_phonetic_hotkey(app: &AppHandle, hotkey_str: &str) -> Result<(), String> {
+    let parsed = parse_shortcut_string(hotkey_str)
+        .or_else(|_| parse_shortcut_string(DEFAULT_PHONETIC_HOTKEY))?;
+
+    let state = app.state::<ActivePhoneticShortcut>();
+    let mut guard = state
+        .0
+        .lock()
+        .map_err(|_| "phonetic shortcut lock poisoned".to_string())?;
+    if guard.as_ref() == Some(&parsed) {
+        return Ok(());
+    }
+    if let Some(prev) = guard.take() {
+        let _ = app.global_shortcut().unregister(prev);
+    }
+
+    app.global_shortcut()
+        .on_shortcut(parsed, |app, _shortcut, event| {
+            if event.state == ShortcutState::Pressed {
+                update_settings_from_tray(app, |s| {
+                    s.phonetic_keyboard_enabled = !s.phonetic_keyboard_enabled;
+                });
+            }
+        })
+        .map_err(|err| format!("failed to register phonetic hotkey: {err}"))?;
+
+    *guard = Some(parsed);
+    Ok(())
+}
+
 fn setup_global_hotkey(app: &tauri::App) -> Result<(), Box<dyn std::error::Error>> {
     let shortcut = Shortcut::new(Some(Modifiers::CONTROL | Modifiers::ALT), Code::Space);
     app.global_shortcut().on_shortcut(shortcut, |app, _shortcut, event| {
@@ -548,13 +703,31 @@ pub fn run() {
         .manage(DictationController::default())
         .manage(WhisperWorkerManager::new())
         .manage(LlamaWorkerManager::new())
+        .manage(PhoneticKeyboardManager::default())
+        .manage(ActivePhoneticShortcut::default())
         .plugin(tauri_plugin_global_shortcut::Builder::new().build())
         .plugin(tauri_plugin_dialog::init())
         .setup(|app| {
+            let initial_settings = app
+                .path()
+                .app_config_dir()
+                .ok()
+                .and_then(|dir| settings::load_settings(&dir).ok())
+                .unwrap_or_default();
+
             dictation::position_hud_window(app.handle());
             setup_tray(app)?;
             if let Err(err) = setup_global_hotkey(app) {
                 eprintln!("Warning: could not register global shortcut Ctrl+Alt+Space: {err}");
+            }
+            if let Err(err) = register_phonetic_hotkey(app.handle(), &initial_settings.phonetic_hotkey) {
+                eprintln!(
+                    "Warning: could not register phonetic shortcut {}: {err}",
+                    initial_settings.phonetic_hotkey
+                );
+            }
+            if initial_settings.phonetic_keyboard_enabled {
+                apply_phonetic_enabled(app.handle(), true);
             }
             spawn_worker_idle_watchdog(app.handle().clone());
             Ok(())
@@ -588,4 +761,41 @@ pub fn run() {
         ])
         .run(tauri::generate_context!())
         .expect("error while running Kotha");
+}
+
+#[cfg(test)]
+mod shortcut_tests {
+    use super::*;
+
+    #[test]
+    fn parses_common_shortcut_strings() {
+        assert_eq!(
+            parse_shortcut_string("Ctrl+Alt+B").unwrap(),
+            Shortcut::new(Some(Modifiers::CONTROL | Modifiers::ALT), Code::KeyB)
+        );
+        assert_eq!(
+            parse_shortcut_string("ctrl + shift + b").unwrap(),
+            Shortcut::new(Some(Modifiers::CONTROL | Modifiers::SHIFT), Code::KeyB)
+        );
+        assert_eq!(
+            parse_shortcut_string("Alt+Shift+B").unwrap(),
+            Shortcut::new(Some(Modifiers::ALT | Modifiers::SHIFT), Code::KeyB)
+        );
+        assert_eq!(
+            parse_shortcut_string("F9").unwrap(),
+            Shortcut::new(None, Code::F9)
+        );
+        assert_eq!(
+            parse_shortcut_string("Ctrl+Alt+Space").unwrap(),
+            Shortcut::new(Some(Modifiers::CONTROL | Modifiers::ALT), Code::Space)
+        );
+    }
+
+    #[test]
+    fn rejects_invalid_or_incomplete_shortcut_strings() {
+        assert!(parse_shortcut_string("").is_err());
+        assert!(parse_shortcut_string("Ctrl+Alt").is_err());
+        assert!(parse_shortcut_string("Ctrl+Alt+UnknownKey").is_err());
+        assert!(parse_shortcut_string("Ctrl+A+B").is_err());
+    }
 }

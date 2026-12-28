@@ -76,6 +76,13 @@ const BD_VOCAB_PACKS: Array<{ id: string; label: string; count: number; hint: st
   },
 ];
 
+const PHONETIC_HOTKEY_PRESETS: Array<{ value: string; label: string }> = [
+  { value: "Ctrl+Alt+B", label: "ctrl+alt+b" },
+  { value: "Ctrl+Shift+B", label: "ctrl+shift+b" },
+  { value: "Alt+Shift+B", label: "alt+shift+b" },
+  { value: "F9", label: "f9" },
+];
+
 interface SettingsViewProps {
   settings: AppSettings;
   hasApiKey: boolean;
@@ -490,6 +497,63 @@ export function SettingsView({
                 restore clipboard · {settings.restoreClipboard ? "on" : "off"}
               </button>
               <span className="mono-chip mono-chip-sm">{formatHotkeyLabel(settings.hotkey)}</span>
+            </div>
+          </div>
+        </div>
+
+        {/* Row 2.5: System-Wide Phonetic Keyboard */}
+        <div className="editorial-row">
+          <div className="editorial-row-main">
+            <div>
+              <div className="editorial-row-title">phonetic keyboard</div>
+              <div className="editorial-row-desc">
+                avro / ridmik · converts on space · try pechalo →{" "}
+                <span lang="bn">প্যাঁচালো</span>
+              </div>
+            </div>
+            <div className="editorial-row-actions">
+              <button
+                type="button"
+                className={`tactile-chip chip-sm ${settings.phoneticKeyboardEnabled ? "is-active" : ""}`}
+                onClick={() =>
+                  patchSettings({
+                    phoneticKeyboardEnabled: !settings.phoneticKeyboardEnabled,
+                  })
+                }
+                disabled={saving}
+              >
+                phonetic keyboard · {settings.phoneticKeyboardEnabled ? "on" : "off"}
+              </button>
+            </div>
+          </div>
+
+          <div className="editorial-subrow">
+            <span className="mono-caption">
+              toggle shortcut · {formatHotkeyLabel(settings.phoneticHotkey)}
+            </span>
+            <div className="editorial-row-actions" role="radiogroup" aria-label="phonetic shortcut">
+              {PHONETIC_HOTKEY_PRESETS.map((preset) => {
+                const isActive =
+                  settings.phoneticHotkey.trim().toLowerCase() === preset.value.toLowerCase();
+                return (
+                  <button
+                    key={preset.value}
+                    type="button"
+                    role="radio"
+                    aria-checked={isActive}
+                    className={`tactile-chip chip-sm ${isActive ? "is-active" : ""}`}
+                    onClick={() =>
+                      patchSettings(
+                        { phoneticHotkey: preset.value },
+                        `phonetic shortcut set to ${preset.label}.`,
+                      )
+                    }
+                    disabled={saving}
+                  >
+                    {preset.label}
+                  </button>
+                );
+              })}
             </div>
           </div>
         </div>

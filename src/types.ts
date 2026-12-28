@@ -19,6 +19,7 @@ export interface AppSettings {
   activeVocabPacks: string[];
   batterySaver: boolean;
   phoneticKeyboardEnabled: boolean;
+  phoneticHotkey: string;
   meetingCloud: boolean;
   meetingDiarize: boolean;
   meetingPolish: boolean;
