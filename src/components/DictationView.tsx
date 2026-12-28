@@ -4,8 +4,9 @@ import type {
   DictationStatus,
   TranscriptionMode,
 } from "../types";
-import { InfoBar, KeycapCombo, SettingsCard } from "./FluentControls";
-import { CheckIcon, ChipIcon, CopyIcon, KeyIcon, MicIcon } from "./Icons";
+import { InfoBar } from "./FluentControls";
+import { ArrowRightIcon, CheckIcon, CopyIcon } from "./Icons";
+import { VoiceOrb } from "./VoiceOrb";
 
 interface DictationViewProps {
   status: DictationStatus;
@@ -18,16 +19,15 @@ interface DictationViewProps {
   error: string | null;
   onDismissError: () => void;
   onToggle: () => void;
+  onModeChange: (mode: TranscriptionMode) => void;
   onGoToSettings: () => void;
 }
 
-const MODE_LABELS: Record<TranscriptionMode, string> = {
-  auto: "Auto (Gemini Live → Unary → Local Vulkan)",
-  cloud: "Cloud Streaming (0 MB VRAM)",
-  local: "Local Offline (Vulkan GPU / CPU)",
-};
-
-const HERO_BAR_WEIGHTS = [0.42, 0.78, 1.0, 0.72, 0.45];
+const MODE_CHIPS: Array<{ value: TranscriptionMode; label: string; hint: string }> = [
+  { value: "auto", label: "Auto", hint: "Live cloud → Unary → Local Vulkan" },
+  { value: "cloud", label: "Cloud", hint: "gemini-transcribe-live-1 · 0 MB VRAM" },
+  { value: "local", label: "Local GPU", hint: "Offline whisper-rs · Vulkan" },
+];
 
 export function DictationView({
   status,
@@ -40,6 +40,7 @@ export function DictationView({
   error,
   onDismissError,
   onToggle,
+  onModeChange,
   onGoToSettings,
 }: DictationViewProps) {
   const [copied, setCopied] = useState(false);
@@ -54,60 +55,43 @@ export function DictationView({
       setCopied(true);
       window.setTimeout(() => setCopied(false), 1800);
     } catch {
-      // Clipboard API may be unavailable in restricted contexts
+      // Clipboard API may be unavailable
     }
   }
 
-  return (
-    <section className="page">
-      <header className="page-header">
-        <div>
-          <h2>Dictation</h2>
-          <p className="page-subtitle">
-            Bangladeshi বাংলা + English mixed-script voice typing anywhere on Windows.
-          </p>
-        </div>
-        <span className={`status-badge ${status}`}>
-          <span className={`status-dot ${status}`} />
-          {isListening ? "Listening" : isTranscribing ? "Transcribing…" : "Idle"}
-        </span>
-      </header>
+  const trimmedInterim = interimText.trim();
+  const interimWords = trimmedInterim ? trimmedInterim.split(/\s+/) : [];
+  const solidPart = interimWords.length > 2 ? interimWords.slice(0, -2).join(" ") : "";
+  const softPart = interimWords.length > 2 ? interimWords.slice(-2).join(" ") : trimmedInterim;
 
+  return (
+    <section className="editorial-section hero-section">
       {error && <InfoBar severity="error" message={error} onDismiss={onDismissError} />}
 
-      <div className={`hero-island ${isListening ? "is-listening" : ""}`}>
-        <div className="hero-top">
-          <div className={`hero-mic-badge ${status}`}>
-            {isListening ? (
-              <div className="hero-mini-wave" aria-hidden="true">
-                {HERO_BAR_WEIGHTS.map((w, idx) => {
-                  const h = Math.round(5 + Math.min(1, Math.max(0.12, audioLevel * w)) * 17);
-                  return <span key={idx} style={{ height: `${h}px` }} />;
-                })}
-              </div>
-            ) : (
-              <MicIcon size={22} />
-            )}
+      <div className="hero-grid">
+        <div className="hero-left">
+          <div className="section-eyebrow">
+            <span className="eyebrow-num">01</span>
+            <span>Live Dictation</span>
           </div>
 
-          <div className="hero-copy">
-            <h3>
+          <h1 className="editorial-headline">
+            <span className="ink-strong">
               {isListening
-                ? "Listening — press shortcut again to stop & paste"
+                ? "Listening now."
                 : isTranscribing
-                  ? "Finalizing transcript…"
-                  : "Ready for voice dictation"}
-            </h3>
-            <p className="muted">
-              Press <KeycapCombo combo={hotkey} /> from any app to show the floating HUD pill
-              without losing focus.
-            </p>
-          </div>
+                  ? "Finalizing words."
+                  : "Speak naturally."}
+            </span>{" "}
+            <span className="ink-muted">
+              Bangladeshi বাংলা + English mixed-script, pasted straight to your cursor.
+            </span>
+          </h1>
 
-          <div className="hero-cta">
+          <div className="hero-cta-row">
             <button
               type="button"
-              className={isListening ? "btn btn-danger" : "btn btn-primary"}
+              className={`cta-pill ${isListening ? "cta-pill-danger" : "cta-pill-primary"}`}
               onClick={onToggle}
               disabled={isTranscribing}
             >
@@ -117,32 +101,92 @@ export function DictationView({
                   ? "Transcribing…"
                   : "Start Listening"}
             </button>
+
+            <span className="mono-chip" title="Global shortcut anywhere on Windows">
+              {hotkey.replace(/\+/g, " + ")}
+            </span>
+          </div>
+
+          <div className="flow-chip-row" aria-label="Engine mode">
+            {MODE_CHIPS.map((opt) => (
+              <button
+                key={opt.value}
+                type="button"
+                className={`tactile-chip ${mode === opt.value ? "is-active" : ""}`}
+                onClick={() => onModeChange(opt.value)}
+                title={opt.hint}
+              >
+                {opt.label}
+              </button>
+            ))}
+
+            <button
+              type="button"
+              className={`tactile-chip ${hasApiKey ? "chip-lilac" : "chip-sun"}`}
+              onClick={onGoToSettings}
+            >
+              <span>{hasApiKey ? "Gemini Key Ready" : "Add Gemini Key"}</span>
+              {!hasApiKey && <ArrowRightIcon size={12} />}
+            </button>
           </div>
         </div>
 
-        {interimText && (
-          <div className="interim-strip" lang="bn">
-            <span className="interim-label">Live</span>
-            <p className="interim-text">{interimText}</p>
+        <div className="hero-right">
+          <div className="orb-stage">
+            <VoiceOrb
+              status={status}
+              audioLevel={audioLevel}
+              size="hero"
+              onClick={onToggle}
+              disabled={isTranscribing}
+            />
           </div>
-        )}
+
+          <div className="orb-commentary" lang="bn">
+            {isListening && trimmedInterim ? (
+              <p className="live-stream-text">
+                {solidPart && <span className="ink-strong">{solidPart} </span>}
+                <span className="ink-muted">{softPart}</span>
+              </p>
+            ) : isListening ? (
+              <p className="orb-caption">
+                <span className="ink-strong">Listening…</span>{" "}
+                <span className="ink-muted">
+                  Speak in বাংলা or English. Tap the orb or press {hotkey} to paste.
+                </span>
+              </p>
+            ) : isTranscribing ? (
+              <p className="orb-caption">
+                <span className="ink-strong">Shaping transcript…</span>{" "}
+                <span className="ink-muted">Delivering via modifier-safe paste.</span>
+              </p>
+            ) : (
+              <p className="orb-caption">
+                <span className="ink-strong">0 MB VRAM at rest.</span>{" "}
+                <span className="ink-muted">
+                  Tap the orb or press {hotkey} from any app to summon the floating HUD.
+                </span>
+              </p>
+            )}
+          </div>
+        </div>
       </div>
 
       {lastResult && (
-        <div className="surface-card">
-          <div className="surface-card-header">
-            <div className="surface-card-heading">
-              <h3>Last Transcript</h3>
-              <span className="pill-meta">
+        <div className="wash-card transcript-card">
+          <div className="wash-card-header">
+            <div className="wash-card-meta">
+              <span className="wash-card-title">Last Transcript</span>
+              <span className="accent-tag tag-lilac">
                 {lastResult.backend} · {lastResult.latencyMs} ms
               </span>
             </div>
             <button
               type="button"
-              className="btn btn-secondary btn-sm btn-with-icon"
+              className="tactile-chip chip-sm"
               onClick={handleCopyLast}
             >
-              {copied ? <CheckIcon size={14} /> : <CopyIcon size={14} />}
+              {copied ? <CheckIcon size={13} /> : <CopyIcon size={13} />}
               <span>{copied ? "Copied" : "Copy"}</span>
             </button>
           </div>
@@ -151,48 +195,6 @@ export function DictationView({
           </p>
         </div>
       )}
-
-      <div className="section-group">
-        <div className="section-label">Active Configuration</div>
-        <div className="settings-stack">
-          <SettingsCard
-            icon={<ChipIcon size={18} />}
-            title="Active Engine Mode"
-            description={MODE_LABELS[mode]}
-            action={
-              <button
-                type="button"
-                className="btn btn-secondary btn-sm"
-                onClick={onGoToSettings}
-              >
-                Change
-              </button>
-            }
-          />
-          <SettingsCard
-            icon={<KeyIcon size={18} />}
-            title="Gemini API Key"
-            description={
-              hasApiKey
-                ? "Stored securely in Windows Credential Manager"
-                : "Not configured — add a key for 0 MB VRAM cloud streaming"
-            }
-            action={
-              hasApiKey ? (
-                <span className="pill-status pill-status-ok">Configured</span>
-              ) : (
-                <button
-                  type="button"
-                  className="btn btn-primary btn-sm"
-                  onClick={onGoToSettings}
-                >
-                  Configure
-                </button>
-              )
-            }
-          />
-        </div>
-      </div>
     </section>
   );
 }

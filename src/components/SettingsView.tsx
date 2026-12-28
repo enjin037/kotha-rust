@@ -3,18 +3,9 @@ import type {
   AppSettings,
   ModelCatalogEntry,
   ModelDownloadProgress,
-  TranscriptionMode,
   WorkerStatusInfo,
 } from "../types";
-import { InfoBar, KeycapCombo, SettingsCard, ToggleSwitch } from "./FluentControls";
-import {
-  BookIcon,
-  ChipIcon,
-  ClipboardIcon,
-  CloudIcon,
-  KeyboardIcon,
-  KeyIcon,
-} from "./Icons";
+import { InfoBar } from "./FluentControls";
 
 interface SettingsViewProps {
   settings: AppSettings;
@@ -29,30 +20,6 @@ interface SettingsViewProps {
   onDeleteModel: (modelId: string) => Promise<void>;
   onUnloadWorker: () => Promise<void>;
 }
-
-const MODE_OPTIONS: Array<{
-  value: TranscriptionMode;
-  shortLabel: string;
-  description: string;
-}> = [
-  {
-    value: "auto",
-    shortLabel: "Auto",
-    description:
-      "Stream via Gemini Live (0 MB VRAM), fall back to unary cloud, then local Vulkan GPU.",
-  },
-  {
-    value: "cloud",
-    shortLabel: "Cloud",
-    description: "Lowest latency (<500 ms) with 0 MB local VRAM usage.",
-  },
-  {
-    value: "local",
-    shortLabel: "Local GPU",
-    description:
-      "100% private offline inference via whisper-rs in an isolated auto-sleep worker.",
-  },
-];
 
 function formatMb(bytes: number): string {
   return `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
@@ -71,47 +38,26 @@ export function SettingsView({
   onDeleteModel,
   onUnloadWorker,
 }: SettingsViewProps) {
-  const [mode, setMode] = useState<TranscriptionMode>(settings.mode);
-  const [localModelId, setLocalModelId] = useState<string>(settings.localModelId);
-  const [vocabText, setVocabText] = useState<string>(settings.customVocabulary.join("\n"));
-  const [autoPaste, setAutoPaste] = useState<boolean>(settings.autoPaste);
-  const [restoreClipboard, setRestoreClipboard] = useState<boolean>(settings.restoreClipboard);
+  const [editingKey, setEditingKey] = useState<boolean>(!hasApiKey);
+  const [editingVocab, setEditingVocab] = useState<boolean>(false);
   const [apiKeyInput, setApiKeyInput] = useState<string>("");
+  const [vocabText, setVocabText] = useState<string>(settings.customVocabulary.join("\n"));
   const [feedback, setFeedback] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [saving, setSaving] = useState<boolean>(false);
 
-  const activeModeOption = MODE_OPTIONS.find((opt) => opt.value === mode) ?? MODE_OPTIONS[0];
-
-  async function persistPreferences(overrides: Partial<AppSettings> = {}) {
+  async function patchSettings(partial: Partial<AppSettings>, toast?: string) {
     setSaving(true);
     setError(null);
-    setFeedback(null);
+    if (toast) setFeedback(null);
     try {
-      const customVocabulary = vocabText
-        .split(/\r?\n|,/)
-        .map((s) => s.trim())
-        .filter(Boolean);
-      await onSaveSettings({
-        ...settings,
-        mode,
-        localModelId,
-        customVocabulary,
-        autoPaste,
-        restoreClipboard,
-        ...overrides,
-      });
-      setFeedback("Preferences saved.");
+      await onSaveSettings({ ...settings, ...partial });
+      if (toast) setFeedback(toast);
     } catch (err) {
       setError(String(err));
     } finally {
       setSaving(false);
     }
-  }
-
-  async function handleSavePreferences(event: React.FormEvent) {
-    event.preventDefault();
-    await persistPreferences();
   }
 
   async function handleSaveKey(event: React.FormEvent) {
@@ -126,7 +72,8 @@ export function SettingsView({
     try {
       await onSaveApiKey(apiKeyInput.trim());
       setApiKeyInput("");
-      setFeedback("Gemini API key saved securely in Windows Credential Manager.");
+      setEditingKey(false);
+      setFeedback("Gemini API key saved in Windows Credential Manager.");
     } catch (err) {
       setError(String(err));
     } finally {
@@ -140,6 +87,7 @@ export function SettingsView({
     setFeedback(null);
     try {
       await onClearApiKey();
+      setEditingKey(true);
       setFeedback("Gemini API key removed from Windows Credential Manager.");
     } catch (err) {
       setError(String(err));
@@ -148,13 +96,14 @@ export function SettingsView({
     }
   }
 
-  async function selectLocalModel(modelId: string) {
-    setLocalModelId(modelId);
-    try {
-      await onSaveSettings({ ...settings, localModelId: modelId });
-    } catch (err) {
-      setError(String(err));
-    }
+  async function handleSaveVocab(event: React.FormEvent) {
+    event.preventDefault();
+    const customVocabulary = vocabText
+      .split(/\r?\n|,/)
+      .map((s) => s.trim())
+      .filter(Boolean);
+    await patchSettings({ customVocabulary }, "Custom vocabulary updated.");
+    setEditingVocab(false);
   }
 
   async function triggerDownload(modelId: string) {
@@ -162,9 +111,8 @@ export function SettingsView({
     setFeedback(null);
     try {
       await onDownloadModel(modelId);
-      setLocalModelId(modelId);
       await onSaveSettings({ ...settings, localModelId: modelId });
-      setFeedback(`Model '${modelId}' downloaded and selected for offline Vulkan GPU dictation.`);
+      setFeedback(`Model '${modelId}' downloaded and active for Vulkan GPU dictation.`);
     } catch (err) {
       setError(String(err));
     }
@@ -182,60 +130,50 @@ export function SettingsView({
   }
 
   return (
-    <section className="page">
-      <header className="page-header">
-        <div>
-          <h2>Settings</h2>
-          <p className="page-subtitle">
-            Configure transcription mode, offline Vulkan models, custom বাংলা + English
-            vocabulary, and secure API credentials.
-          </p>
-        </div>
-      </header>
+    <section className="editorial-section">
+      <div className="section-eyebrow">
+        <span className="eyebrow-num">03</span>
+        <span>Preferences &amp; Models</span>
+      </div>
+
+      <h2 className="editorial-subhead">
+        <span className="ink-strong">Quietly configured.</span>{" "}
+        <span className="ink-muted">
+          Tap any chip to toggle instantly. Credentials live in Windows Credential Manager.
+        </span>
+      </h2>
 
       {feedback && (
         <InfoBar severity="success" message={feedback} onDismiss={() => setFeedback(null)} />
       )}
       {error && <InfoBar severity="error" message={error} onDismiss={() => setError(null)} />}
 
-      <div className="section-group">
-        <div className="section-label">Credentials</div>
-        <form onSubmit={handleSaveKey}>
-          <SettingsCard
-            icon={<KeyIcon size={18} />}
-            title="Gemini API Key"
-            description={
-              <>
-                Stored in Windows Credential Manager under <code>com.enjin037.kotha</code> — never
+      <div className="editorial-rows">
+        {/* Row 1: Gemini API Key */}
+        <div className="editorial-row">
+          <div className="editorial-row-main">
+            <div>
+              <div className="editorial-row-title">Gemini API Key</div>
+              <div className="editorial-row-desc">
+                Stored under <code>com.enjin037.kotha</code> in Windows Credential Manager — never
                 written to disk.
-              </>
-            }
-            action={
-              <span className={`pill-status ${hasApiKey ? "pill-status-ok" : "pill-status-muted"}`}>
+              </div>
+            </div>
+            <div className="editorial-row-actions">
+              <span className={`accent-tag ${hasApiKey ? "tag-lilac" : "tag-muted"}`}>
                 {hasApiKey ? "Stored securely" : "Not set"}
               </span>
-            }
-          >
-            <div className="key-row">
-              <input
-                type="password"
-                className="fluent-input"
-                value={apiKeyInput}
-                onChange={(e) => setApiKeyInput(e.target.value)}
-                placeholder={
-                  hasApiKey
-                    ? "Enter a new key to replace existing…"
-                    : "Paste your Gemini API key…"
-                }
-                autoComplete="off"
-              />
-              <button type="submit" className="btn btn-primary" disabled={saving}>
-                Save Key
+              <button
+                type="button"
+                className="tactile-chip chip-sm"
+                onClick={() => setEditingKey((v) => !v)}
+              >
+                {editingKey ? "Close" : hasApiKey ? "Replace Key" : "Add Key"}
               </button>
               {hasApiKey && (
                 <button
                   type="button"
-                  className="btn btn-secondary"
+                  className="tactile-chip chip-sm"
                   onClick={handleClearKey}
                   disabled={saving}
                 >
@@ -243,105 +181,133 @@ export function SettingsView({
                 </button>
               )}
             </div>
-          </SettingsCard>
-        </form>
-      </div>
+          </div>
 
-      <form className="section-group" onSubmit={handleSavePreferences}>
-        <div className="section-label">Dictation &amp; Behavior</div>
-        <div className="settings-stack">
-          <SettingsCard
-            icon={<CloudIcon size={18} />}
-            title="Transcription Mode"
-            description={activeModeOption.description}
-            action={
-              <div className="segmented" role="radiogroup" aria-label="Transcription Mode">
-                {MODE_OPTIONS.map((opt) => (
-                  <button
-                    key={opt.value}
-                    type="button"
-                    role="radio"
-                    aria-checked={mode === opt.value}
-                    className={`segmented-btn ${mode === opt.value ? "active" : ""}`}
-                    onClick={() => setMode(opt.value)}
-                  >
-                    {opt.shortLabel}
-                  </button>
-                ))}
-              </div>
-            }
-          />
-
-          <SettingsCard
-            icon={<KeyboardIcon size={18} />}
-            title="Global Dictation Hotkey"
-            description="Works globally even when Kotha is minimized to the system tray."
-            action={<KeycapCombo combo={settings.hotkey} />}
-          />
-
-          <SettingsCard
-            icon={<ClipboardIcon size={18} />}
-            title="Auto-paste Transcript"
-            description="Paste finalized text into the active window using modifier-safe Ctrl+V."
-            action={
-              <ToggleSwitch
-                checked={autoPaste}
-                onChange={setAutoPaste}
-                label="Auto-paste transcript"
+          {editingKey && (
+            <form className="inline-disclosure" onSubmit={handleSaveKey}>
+              <input
+                type="password"
+                className="editorial-input"
+                value={apiKeyInput}
+                onChange={(e) => setApiKeyInput(e.target.value)}
+                placeholder="Paste your Gemini API key…"
+                autoComplete="off"
               />
-            }
-          />
-
-          <SettingsCard
-            icon={<ClipboardIcon size={18} />}
-            title="Restore Previous Clipboard"
-            description="Restores text clipboards after pasting without overwriting images or files."
-            action={
-              <ToggleSwitch
-                checked={restoreClipboard}
-                onChange={setRestoreClipboard}
-                disabled={!autoPaste}
-                label="Restore previous clipboard"
-              />
-            }
-          />
-
-          <SettingsCard
-            icon={<BookIcon size={18} />}
-            title="Custom Vocabulary"
-            description="Domain terms, names, and বাংলা + English words (one per line or comma-separated)."
-            action={
-              <button type="submit" className="btn btn-primary btn-sm" disabled={saving}>
-                {saving ? "Saving…" : "Save Preferences"}
-              </button>
-            }
-          >
-            <textarea
-              id="custom-vocab"
-              className="fluent-textarea"
-              rows={3}
-              lang="bn"
-              value={vocabText}
-              onChange={(e) => setVocabText(e.target.value)}
-              placeholder={"কথা\nঢাকা\nTauri\nWhisper"}
-            />
-          </SettingsCard>
-        </div>
-      </form>
-
-      <div className="section-group">
-        <div className="section-label">Local Offline Models (Vulkan GPU)</div>
-        <SettingsCard
-          icon={<ChipIcon size={18} />}
-          title="Isolated Whisper Worker"
-          description="Runs in a separate child process that auto-terminates after 5 minutes idle for 0 MB VRAM D3cold sleep."
-          action={
-            <div className="inline-actions">
-              <span
-                className={`pill-status ${
-                  workerStatus.running ? "pill-status-ok" : "pill-status-muted"
-                }`}
+              <button
+                type="submit"
+                className="cta-pill cta-pill-primary cta-pill-sm"
+                disabled={saving}
               >
+                Save Key
+              </button>
+            </form>
+          )}
+        </div>
+
+        {/* Row 2: Instant Behavior Chips */}
+        <div className="editorial-row">
+          <div className="editorial-row-main">
+            <div>
+              <div className="editorial-row-title">Delivery &amp; Shortcut</div>
+              <div className="editorial-row-desc">
+                Modifier-safe Ctrl+V delivery that never clobbers images or files on your clipboard.
+              </div>
+            </div>
+            <div className="editorial-row-actions">
+              <button
+                type="button"
+                className={`tactile-chip chip-sm ${settings.autoPaste ? "is-active" : ""}`}
+                onClick={() => patchSettings({ autoPaste: !settings.autoPaste })}
+                disabled={saving}
+              >
+                Auto-Paste · {settings.autoPaste ? "On" : "Off"}
+              </button>
+              <button
+                type="button"
+                className={`tactile-chip chip-sm ${settings.restoreClipboard ? "is-active" : ""}`}
+                onClick={() => patchSettings({ restoreClipboard: !settings.restoreClipboard })}
+                disabled={saving || !settings.autoPaste}
+              >
+                Restore Clipboard · {settings.restoreClipboard ? "On" : "Off"}
+              </button>
+              <span className="mono-chip mono-chip-sm">{settings.hotkey}</span>
+            </div>
+          </div>
+        </div>
+
+        {/* Row 3: Custom Vocabulary */}
+        <div className="editorial-row">
+          <div className="editorial-row-main">
+            <div>
+              <div className="editorial-row-title">Custom Vocabulary</div>
+              <div className="editorial-row-desc">
+                Names, domain jargon, and বাংলা + English code-switching terms.
+              </div>
+            </div>
+            <div className="editorial-row-actions">
+              <span className="mono-caption">{settings.customVocabulary.length} terms</span>
+              <button
+                type="button"
+                className="tactile-chip chip-sm"
+                onClick={() => {
+                  setVocabText(settings.customVocabulary.join("\n"));
+                  setEditingVocab((v) => !v);
+                }}
+              >
+                {editingVocab ? "Cancel" : "Edit"}
+              </button>
+            </div>
+          </div>
+
+          {!editingVocab && settings.customVocabulary.length > 0 && (
+            <div className="vocab-preview-chips" lang="bn">
+              {settings.customVocabulary.slice(0, 12).map((term) => (
+                <span key={term} className="vocab-pill">
+                  {term}
+                </span>
+              ))}
+              {settings.customVocabulary.length > 12 && (
+                <span className="mono-caption">+{settings.customVocabulary.length - 12} more</span>
+              )}
+            </div>
+          )}
+
+          {editingVocab && (
+            <form className="inline-disclosure-col" onSubmit={handleSaveVocab}>
+              <textarea
+                className="editorial-textarea"
+                rows={3}
+                lang="bn"
+                value={vocabText}
+                onChange={(e) => setVocabText(e.target.value)}
+                placeholder={"কথা\nঢাকা\nTauri\nWhisper"}
+              />
+              <div className="disclosure-footer">
+                <span className="mono-caption">One term per line or comma-separated</span>
+                <button
+                  type="submit"
+                  className="cta-pill cta-pill-primary cta-pill-sm"
+                  disabled={saving}
+                >
+                  Save Vocabulary
+                </button>
+              </div>
+            </form>
+          )}
+        </div>
+
+        {/* Row 4: Local Offline Vulkan Models */}
+        <div className="editorial-row">
+          <div className="editorial-row-main">
+            <div>
+              <div className="editorial-row-title">Local Offline Models · Vulkan GPU</div>
+              <div className="editorial-row-desc">
+                Isolated worker terminates after 5 minutes idle so Optimus dGPUs return to D3cold
+                sleep.
+              </div>
+            </div>
+            <div className="editorial-row-actions">
+              <span className={`accent-tag ${workerStatus.running ? "tag-lilac" : "tag-muted"}`}>
                 {workerStatus.running
                   ? `Active (${workerStatus.device ?? "gpu"})`
                   : "0 MB VRAM · Idle"}
@@ -349,75 +315,75 @@ export function SettingsView({
               {workerStatus.running && (
                 <button
                   type="button"
-                  className="btn btn-secondary btn-sm"
+                  className="tactile-chip chip-sm"
                   onClick={() => onUnloadWorker()}
                 >
-                  Unload
+                  Unload GPU
                 </button>
               )}
             </div>
-          }
-        >
-          <div className="model-list">
+          </div>
+
+          <div className="model-grid">
             {models.map((m) => {
               const isDownloading = downloadProgress?.modelId === m.id;
-              const isSelected = localModelId === m.id;
+              const isSelected = settings.localModelId === m.id;
               return (
-                <div key={m.id} className={`model-row ${isSelected ? "selected" : ""}`}>
-                  <label className="model-main">
-                    <input
-                      type="radio"
-                      name="localModel"
-                      value={m.id}
-                      checked={isSelected}
-                      onChange={() => selectLocalModel(m.id)}
-                    />
-                    <div className="model-info">
-                      <div className="model-title">
-                        <strong>{m.name}</strong>
-                        <span className="muted small">{m.sizeLabel}</span>
-                        {m.recommended && (
-                          <span className="pill-status pill-status-accent">Recommended</span>
-                        )}
-                        {m.installed && (
-                          <span className="pill-status pill-status-ok">Installed</span>
-                        )}
-                      </div>
-                      <p className="muted small">{m.description}</p>
-                      {isDownloading && downloadProgress && (
-                        <div className="progress-wrap">
-                          <div
-                            className={`fluent-progress-track ${
-                              downloadProgress.percent === null ? "indeterminate" : ""
-                            }`}
-                          >
-                            <div
-                              className="fluent-progress-fill"
-                              style={
-                                downloadProgress.percent !== null
-                                  ? { width: `${downloadProgress.percent}%` }
-                                  : undefined
-                              }
-                            />
-                          </div>
-                          <span className="muted small">
-                            {formatMb(downloadProgress.downloadedBytes)}
-                            {downloadProgress.totalBytes
-                              ? ` / ${formatMb(downloadProgress.totalBytes)} (${
-                                  downloadProgress.percent ?? 0
-                                }%)`
-                              : ""}
-                          </span>
-                        </div>
-                      )}
-                    </div>
-                  </label>
+                <div
+                  key={m.id}
+                  className={`model-card ${isSelected ? "is-selected" : ""}`}
+                  onClick={() => patchSettings({ localModelId: m.id })}
+                  role="button"
+                  tabIndex={0}
+                  onKeyDown={(e) => {
+                    if (e.key === "Enter" || e.key === " ") {
+                      e.preventDefault();
+                      patchSettings({ localModelId: m.id });
+                    }
+                  }}
+                >
+                  <div className="model-card-top">
+                    <div className="model-card-name">{m.name}</div>
+                    <span className="mono-caption">{m.sizeLabel}</span>
+                  </div>
 
-                  <div className="model-actions">
+                  <p className="model-card-desc">{m.description}</p>
+
+                  {isDownloading && downloadProgress && (
+                    <div className="model-download-progress">
+                      <div
+                        className={`hairline-progress ${
+                          downloadProgress.percent === null ? "is-indeterminate" : ""
+                        }`}
+                      >
+                        <div
+                          className="hairline-progress-fill"
+                          style={
+                            downloadProgress.percent !== null
+                              ? { width: `${downloadProgress.percent}%` }
+                              : undefined
+                          }
+                        />
+                      </div>
+                      <span className="mono-caption">
+                        {formatMb(downloadProgress.downloadedBytes)}
+                        {downloadProgress.totalBytes
+                          ? ` / ${formatMb(downloadProgress.totalBytes)}`
+                          : ""}
+                      </span>
+                    </div>
+                  )}
+
+                  <div className="model-card-footer" onClick={(e) => e.stopPropagation()}>
+                    <div className="model-card-tags">
+                      {m.recommended && <span className="accent-tag tag-lilac">Recommended</span>}
+                      {m.installed && <span className="accent-tag tag-sun">Installed</span>}
+                    </div>
+
                     {m.installed ? (
                       <button
                         type="button"
-                        className="btn btn-secondary btn-sm"
+                        className="tactile-chip chip-sm"
                         onClick={() => triggerDelete(m.id)}
                         disabled={Boolean(downloadProgress)}
                       >
@@ -426,21 +392,21 @@ export function SettingsView({
                     ) : m.downloadUrl ? (
                       <button
                         type="button"
-                        className="btn btn-primary btn-sm"
+                        className="tactile-chip chip-sm is-active"
                         onClick={() => triggerDownload(m.id)}
                         disabled={Boolean(downloadProgress)}
                       >
                         {isDownloading ? "Downloading…" : "Download"}
                       </button>
                     ) : (
-                      <span className="muted small">Manual .bin</span>
+                      <span className="mono-caption">Manual .bin</span>
                     )}
                   </div>
                 </div>
               );
             })}
           </div>
-        </SettingsCard>
+        </div>
       </div>
     </section>
   );

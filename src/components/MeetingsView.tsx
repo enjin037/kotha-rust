@@ -9,22 +9,21 @@ import type {
   MeetingJobResult,
   MeetingProgressEvent,
 } from "../types";
-import { InfoBar, SettingsCard, ToggleSwitch } from "./FluentControls";
+import { InfoBar } from "./FluentControls";
 import {
+  ArrowRightIcon,
   CheckIcon,
-  CloudIcon,
   CopyIcon,
   DocumentWaveformIcon,
   FolderOpenIcon,
-  PeopleIcon,
-  SparkleIcon,
 } from "./Icons";
 
 interface MeetingsViewProps {
   hasApiKey: boolean;
+  onGoToSettings: () => void;
 }
 
-export function MeetingsView({ hasApiKey }: MeetingsViewProps) {
+export function MeetingsView({ hasApiKey, onGoToSettings }: MeetingsViewProps) {
   const [selectedPath, setSelectedPath] = useState<string | null>(null);
   const [isDragging, setIsDragging] = useState<boolean>(false);
   const [cloud, setCloud] = useState<boolean>(false);
@@ -154,186 +153,143 @@ export function MeetingsView({ hasApiKey }: MeetingsViewProps) {
   const fileName = selectedPath ? selectedPath.split(/[\\/]/).pop() : null;
 
   return (
-    <section className="page">
-      <header className="page-header">
-        <div>
-          <h2>Meetings</h2>
-          <p className="page-subtitle">
-            Private Vulkan GPU transcription and native <code>sherpa-onnx</code> speaker
-            diarization for long বাংলা + English recordings.
-          </p>
-        </div>
-        <span className={`status-badge ${running ? "transcribing" : "idle"}`}>
-          <span className={`status-dot ${running ? "transcribing" : "idle"}`} />
-          {running ? "Processing…" : "Ready"}
+    <section className="editorial-section">
+      <div className="section-eyebrow">
+        <span className="eyebrow-num">02</span>
+        <span>3-Hour Meetings</span>
+      </div>
+
+      <h2 className="editorial-subhead">
+        <span className="ink-strong">Drop a long recording.</span>{" "}
+        <span className="ink-muted">
+          Native Rust decoding, Vulkan transcription, and speaker-labeled Markdown.
         </span>
-      </header>
+      </h2>
 
       {error && <InfoBar severity="error" message={error} onDismiss={() => setError(null)} />}
 
-      <div className={`dropzone ${isDragging ? "is-dragging" : ""}`}>
+      <div className={`wash-dropzone ${isDragging ? "is-dragging" : ""}`}>
         <div className="dropzone-glyph">
-          <DocumentWaveformIcon size={24} />
+          <DocumentWaveformIcon size={22} />
         </div>
-        <h3>{fileName ?? "Drop .m4a or audio recording here"}</h3>
-        <p className="muted small">
-          {selectedPath
-            ? selectedPath
-            : "Supports iPhone Voice Memos (.m4a), .mp3, .wav, .flac, .ogg, and .aac — decoded natively in Rust."}
-        </p>
+        <div className="dropzone-copy">
+          <div className="dropzone-title">
+            {fileName ?? "Drop .m4a, .mp3, .wav, .flac, or iPhone Voice Memo here"}
+          </div>
+          <div className="dropzone-sub">
+            {selectedPath
+              ? selectedPath
+              : "Up to 3 hours — processed privately on your Vulkan GPU or via auto-deleted Gemini Files API."}
+          </div>
+        </div>
         <div className="dropzone-actions">
           <button
             type="button"
-            className="btn btn-secondary btn-with-icon"
+            className="tactile-chip"
             onClick={handleBrowseFile}
             disabled={running}
           >
-            <FolderOpenIcon size={15} />
-            <span>{selectedPath ? "Choose Different File…" : "Browse Audio File…"}</span>
+            <FolderOpenIcon size={14} />
+            <span>{selectedPath ? "Change File" : "Browse Audio"}</span>
           </button>
-          {selectedPath && (
-            <button
-              type="button"
-              className="btn btn-primary"
-              onClick={handleStartMeeting}
-              disabled={running}
-            >
-              {running ? "Transcribing…" : "Transcribe Meeting"}
-            </button>
-          )}
+          <button
+            type="button"
+            className="cta-pill cta-pill-primary cta-pill-sm"
+            onClick={handleStartMeeting}
+            disabled={running || !selectedPath}
+          >
+            {running ? "Transcribing…" : "Transcribe Meeting"}
+          </button>
         </div>
       </div>
 
-      <div className="section-group">
-        <div className="section-label">Pipeline Options</div>
-        <div className="settings-stack">
-          <SettingsCard
-            icon={<CloudIcon size={18} />}
-            title="Transcription Engine"
-            description={
-              cloud
-                ? "Uploads via Gemini Files API and deletes the remote file immediately on completion or error."
-                : "100% offline using your local Whisper GGML model on Vulkan GPU."
-            }
-            action={
-              <div className="segmented" role="radiogroup" aria-label="Meeting transcription mode">
-                <button
-                  type="button"
-                  role="radio"
-                  aria-checked={!cloud}
-                  className={`segmented-btn ${!cloud ? "active" : ""}`}
-                  onClick={() => setCloud(false)}
-                  disabled={running}
-                >
-                  Local Private
-                </button>
-                <button
-                  type="button"
-                  role="radio"
-                  aria-checked={cloud}
-                  className={`segmented-btn ${cloud ? "active" : ""}`}
-                  onClick={() => setCloud(true)}
-                  disabled={running}
-                >
-                  Cloud
-                </button>
-              </div>
-            }
-          >
-            {cloud && !hasApiKey && (
-              <InfoBar
-                severity="info"
-                message="Cloud Meeting Mode requires a Gemini API key saved in Settings."
-              />
-            )}
-          </SettingsCard>
+      <div className="flow-chip-row" aria-label="Meeting pipeline options">
+        <button
+          type="button"
+          className={`tactile-chip ${!cloud ? "is-active" : ""}`}
+          onClick={() => setCloud(false)}
+          disabled={running}
+        >
+          Local Vulkan · Free
+        </button>
+        <button
+          type="button"
+          className={`tactile-chip ${cloud ? "is-active" : ""}`}
+          onClick={() => setCloud(true)}
+          disabled={running}
+          title="Uploads via Gemini Files API and deletes immediately after completion or error"
+        >
+          Cloud · Auto-Delete
+        </button>
 
-          <SettingsCard
-            icon={<PeopleIcon size={18} />}
-            title="Speaker Diarization"
-            description="Label turns as SPEAKER_00, SPEAKER_01… using native sherpa-onnx models."
-            action={
-              <ToggleSwitch
-                checked={diarize}
-                onChange={setDiarize}
-                disabled={running}
-                label="Enable Speaker Diarization"
-              />
-            }
-          >
-            {!cloud && diarize && diarStatus && !diarStatus.installed && (
-              <div className="inline-pack-banner">
-                <div className="inline-pack-copy">
-                  <strong>ONNX Diarization Pack Required</strong>
-                  <span className="muted small">
-                    {diarDownloading
-                      ? `${diarDownloading.label} (${diarDownloading.percent}%)`
-                      : diarStatus.sizeLabel}
-                  </span>
-                </div>
-                <button
-                  type="button"
-                  className="btn btn-primary btn-sm"
-                  onClick={handleDownloadDiarization}
-                  disabled={Boolean(diarDownloading) || running}
-                >
-                  {diarDownloading ? "Downloading…" : "Download (~45 MB)"}
-                </button>
-              </div>
-            )}
-            {diarDownloading && (
-              <div className="fluent-progress-track">
-                <div
-                  className="fluent-progress-fill"
-                  style={{ width: `${diarDownloading.percent}%` }}
-                />
-              </div>
-            )}
-          </SettingsCard>
+        <span className="chip-divider" aria-hidden="true" />
 
-          <SettingsCard
-            icon={<SparkleIcon size={18} />}
-            title="Gemini Markdown Polish"
-            description={
-              hasApiKey
-                ? "Writes a cleaned .polished.md copy via gemini-helium while keeping timestamps & speakers verbatim."
-                : "Add a Gemini API key in Settings to enable transcript polishing."
-            }
-            action={
-              <ToggleSwitch
-                checked={polish}
-                onChange={setPolish}
-                disabled={running || !hasApiKey}
-                label="Enable Gemini Markdown Polish"
-              />
-            }
+        <button
+          type="button"
+          className={`tactile-chip ${diarize ? "is-active" : ""}`}
+          onClick={() => setDiarize((v) => !v)}
+          disabled={running}
+        >
+          Speakers · {diarize ? "On" : "Off"}
+        </button>
+
+        <button
+          type="button"
+          className={`tactile-chip ${polish ? "is-active" : ""}`}
+          onClick={() => setPolish((v) => !v)}
+          disabled={running || !hasApiKey}
+          title={
+            hasApiKey
+              ? "Writes a cleaned .polished.md via gemini-helium"
+              : "Add a Gemini API key in Settings to enable Markdown Polish"
+          }
+        >
+          Gemini Polish · {polish ? "On" : "Off"}
+        </button>
+
+        {cloud && !hasApiKey && (
+          <button type="button" className="tactile-chip chip-sun" onClick={onGoToSettings}>
+            <span>Needs Gemini Key</span>
+            <ArrowRightIcon size={12} />
+          </button>
+        )}
+
+        {!cloud && diarize && diarStatus && !diarStatus.installed && (
+          <button
+            type="button"
+            className="tactile-chip chip-lilac"
+            onClick={handleDownloadDiarization}
+            disabled={Boolean(diarDownloading) || running}
+          >
+            {diarDownloading
+              ? `${diarDownloading.label} (${diarDownloading.percent}%)`
+              : `Download ONNX Pack · ${diarStatus.sizeLabel}`}
+          </button>
+        )}
+      </div>
+
+      {diarDownloading && (
+        <div className="hairline-progress">
+          <div
+            className="hairline-progress-fill"
+            style={{ width: `${diarDownloading.percent}%` }}
           />
-        </div>
-      </div>
-
-      {!selectedPath && (
-        <div className="action-bar">
-          <button type="button" className="btn btn-primary" onClick={handleStartMeeting} disabled>
-            Transcribe Meeting
-          </button>
         </div>
       )}
 
       {running && progress && (
-        <div className="surface-card">
-          <div className="surface-card-header">
-            <span className="progress-title">{progress.detail}</span>
+        <div className="wash-card">
+          <div className="wash-card-header">
+            <span className="wash-card-title">{progress.detail}</span>
             {progress.percent !== null && (
-              <span className="pill-meta">{progress.percent}%</span>
+              <span className="mono-caption">{progress.percent}%</span>
             )}
           </div>
           <div
-            className={`fluent-progress-track ${
-              progress.percent === null ? "indeterminate" : ""
-            }`}
+            className={`hairline-progress ${progress.percent === null ? "is-indeterminate" : ""}`}
           >
             <div
-              className="fluent-progress-fill"
+              className="hairline-progress-fill"
               style={progress.percent !== null ? { width: `${progress.percent}%` } : undefined}
             />
           </div>
@@ -341,33 +297,23 @@ export function MeetingsView({ hasApiKey }: MeetingsViewProps) {
       )}
 
       {result && (
-        <div className="surface-card">
-          <div className="surface-card-header">
-            <div className="surface-card-heading">
-              <h3>Transcript Saved</h3>
-              <span className="pill-status pill-status-ok">
+        <div className="wash-card">
+          <div className="wash-card-header">
+            <div className="wash-card-meta">
+              <span className="wash-card-title">Transcript Saved</span>
+              <span className="accent-tag tag-lilac">
                 {result.mode} · {result.elapsedSec}s
                 {result.speakerCount > 0 ? ` · ${result.speakerCount} speakers` : ""}
               </span>
             </div>
-            <button
-              type="button"
-              className="btn btn-secondary btn-sm btn-with-icon"
-              onClick={handleCopyMarkdown}
-            >
-              {copied ? <CheckIcon size={14} /> : <CopyIcon size={14} />}
+            <button type="button" className="tactile-chip chip-sm" onClick={handleCopyMarkdown}>
+              {copied ? <CheckIcon size={13} /> : <CopyIcon size={13} />}
               <span>{copied ? "Copied" : "Copy"}</span>
             </button>
           </div>
-          <div className="result-paths muted small">
-            <div>
-              <strong>Markdown:</strong> <code>{result.outputPath}</code>
-            </div>
-            {result.polishedPath && (
-              <div>
-                <strong>Polished:</strong> <code>{result.polishedPath}</code>
-              </div>
-            )}
+          <div className="result-paths mono-caption">
+            <div>{result.outputPath}</div>
+            {result.polishedPath && <div>{result.polishedPath}</div>}
           </div>
           <pre className="markdown-preview" lang="bn">
             {result.markdownPreview}

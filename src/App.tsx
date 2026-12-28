@@ -1,14 +1,10 @@
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
+import { getCurrentWindow } from "@tauri-apps/api/window";
 import { DictationView } from "./components/DictationView";
 import { InfoBar } from "./components/FluentControls";
-import {
-  DocumentWaveformIcon,
-  KothaMarkIcon,
-  MicIcon,
-  SettingsIcon,
-} from "./components/Icons";
+import { DismissIcon, MaximizeIcon, MinimizeIcon, MoonIcon, SunIcon } from "./components/Icons";
 import { MeetingsView } from "./components/MeetingsView";
 import { SettingsView } from "./components/SettingsView";
 import type {
@@ -21,10 +17,12 @@ import type {
   DictationStatus,
   ModelCatalogEntry,
   ModelDownloadProgress,
+  TranscriptionMode,
   WorkerStatusInfo,
 } from "./types";
 
-type Tab = "dictation" | "meetings" | "settings";
+type SectionId = "dictation" | "meetings" | "settings";
+type ThemeChoice = "light" | "dark";
 
 const DEFAULT_SETTINGS: AppSettings = {
   mode: "auto",
@@ -36,8 +34,15 @@ const DEFAULT_SETTINGS: AppSettings = {
   workerIdleUnloadSecs: 300,
 };
 
+function getInitialTheme(): ThemeChoice {
+  const stored = window.localStorage.getItem("kotha-theme");
+  if (stored === "light" || stored === "dark") return stored;
+  return window.matchMedia("(prefers-color-scheme: dark)").matches ? "dark" : "light";
+}
+
 export default function App() {
-  const [activeTab, setActiveTab] = useState<Tab>("dictation");
+  const [activeSection, setActiveSection] = useState<SectionId>("dictation");
+  const [theme, setTheme] = useState<ThemeChoice>(getInitialTheme);
   const [status, setStatus] = useState<DictationStatus>("idle");
   const [audioLevel, setAudioLevel] = useState<number>(0);
   const [settings, setSettings] = useState<AppSettings>(DEFAULT_SETTINGS);
@@ -54,24 +59,60 @@ export default function App() {
   const [dictationError, setDictationError] = useState<string | null>(null);
   const [bootError, setBootError] = useState<string | null>(null);
 
+  const scrollRef = useRef<HTMLDivElement | null>(null);
+  const dictationRef = useRef<HTMLDivElement | null>(null);
+  const meetingsRef = useRef<HTMLDivElement | null>(null);
+  const settingsRef = useRef<HTMLDivElement | null>(null);
+
+  useEffect(() => {
+    document.documentElement.setAttribute("data-theme", theme);
+    window.localStorage.setItem("kotha-theme", theme);
+  }, [theme]);
+
+  useEffect(() => {
+    const root = scrollRef.current;
+    if (!root) return;
+
+    const entries: Array<[SectionId, HTMLElement | null]> = [
+      ["dictation", dictationRef.current],
+      ["meetings", meetingsRef.current],
+      ["settings", settingsRef.current],
+    ];
+
+    const observer = new IntersectionObserver(
+      (observed) => {
+        const visible = observed
+          .filter((entry) => entry.isIntersecting)
+          .sort((a, b) => b.intersectionRatio - a.intersectionRatio);
+        const top = visible[0]?.target.getAttribute("data-section") as SectionId | null;
+        if (top) setActiveSection(top);
+      },
+      {
+        root,
+        rootMargin: "-18% 0px -55% 0px",
+        threshold: [0.1, 0.35, 0.6],
+      },
+    );
+
+    for (const [, el] of entries) {
+      if (el) observer.observe(el);
+    }
+
+    return () => observer.disconnect();
+  }, []);
+
   useEffect(() => {
     const unlisteners: Array<() => void> = [];
 
     async function hydrate() {
       try {
-        const [micaActive, initialStatus, loadedSettings, keyPresent, catalog, worker] =
-          await Promise.all([
-            invoke<boolean>("is_mica_active").catch(() => false),
-            invoke<DictationStatus>("get_dictation_state"),
-            invoke<AppSettings>("get_settings"),
-            invoke<boolean>("has_api_key"),
-            invoke<ModelCatalogEntry[]>("list_models"),
-            invoke<WorkerStatusInfo>("get_worker_status"),
-          ]);
-
-        if (micaActive) {
-          document.documentElement.classList.add("mica-active");
-        }
+        const [initialStatus, loadedSettings, keyPresent, catalog, worker] = await Promise.all([
+          invoke<DictationStatus>("get_dictation_state"),
+          invoke<AppSettings>("get_settings"),
+          invoke<boolean>("has_api_key"),
+          invoke<ModelCatalogEntry[]>("list_models"),
+          invoke<WorkerStatusInfo>("get_worker_status"),
+        ]);
 
         setStatus(initialStatus);
         setSettings(loadedSettings);
@@ -123,6 +164,17 @@ export default function App() {
     };
   }, []);
 
+  function scrollToSection(section: SectionId) {
+    setActiveSection(section);
+    const target =
+      section === "dictation"
+        ? dictationRef.current
+        : section === "meetings"
+          ? meetingsRef.current
+          : settingsRef.current;
+    target?.scrollIntoView({ behavior: "smooth", block: "start" });
+  }
+
   async function handleToggleDictation() {
     setDictationError(null);
     const next = await invoke<DictationStatus>("toggle_dictation");
@@ -132,6 +184,10 @@ export default function App() {
   async function handleSaveSettings(next: AppSettings) {
     const saved = await invoke<AppSettings>("save_settings", { newSettings: next });
     setSettings(saved);
+  }
+
+  async function handleQuickModeChange(nextMode: TranscriptionMode) {
+    await handleSaveSettings({ ...settings, mode: nextMode });
   }
 
   async function handleSaveApiKey(apiKey: string) {
@@ -165,16 +221,27 @@ export default function App() {
     setWorkerStatus(updated);
   }
 
-  const footerStatusText =
+  async function handleWindowAction(action: "minimize" | "maximize" | "hide") {
+    try {
+      const win = getCurrentWindow();
+      if (action === "minimize") await win.minimize();
+      else if (action === "maximize") await win.toggleMaximize();
+      else await win.hide();
+    } catch {
+      // Browser preview outside Tauri
+    }
+  }
+
+  const vramStatusLabel =
     status === "listening"
       ? "Listening"
       : status === "transcribing"
         ? "Transcribing…"
         : workerStatus.running
-          ? `Local GPU Active (${workerStatus.device ?? "gpu"})`
+          ? `GPU · ${workerStatus.device ?? "active"}`
           : "0 MB VRAM · Idle";
 
-  const footerDotClass =
+  const vramDotClass =
     status === "listening"
       ? "listening"
       : status === "transcribing"
@@ -184,58 +251,88 @@ export default function App() {
           : "idle";
 
   return (
-    <div className="app-shell">
-      <aside className="nav-rail" aria-label="Main navigation">
-        <div className="brand">
-          <span className="brand-icon">
-            <KothaMarkIcon size={20} />
+    <div className="editorial-shell">
+      <header className="pill-dock-bar" data-tauri-drag-region>
+        <div className="dock-left" data-tauri-drag-region>
+          <span className="dock-brand" data-tauri-drag-region>
+            <strong>Kotha</strong>
+            <span className="dock-brand-bn">কথা</span>
           </span>
-          <div className="brand-copy">
-            <h1>Kotha</h1>
-            <span className="brand-sub">কথা · v0.2.0</span>
-          </div>
+          <span className="dock-status-pill" title={vramStatusLabel}>
+            <span className={`status-dot ${vramDotClass}`} />
+            <span>{vramStatusLabel}</span>
+          </span>
         </div>
 
-        <nav className="nav-list">
-          <button
-            type="button"
-            className={`nav-item ${activeTab === "dictation" ? "active" : ""}`}
-            aria-current={activeTab === "dictation" ? "page" : undefined}
-            onClick={() => setActiveTab("dictation")}
-          >
-            <MicIcon size={16} />
-            <span>Dictation</span>
-          </button>
-          <button
-            type="button"
-            className={`nav-item ${activeTab === "meetings" ? "active" : ""}`}
-            aria-current={activeTab === "meetings" ? "page" : undefined}
-            onClick={() => setActiveTab("meetings")}
-          >
-            <DocumentWaveformIcon size={16} />
-            <span>Meetings</span>
-          </button>
-          <button
-            type="button"
-            className={`nav-item ${activeTab === "settings" ? "active" : ""}`}
-            aria-current={activeTab === "settings" ? "page" : undefined}
-            onClick={() => setActiveTab("settings")}
-          >
-            <SettingsIcon size={16} />
-            <span>Settings</span>
-          </button>
+        <nav className="dock-center" aria-label="Sections">
+          <div className="dock-pill-group">
+            <button
+              type="button"
+              className={`dock-pill ${activeSection === "dictation" ? "active" : ""}`}
+              onClick={() => scrollToSection("dictation")}
+            >
+              Dictate
+            </button>
+            <button
+              type="button"
+              className={`dock-pill ${activeSection === "meetings" ? "active" : ""}`}
+              onClick={() => scrollToSection("meetings")}
+            >
+              Meetings
+            </button>
+            <button
+              type="button"
+              className={`dock-pill ${activeSection === "settings" ? "active" : ""}`}
+              onClick={() => scrollToSection("settings")}
+            >
+              Settings
+            </button>
+          </div>
         </nav>
 
-        <div className="nav-footer">
-          <div className="vram-strip" title={footerStatusText}>
-            <span className={`status-dot ${footerDotClass}`} />
-            <span className="vram-strip-label">{footerStatusText}</span>
+        <div className="dock-right" data-tauri-drag-region>
+          <button
+            type="button"
+            className="dock-icon-pill"
+            onClick={() => setTheme((t) => (t === "light" ? "dark" : "light"))}
+            aria-label={`Switch to ${theme === "light" ? "dark" : "light"} mode`}
+            title={`Switch to ${theme === "light" ? "dark" : "light"} mode`}
+          >
+            {theme === "light" ? <MoonIcon size={14} /> : <SunIcon size={14} />}
+          </button>
+
+          <div className="win-controls">
+            <button
+              type="button"
+              className="win-btn"
+              onClick={() => handleWindowAction("minimize")}
+              aria-label="Minimize window"
+            >
+              <MinimizeIcon size={13} />
+            </button>
+            <button
+              type="button"
+              className="win-btn"
+              onClick={() => handleWindowAction("maximize")}
+              aria-label="Maximize or restore window"
+            >
+              <MaximizeIcon size={12} />
+            </button>
+            <button
+              type="button"
+              className="win-btn win-btn-close"
+              onClick={() => handleWindowAction("hide")}
+              aria-label="Hide to system tray"
+              title="Hide to system tray"
+            >
+              <DismissIcon size={13} />
+            </button>
           </div>
         </div>
-      </aside>
+      </header>
 
-      <main className="content-stage">
-        <div className="content-inner">
+      <main className="editorial-canvas" ref={scrollRef}>
+        <div className="canvas-inner">
           {bootError && (
             <InfoBar
               severity="error"
@@ -244,7 +341,7 @@ export default function App() {
             />
           )}
 
-          {activeTab === "dictation" && (
+          <div ref={dictationRef} data-section="dictation" className="canvas-section">
             <DictationView
               status={status}
               audioLevel={audioLevel}
@@ -256,13 +353,16 @@ export default function App() {
               error={dictationError}
               onDismissError={() => setDictationError(null)}
               onToggle={handleToggleDictation}
-              onGoToSettings={() => setActiveTab("settings")}
+              onModeChange={handleQuickModeChange}
+              onGoToSettings={() => scrollToSection("settings")}
             />
-          )}
+          </div>
 
-          {activeTab === "meetings" && <MeetingsView hasApiKey={hasApiKey} />}
+          <div ref={meetingsRef} data-section="meetings" className="canvas-section">
+            <MeetingsView hasApiKey={hasApiKey} onGoToSettings={() => scrollToSection("settings")} />
+          </div>
 
-          {activeTab === "settings" && (
+          <div ref={settingsRef} data-section="settings" className="canvas-section">
             <SettingsView
               settings={settings}
               hasApiKey={hasApiKey}
@@ -276,7 +376,12 @@ export default function App() {
               onDeleteModel={handleDeleteModel}
               onUnloadWorker={handleUnloadWorker}
             />
-          )}
+          </div>
+
+          <footer className="editorial-footer">
+            <span className="mono-caption">kotha v0.3.0 · কথা</span>
+            <span className="mono-caption">pure rust · 0 mb vram idle</span>
+          </footer>
         </div>
       </main>
     </div>

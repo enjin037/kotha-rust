@@ -4,9 +4,9 @@ A fast, 100% pure-Rust Windows desktop app (Tauri v2 + React + TypeScript) for *
 
 ## Features
 
-- **Windows 11 Fluent 2 Desktop UI & Floating Dictation HUD (`v0.2.0`):**
-  - Native Windows 11 **Mica** backdrop (with clean solid fallback on Windows 10), automatic Light/Dark system theme sync, PowerToys-style `SettingsCard` rows, and monochrome Fluent System Icons.
-  - **`smooth.exe`-style Floating Dictation Pill HUD:** Bottom-center frosted glass island (`focusable: false`, click-through, 0 MB VRAM) with a real-time 20 Hz RMS audio waveform and expanding live `বাংলা` + English interim preview.
+- **Editorial Canvas & 0 MB VRAM Liquid-Metal Voice Orb (`v0.3.0`):**
+  - Frameless continuous **Editorial Canvas** with a centered **Floating Pill Dock** (`Dictate` · `Meetings` · `Settings`), warm Light/Obsidian Dark themes with 1-click toggle, inline tactile pill chips, and a pure CSS/SVG liquid-metal **Voice Orb** (0 MB VRAM, zero WebGL).
+  - **Floating HUD Pill (`Ctrl+Alt+Space`):** Bottom-center frosted pill (`focusable: false`, click-through, 0 MB VRAM) with the mini iridescent Voice Orb, live 20 Hz RMS audio bars, and two-tone streaming `বাংলা` + English preview.
 - **Live Global Dictation (`Ctrl+Alt+Space`):**
   - **Tier 1 (0 MB VRAM, <500 ms):** Real-time WebSocket streaming via `gemini-transcribe-live-1` (`v1beta` `BidiGenerateContent`, `SMART` mode + custom vocabulary).
   - **Tier 2 (Cloud Fallback):** Unary REST fallback via `gemini-transcribe-1` (`v1beta` Interactions API, 20s timeout, `store: false`).
