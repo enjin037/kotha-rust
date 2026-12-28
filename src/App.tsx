@@ -206,7 +206,7 @@ export default function App() {
       <header className="pill-dock-bar" data-tauri-drag-region>
         <div className="dock-left" data-tauri-drag-region>
           <span className="dock-brand dock-drag-pass">
-            <strong>Kotha</strong>
+            <strong>kotha</strong>
             <span className="dock-brand-sep">·</span>
             <span className="dock-brand-bn">কথা</span>
           </span>

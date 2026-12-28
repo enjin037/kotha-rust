@@ -28,6 +28,14 @@ _Avoid_: Engine, daemon
 A cataloged offline speech model together with its download source, intended language role (Bangla+English code-switching, Bangla-only, or English-only), and inference constraints (such as whether segment timestamps are supported).
 _Avoid_: Checkpoint, weight file, model preset
 
+**Local LLM Worker**:
+An isolated, on-demand `llama-server` (Vulkan) child process used for offline Speech-LLM transcription (**Gemma 4 E2B-it**) and **Dual-Pass Fusion**, managed under the same inactivity unload timer as the **Local GPU Worker** so the discrete GPU returns to 0 MB VRAM idle sleep.
+_Avoid_: LLM daemon, inference server
+
+**Dual-Pass Fusion**:
+An offline **Dictation** pipeline that transcribes one clip with both a Bangladeshi Bengali specialist model and a multilingual English-capable Whisper model, then fuses both drafts with a small local LLM into punctuated **Mixed-Script Output**.
+_Avoid_: Ensemble, post-processing hack
+
 ## Interface
 
 **Editorial Canvas**:

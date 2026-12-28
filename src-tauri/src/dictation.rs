@@ -1,7 +1,8 @@
 use crate::audio::{encode_wav_pcm16_mono, AudioRecorder, TARGET_SAMPLE_RATE};
 use crate::gemini_live::{self, DEFAULT_LIVE_MODEL};
 use crate::gemini_unary::{self, DEFAULT_UNARY_MODEL};
-use crate::models::{self, ResolvedLocalModel};
+use crate::llama_worker::LlamaWorkerManager;
+use crate::models::{self, ModelEngine, ResolvedLocalModel};
 use crate::paste;
 use crate::secrets;
 use crate::settings::{self, AppSettings, TranscriptionMode};
@@ -375,7 +376,7 @@ fn stop_dictation(app: &AppHandle) -> DictationStatus {
             }
         }
 
-        // 5. Tier 3: Isolated local `whisper-rs` Vulkan GPU worker (Local mode, or Auto fallback on real cloud error/no key)
+        // 5. Tier 3: Isolated local GPU worker (`whisper-rs` Vulkan or on-demand `llama-server` Vulkan)
         let allow_local = session.settings.mode == TranscriptionMode::Local
             || (session.settings.mode == TranscriptionMode::Auto
                 && !cloud_confirmed_silence
@@ -383,32 +384,168 @@ fn stop_dictation(app: &AppHandle) -> DictationStatus {
 
         if final_text.is_empty() && allow_local {
             if let Some(local_model) = session.local_model.clone() {
-                let worker_mgr = app_handle.state::<WhisperWorkerManager>().inner().clone();
-                let audio_for_local = recorded.clone();
-                let prompt = local_model.build_initial_prompt(&session.settings.custom_vocabulary);
+                let whisper_mgr = app_handle.state::<WhisperWorkerManager>().inner().clone();
+                let llama_mgr = app_handle.state::<LlamaWorkerManager>().inner().clone();
 
-                let local_res = tauri::async_runtime::spawn_blocking(move || {
-                    worker_mgr.transcribe(&local_model, &audio_for_local, prompt.as_deref())
-                })
-                .await;
+                match local_model.inference.engine {
+                    ModelEngine::Whisper => {
+                        // Mutual exclusion on 6 GB VRAM: unload llama-server before running Whisper.
+                        llama_mgr.unload();
+                        let audio_for_local = recorded.clone();
+                        let prompt =
+                            local_model.build_initial_prompt(&session.settings.custom_vocabulary);
 
-                match local_res {
-                    Ok(Ok((text, device))) if !text.trim().is_empty() => {
-                        final_text = text.trim().to_string();
-                        backend_used = format!("whisper-rs ({device})");
+                        let local_res = tauri::async_runtime::spawn_blocking(move || {
+                            whisper_mgr.transcribe(
+                                &local_model,
+                                &audio_for_local,
+                                prompt.as_deref(),
+                            )
+                        })
+                        .await;
+
+                        match local_res {
+                            Ok(Ok((text, device))) if !text.trim().is_empty() => {
+                                final_text = text.trim().to_string();
+                                backend_used = format!("whisper-rs ({device})");
+                            }
+                            Ok(Ok(_)) => {}
+                            Ok(Err(err)) => errors.push(format!("Local worker: {err}")),
+                            Err(join_err) => {
+                                errors.push(format!("Local worker join error: {join_err}"))
+                            }
+                        }
                     }
-                    Ok(Ok(_)) => {
-                        // Silence/blank
+                    ModelEngine::Gemma4Audio => {
+                        // Mutual exclusion on 6 GB VRAM: unload Whisper before loading Gemma 4 E2B-it (~4.2 GB).
+                        whisper_mgr.unload();
+                        match (
+                            app_handle.path().app_data_dir(),
+                            local_model.gemma4_paths(),
+                        ) {
+                            (Ok(data_dir), Some((model_path, mmproj_path))) => {
+                                let wav_bytes =
+                                    encode_wav_pcm16_mono(&recorded, TARGET_SAMPLE_RATE);
+                                match llama_mgr
+                                    .transcribe_gemma4_audio(
+                                        &data_dir,
+                                        model_path,
+                                        mmproj_path,
+                                        &wav_bytes,
+                                        &session.settings.custom_vocabulary,
+                                        local_model.inference.normalize_nfc,
+                                    )
+                                    .await
+                                {
+                                    Ok((text, device)) if !text.trim().is_empty() => {
+                                        final_text = text.trim().to_string();
+                                        backend_used = format!("llama-server ({device})");
+                                    }
+                                    Ok(_) => {}
+                                    Err(err) => errors.push(format!("Gemma 4 worker: {err}")),
+                                }
+                            }
+                            _ => errors.push(
+                                "Gemma 4 E2B-it audio artifacts are incomplete.".to_string(),
+                            ),
+                        }
                     }
-                    Ok(Err(err)) => {
-                        errors.push(format!("Local worker: {err}"));
-                    }
-                    Err(join_err) => {
-                        errors.push(format!("Local worker join error: {join_err}"));
+                    ModelEngine::DualPassWhisperLlama => {
+                        match (
+                            app_handle.path().app_data_dir(),
+                            local_model.dual_pass_components(),
+                        ) {
+                            (Ok(data_dir), Some((bn_model, en_model, fuser_path))) => {
+                                // Free VRAM if llama-server currently holds Gemma 4 (or any model other than the fuser).
+                                llama_mgr.unload_if_model_differs(fuser_path);
+                                let audio_for_dual = recorded.clone();
+                                let vocab = session.settings.custom_vocabulary.clone();
+                                let en_prompt = en_model.build_initial_prompt(&vocab);
+                                let bn_prompt = bn_model.build_initial_prompt(&vocab);
+                                let whisper_for_passes = whisper_mgr.clone();
+
+                                let dual_res = tauri::async_runtime::spawn_blocking(move || {
+                                    let (draft_bn, _) = whisper_for_passes.transcribe(
+                                        &bn_model,
+                                        &audio_for_dual,
+                                        bn_prompt.as_deref(),
+                                    )?;
+                                    let (draft_en, _) = whisper_for_passes.transcribe(
+                                        &en_model,
+                                        &audio_for_dual,
+                                        en_prompt.as_deref(),
+                                    )?;
+                                    Ok::<(String, String), String>((draft_bn, draft_en))
+                                })
+                                .await;
+
+                                match dual_res {
+                                    Ok(Ok((draft_bn, draft_en)))
+                                        if !draft_bn.trim().is_empty()
+                                            || !draft_en.trim().is_empty() =>
+                                    {
+                                        let fuse_attempt = llama_mgr
+                                            .fuse_dual_pass_transcript(
+                                                &data_dir,
+                                                fuser_path,
+                                                &draft_bn,
+                                                &draft_en,
+                                                &vocab,
+                                                local_model.inference.normalize_nfc,
+                                            )
+                                            .await;
+
+                                        // If 6 GB VRAM was tight while Whisper was resident, unload Whisper and retry fusion once.
+                                        let fuse_res = match fuse_attempt {
+                                            Ok(ok) => Ok(ok),
+                                            Err(_) => {
+                                                whisper_mgr.unload();
+                                                llama_mgr
+                                                    .fuse_dual_pass_transcript(
+                                                        &data_dir,
+                                                        fuser_path,
+                                                        &draft_bn,
+                                                        &draft_en,
+                                                        &vocab,
+                                                        local_model.inference.normalize_nfc,
+                                                    )
+                                                    .await
+                                            }
+                                        };
+
+                                        match fuse_res {
+                                            Ok((fused, device)) if !fused.trim().is_empty() => {
+                                                final_text = fused.trim().to_string();
+                                                backend_used = format!("dual-pass ({device})");
+                                            }
+                                            _ => {
+                                                let fallback = if !draft_en.trim().is_empty() {
+                                                    draft_en.trim().to_string()
+                                                } else {
+                                                    draft_bn.trim().to_string()
+                                                };
+                                                final_text = fallback;
+                                                backend_used =
+                                                    "dual-pass (whisper fallback)".to_string();
+                                            }
+                                        }
+                                    }
+                                    Ok(Ok(_)) => {}
+                                    Ok(Err(err)) => {
+                                        errors.push(format!("Dual-Pass Whisper: {err}"))
+                                    }
+                                    Err(join_err) => errors
+                                        .push(format!("Dual-Pass join error: {join_err}")),
+                                }
+                            }
+                            _ => errors.push(
+                                "Dual-Pass Mixed-Script artifacts are incomplete.".to_string(),
+                            ),
+                        }
                     }
                 }
             } else if session.settings.mode == TranscriptionMode::Local {
-                errors.push("Selected local Whisper model is not downloaded.".to_string());
+                errors.push("Selected local model is not downloaded.".to_string());
             }
         }
 

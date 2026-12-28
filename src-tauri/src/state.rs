@@ -12,9 +12,9 @@ pub enum DictationStatus {
 impl DictationStatus {
     pub fn tray_tooltip(self) -> &'static str {
         match self {
-            DictationStatus::Idle => "Kotha (কথা) — Idle",
-            DictationStatus::Listening => "Kotha (কথা) — Listening… (press Ctrl+Alt+Space to stop)",
-            DictationStatus::Transcribing => "Kotha (কথা) — Transcribing…",
+            DictationStatus::Idle => "kotha (কথা) — Idle",
+            DictationStatus::Listening => "kotha (কথা) — Listening… (press Ctrl+Alt+Space to stop)",
+            DictationStatus::Transcribing => "kotha (কথা) — Transcribing…",
         }
     }
 }
