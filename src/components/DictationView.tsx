@@ -1,5 +1,7 @@
-import { useState } from "react";
+import { useEffect, useState } from "react";
+import { listen } from "@tauri-apps/api/event";
 import type {
+  DictationAudioLevelPayload,
   DictationCompletedPayload,
   DictationStatus,
   TranscriptionMode,
@@ -11,7 +13,6 @@ import { splitInterimWords } from "../utils";
 
 interface DictationViewProps {
   status: DictationStatus;
-  audioLevel: number;
   hotkey: string;
   mode: TranscriptionMode;
   hasApiKey: boolean;
@@ -31,7 +32,6 @@ const MODE_TAG: Record<TranscriptionMode, string> = {
 
 export function DictationView({
   status,
-  audioLevel,
   hotkey,
   mode,
   hasApiKey,
@@ -43,9 +43,30 @@ export function DictationView({
   onGoToSettings,
 }: DictationViewProps) {
   const [copied, setCopied] = useState(false);
+  const [audioLevel, setAudioLevel] = useState(0);
 
   const isListening = status === "listening";
   const isTranscribing = status === "transcribing";
+
+  // Subscribe to 20 Hz RMS audio levels only while listening so App/Meetings/Settings never re-render.
+  useEffect(() => {
+    if (!isListening) {
+      setAudioLevel(0);
+      return;
+    }
+    let active = true;
+    let unlisten: (() => void) | null = null;
+    listen<DictationAudioLevelPayload>("dictation-audio-level", (event) => {
+      if (active) setAudioLevel(event.payload.level);
+    }).then((fn) => {
+      if (active) unlisten = fn;
+      else fn();
+    });
+    return () => {
+      active = false;
+      if (unlisten) unlisten();
+    };
+  }, [isListening]);
 
   async function handleCopyLast() {
     if (!lastResult?.text) return;

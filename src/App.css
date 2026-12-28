@@ -408,6 +408,11 @@ body,
   justify-content: center;
 }
 
+.canvas-stage:not(.is-active) .voice-orb,
+.canvas-stage:not(.is-active) .voice-orb * {
+  animation-play-state: paused !important;
+}
+
 @media (prefers-reduced-motion: reduce) {
   .canvas-stage {
     transition: opacity 0.12s ease;
@@ -605,8 +610,12 @@ body,
     rgba(0, 157, 255, 0.55)
   );
   filter: blur(12px);
-  animation: orb-spin 7s linear infinite;
   transition: opacity 0.2s ease;
+}
+
+.voice-orb.is-listening .voice-orb-halo,
+.voice-orb.is-transcribing .voice-orb-halo {
+  animation: orb-spin 5s linear infinite;
 }
 
 .voice-orb-mini .voice-orb-halo {

@@ -188,6 +188,12 @@ fn spawn_worker_idle_watchdog(app: AppHandle) {
         let mut interval = tokio::time::interval(Duration::from_secs(15));
         loop {
             interval.tick().await;
+            let worker = app.state::<WhisperWorkerManager>().inner().clone();
+            // Zero disk I/O and zero blocking-thread spawns while the local GPU worker is already unloaded.
+            if !worker.status().running {
+                continue;
+            }
+
             let idle_secs = app
                 .path()
                 .app_config_dir()
@@ -196,7 +202,6 @@ fn spawn_worker_idle_watchdog(app: AppHandle) {
                 .map(|s| s.worker_idle_unload_secs)
                 .unwrap_or(300);
 
-            let worker = app.state::<WhisperWorkerManager>().inner().clone();
             let _ = tauri::async_runtime::spawn_blocking(move || {
                 worker.unload_if_idle(Duration::from_secs(idle_secs));
             })
@@ -279,6 +284,9 @@ fn setup_global_hotkey(app: &tauri::App) -> Result<(), Box<dyn std::error::Error
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     tauri::Builder::default()
+        .plugin(tauri_plugin_single_instance::init(|app, _args, _cwd| {
+            show_main_window(app);
+        }))
         .manage(DictationState::default())
         .manage(DictationController::default())
         .manage(WhisperWorkerManager::new())

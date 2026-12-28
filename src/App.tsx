@@ -15,7 +15,6 @@ import {
 } from "./theme";
 import type {
   AppSettings,
-  DictationAudioLevelPayload,
   DictationCompletedPayload,
   DictationErrorPayload,
   DictationEventPayload,
@@ -44,7 +43,6 @@ export default function App() {
   const [activeStage, setActiveStage] = useState<StageId>("dictation");
   const [theme, setTheme] = useState<ThemeChoice>(getResolvedTheme);
   const [status, setStatus] = useState<DictationStatus>("idle");
-  const [audioLevel, setAudioLevel] = useState<number>(0);
   const [settings, setSettings] = useState<AppSettings>(DEFAULT_SETTINGS);
   const [hasApiKey, setHasApiKey] = useState<boolean>(false);
   const [models, setModels] = useState<ModelCatalogEntry[]>([]);
@@ -85,15 +83,10 @@ export default function App() {
             setStatus(event.payload.status);
             if (event.payload.status === "listening") {
               setDictationError(null);
-            } else {
-              setAudioLevel(0);
             }
           }),
           await listen<DictationInterimPayload>("dictation-interim", (event) => {
             setInterimText(event.payload.text);
-          }),
-          await listen<DictationAudioLevelPayload>("dictation-audio-level", (event) => {
-            setAudioLevel(event.payload.level);
           }),
           await listen<DictationCompletedPayload>("dictation-completed", async (event) => {
             setLastResult(event.payload);
@@ -307,7 +300,6 @@ export default function App() {
               )}
               <DictationView
                 status={status}
-                audioLevel={audioLevel}
                 hotkey={settings.hotkey}
                 mode={settings.mode}
                 hasApiKey={hasApiKey}
@@ -359,7 +351,7 @@ export default function App() {
               />
 
               <footer className="editorial-footer">
-                <span className="mono-caption">kotha v0.3.0 · কথা</span>
+                <span className="mono-caption">kotha v0.3.1 · কথা</span>
                 <span className="mono-caption">pure rust · 0 mb vram idle</span>
               </footer>
             </div>
