@@ -326,7 +326,7 @@ async fn transcribe_meeting_cloud(
     emit_progress(
         app,
         "uploading",
-        "Uploading audio to Gemini Files API (will be auto-deleted after transcription)…",
+        "uploading audio to gemini files api (will be auto-deleted after transcription)…",
         Some(10),
     );
 
@@ -373,7 +373,7 @@ async fn transcribe_meeting_cloud(
         emit_progress(
             app,
             "transcribing",
-            "Starting background transcription on gemini-transcribe-1…",
+            "starting background transcription on gemini-transcribe-1…",
             Some(25),
         );
 
@@ -464,7 +464,7 @@ async fn transcribe_meeting_cloud(
             emit_progress(
                 app,
                 "transcribing",
-                format!("Transcribing in Gemini cloud (status: {status}, poll #{poll_count})…"),
+                format!("transcribing in gemini cloud (status: {status}, poll #{poll_count})…"),
                 Some(pct),
             );
 
@@ -514,7 +514,7 @@ async fn transcribe_meeting_cloud(
         emit_progress(
             app,
             "cleanup",
-            "Deleting uploaded audio file from Gemini Files API…",
+            "deleting uploaded audio file from gemini files api…",
             Some(95),
         );
         delete_uploaded_file_best_effort(&client, api_key, &name).await;
@@ -554,7 +554,7 @@ async fn polish_markdown_with_gemini(
         emit_progress(
             app,
             "polishing",
-            format!("Polishing transcript chunk {}/{total} ({DEFAULT_POLISH_MODEL})…", idx + 1),
+            format!("polishing transcript chunk {}/{total} ({DEFAULT_POLISH_MODEL})…", idx + 1),
             Some(pct),
         );
 
@@ -640,7 +640,7 @@ pub async fn run_meeting_job(
             DEFAULT_UNARY_MODEL,
             started.elapsed().as_secs_f64(),
         );
-        (md, 0, 1, format!("Cloud ({DEFAULT_UNARY_MODEL})"))
+        (md, 0, 1, format!("cloud ({DEFAULT_UNARY_MODEL})"))
     } else {
         let local_model =
             models::resolve_meeting_model(&data_dir, &app_settings.local_model_id)?;
@@ -649,11 +649,12 @@ pub async fn run_meeting_job(
             &app,
             "decoding",
             format!(
-                "Decoding {} to 16 kHz mono audio…",
+                "decoding {} to 16 khz mono audio…",
                 audio_path
                     .file_name()
                     .and_then(|n| n.to_str())
                     .unwrap_or("audio")
+                    .to_lowercase()
             ),
             Some(5),
         );
@@ -662,13 +663,13 @@ pub async fn run_meeting_job(
             audio_decode::decode_audio_file_to_16k_mono(&decode_path)
         })
         .await
-        .map_err(|err| format!("Audio decode task failed: {err}"))??;
+        .map_err(|err| format!("audio decode task failed: {err}"))??;
 
         let duration_str = format_timestamp((samples_16k.len() as f64) / 16_000.0);
         emit_progress(
             &app,
             "transcribing",
-            format!("Transcribing {duration_str} locally on Vulkan GPU…"),
+            format!("transcribing {duration_str} locally on vulkan gpu…"),
             Some(10),
         );
 
@@ -687,14 +688,14 @@ pub async fn run_meeting_job(
                     emit_progress(
                         &app_for_progress,
                         "transcribing",
-                        format!("Transcribing locally ({pct}%)…"),
+                        format!("transcribing locally ({pct}%)…"),
                         Some(pct),
                     );
                 },
             )
         })
         .await
-        .map_err(|err| format!("Whisper meeting task failed: {err}"))??;
+        .map_err(|err| format!("whisper meeting task failed: {err}"))??;
 
         let mut diarized_ok = false;
         if req.diarize {
@@ -703,7 +704,7 @@ pub async fn run_meeting_job(
                 emit_progress(
                     &app,
                     "diarizing",
-                    "Identifying speakers with sherpa-onnx (pyannote-3.0 + 3D-Speaker)…",
+                    "identifying speakers with sherpa-onnx (pyannote-3.0 + 3d-speaker)…",
                     Some(0),
                 );
                 let data_dir_clone = data_dir.clone();
@@ -717,14 +718,14 @@ pub async fn run_meeting_job(
                             emit_progress(
                                 &app_for_diar,
                                 "diarizing",
-                                format!("Diarizing speakers ({pct}%)…"),
+                                format!("diarizing speakers ({pct}%)…"),
                                 Some(pct),
                             );
                         },
                     )
                 })
                 .await
-                .map_err(|err| format!("Diarization task failed: {err}"))??;
+                .map_err(|err| format!("diarization task failed: {err}"))??;
 
                 diarization::assign_speakers_to_segments(&mut segments, &spans);
                 diarized_ok = true;
@@ -732,7 +733,7 @@ pub async fn run_meeting_job(
                 emit_progress(
                     &app,
                     "diarizing",
-                    "Diarization ONNX models not installed — saving timestamped paragraphs.",
+                    "diarization onnx models not installed — saving timestamped paragraphs.",
                     None,
                 );
             }
@@ -747,7 +748,7 @@ pub async fn run_meeting_job(
             diarized_ok,
             started.elapsed().as_secs_f64(),
         );
-        (md, speakers, seg_count, format!("Local ({device})"))
+        (md, speakers, seg_count, format!("local ({})", device.to_lowercase()))
     };
 
     fs::write(&out_path, &markdown)
@@ -774,7 +775,7 @@ pub async fn run_meeting_job(
         }
     }
 
-    emit_progress(&app, "done", "Transcript saved!", Some(100));
+    emit_progress(&app, "done", "transcript saved!", Some(100));
 
     Ok(MeetingJobResult {
         output_path: out_path.display().to_string(),

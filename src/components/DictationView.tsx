@@ -1,42 +1,39 @@
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { listen } from "@tauri-apps/api/event";
 import type {
   DictationAudioLevelPayload,
   DictationCompletedPayload,
   DictationStatus,
+  GpuBackend,
   TranscriptionMode,
 } from "../types";
-import { InfoBar } from "./InfoBar";
+import { STAGE_QUOTES, formatHotkeyLabel } from "../utils";
 import { ArrowRightIcon, CheckIcon, CopyIcon } from "./Icons";
+import { InfoBar } from "./InfoBar";
 import { VoiceOrb } from "./VoiceOrb";
-import { splitInterimWords } from "../utils";
 
 interface DictationViewProps {
   status: DictationStatus;
   hotkey: string;
   mode: TranscriptionMode;
+  gpuBackend: GpuBackend;
   hasApiKey: boolean;
-  interimText: string;
   lastResult: DictationCompletedPayload | null;
+  completedSeq: number;
   error: string | null;
   onDismissError: () => void;
   onToggle: () => void;
   onGoToSettings: () => void;
 }
 
-const MODE_TAG: Record<TranscriptionMode, string> = {
-  auto: "Auto · Live Cloud → Local",
-  cloud: "Cloud · 0 MB VRAM",
-  local: "Local · Vulkan GPU",
-};
-
 export function DictationView({
   status,
   hotkey,
   mode,
+  gpuBackend,
   hasApiKey,
-  interimText,
   lastResult,
+  completedSeq,
   error,
   onDismissError,
   onToggle,
@@ -44,6 +41,8 @@ export function DictationView({
 }: DictationViewProps) {
   const [copied, setCopied] = useState(false);
   const [audioLevel, setAudioLevel] = useState(0);
+  const stageRef = useRef<HTMLDivElement | null>(null);
+  const rafRef = useRef<number | null>(null);
 
   const isListening = status === "listening";
   const isTranscribing = status === "transcribing";
@@ -68,6 +67,48 @@ export function DictationView({
     };
   }, [isListening]);
 
+  useEffect(() => {
+    return () => {
+      if (rafRef.current !== null) {
+        window.cancelAnimationFrame(rafRef.current);
+      }
+    };
+  }, []);
+
+  function handleOrbPointerMove(event: React.PointerEvent<HTMLDivElement>) {
+    const el = stageRef.current;
+    if (!el) return;
+    const rect = el.getBoundingClientRect();
+    const nx = (event.clientX - (rect.left + rect.width / 2)) / (rect.width / 2);
+    const ny = (event.clientY - (rect.top + rect.height / 2)) / (rect.height / 2);
+    const clampedX = Math.max(-1, Math.min(1, nx));
+    const clampedY = Math.max(-1, Math.min(1, ny));
+    const dist = Math.min(1, Math.hypot(clampedX, clampedY));
+    const opacity = (1 - dist * 0.45) * 0.42;
+
+    if (rafRef.current !== null) {
+      window.cancelAnimationFrame(rafRef.current);
+    }
+    rafRef.current = window.requestAnimationFrame(() => {
+      el.style.setProperty("--grain-x", `${(clampedX * 6).toFixed(2)}px`);
+      el.style.setProperty("--grain-y", `${(clampedY * 6).toFixed(2)}px`);
+      el.style.setProperty("--grain-opacity", opacity.toFixed(3));
+      rafRef.current = null;
+    });
+  }
+
+  function handleOrbPointerLeave() {
+    const el = stageRef.current;
+    if (!el) return;
+    if (rafRef.current !== null) {
+      window.cancelAnimationFrame(rafRef.current);
+      rafRef.current = null;
+    }
+    el.style.setProperty("--grain-x", "0px");
+    el.style.setProperty("--grain-y", "0px");
+    el.style.setProperty("--grain-opacity", "0");
+  }
+
   async function handleCopyLast() {
     if (!lastResult?.text) return;
     try {
@@ -79,7 +120,12 @@ export function DictationView({
     }
   }
 
-  const interim = splitInterimWords(interimText);
+  const modeTag =
+    mode === "auto"
+      ? "auto · live cloud → local"
+      : mode === "cloud"
+        ? "cloud · 0 mb vram"
+        : `local · ${gpuBackend} gpu`;
 
   return (
     <div className="editorial-section hero-section">
@@ -87,22 +133,9 @@ export function DictationView({
 
       <div className="hero-grid">
         <div className="hero-left">
-          <div className="section-eyebrow">
-            <span className="eyebrow-num">01</span>
-            <span>Live Dictation</span>
-          </div>
-
           <h1 className="editorial-headline">
-            <span className="ink-strong">
-              {isListening
-                ? "Listening now."
-                : isTranscribing
-                  ? "Finalizing words."
-                  : "Speak naturally."}
-            </span>{" "}
-            <span className="ink-muted">
-              Bangladeshi বাংলা + English mixed-script, pasted straight to your cursor.
-            </span>
+            <span className="ink-strong">{STAGE_QUOTES.dictation.lead}</span>{" "}
+            <span className="ink-muted">{STAGE_QUOTES.dictation.rest}</span>
           </h1>
 
           <div className="hero-cta-row">
@@ -113,14 +146,14 @@ export function DictationView({
               disabled={isTranscribing}
             >
               {isListening
-                ? "Stop & Paste"
+                ? "stop & paste"
                 : isTranscribing
-                  ? "Transcribing…"
-                  : "Start Listening"}
+                  ? "transcribing…"
+                  : "start listening"}
             </button>
 
-            <span className="mono-chip" title="Global shortcut anywhere on Windows">
-              {hotkey.replace(/\+/g, " + ")}
+            <span className="mono-chip" title="global shortcut anywhere on windows">
+              {formatHotkeyLabel(hotkey)}
             </span>
           </div>
 
@@ -129,10 +162,10 @@ export function DictationView({
               type="button"
               className={`tactile-chip chip-sm ${!hasApiKey && mode !== "local" ? "chip-sun" : ""}`}
               onClick={onGoToSettings}
-              title="Open Settings to change engine mode or API key"
+              title="open settings to change engine mode or api key"
             >
               <span>
-                {!hasApiKey && mode !== "local" ? "Configure Gemini Key or Local Model" : MODE_TAG[mode]}
+                {!hasApiKey && mode !== "local" ? "configure gemini key or local model" : modeTag}
               </span>
               <ArrowRightIcon size={12} />
             </button>
@@ -140,42 +173,54 @@ export function DictationView({
         </div>
 
         <div className="hero-right">
-          <div className="orb-stage">
+          <div
+            ref={stageRef}
+            className="orb-stage"
+            onPointerMove={handleOrbPointerMove}
+            onPointerLeave={handleOrbPointerLeave}
+          >
+            <svg
+              className="orb-micro-grain"
+              viewBox="0 0 160 160"
+              aria-hidden="true"
+              focusable="false"
+            >
+              <defs>
+                <pattern
+                  id="kotha-orb-grain-dots"
+                  width="8"
+                  height="8"
+                  patternUnits="userSpaceOnUse"
+                >
+                  <circle cx="1.5" cy="1.5" r="0.65" fill="currentColor" opacity="0.55" />
+                  <circle cx="5.5" cy="4.5" r="0.55" fill="currentColor" opacity="0.4" />
+                  <circle cx="3" cy="6.8" r="0.45" fill="currentColor" opacity="0.35" />
+                </pattern>
+                <radialGradient id="kotha-orb-grain-mask-grad" cx="50%" cy="50%" r="50%">
+                  <stop offset="0%" stopColor="white" stopOpacity="1" />
+                  <stop offset="68%" stopColor="white" stopOpacity="0.45" />
+                  <stop offset="100%" stopColor="white" stopOpacity="0" />
+                </radialGradient>
+                <mask id="kotha-orb-grain-mask">
+                  <rect width="160" height="160" fill="url(#kotha-orb-grain-mask-grad)" />
+                </mask>
+              </defs>
+              <rect
+                width="160"
+                height="160"
+                fill="url(#kotha-orb-grain-dots)"
+                mask="url(#kotha-orb-grain-mask)"
+              />
+            </svg>
+
             <VoiceOrb
               status={status}
               audioLevel={audioLevel}
               size="hero"
+              completedSeq={completedSeq}
               onClick={onToggle}
               disabled={isTranscribing}
             />
-          </div>
-
-          <div className="orb-commentary" lang="bn">
-            {isListening && interim.hasText ? (
-              <p className="live-stream-text">
-                {interim.lead && <span className="ink-strong">{interim.lead} </span>}
-                <span className="ink-muted">{interim.tail}</span>
-              </p>
-            ) : isListening ? (
-              <p className="orb-caption">
-                <span className="ink-strong">Listening…</span>{" "}
-                <span className="ink-muted">
-                  Speak in বাংলা or English. Tap the orb or press {hotkey} to paste.
-                </span>
-              </p>
-            ) : isTranscribing ? (
-              <p className="orb-caption">
-                <span className="ink-strong">Shaping transcript…</span>{" "}
-                <span className="ink-muted">Delivering via modifier-safe paste.</span>
-              </p>
-            ) : (
-              <p className="orb-caption">
-                <span className="ink-strong">0 MB VRAM at rest.</span>{" "}
-                <span className="ink-muted">
-                  Tap the orb or press {hotkey} from any app to summon the floating HUD.
-                </span>
-              </p>
-            )}
           </div>
         </div>
       </div>
@@ -184,14 +229,14 @@ export function DictationView({
         <div className="wash-card transcript-card">
           <div className="wash-card-header">
             <div className="wash-card-meta">
-              <span className="wash-card-title">Last Transcript</span>
+              <span className="wash-card-title">last transcript</span>
               <span className="accent-tag tag-lilac">
-                {lastResult.backend} · {lastResult.latencyMs} ms
+                {lastResult.backend.toLowerCase()} · {lastResult.latencyMs} ms
               </span>
             </div>
             <button type="button" className="tactile-chip chip-sm" onClick={handleCopyLast}>
               {copied ? <CheckIcon size={13} /> : <CopyIcon size={13} />}
-              <span>{copied ? "Copied" : "Copy"}</span>
+              <span>{copied ? "copied" : "copy"}</span>
             </button>
           </div>
           <p className="transcript-body" lang="bn">

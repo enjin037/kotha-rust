@@ -5,7 +5,7 @@ use crate::llama_worker::LlamaWorkerManager;
 use crate::models::{self, ModelEngine, ResolvedLocalModel};
 use crate::paste;
 use crate::secrets;
-use crate::settings::{self, AppSettings, TranscriptionMode};
+use crate::settings::{self, AppSettings, GpuBackend, TranscriptionMode};
 use crate::state::{DictationState, DictationStatus};
 use crate::whisper_worker::WhisperWorkerManager;
 use serde::Serialize;
@@ -43,12 +43,52 @@ struct DictationAudioLevelPayload {
     level: f32,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum EngineKind {
+    Cloud,
+    Vulkan,
+    Cuda,
+    Cpu,
+}
+
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 struct DictationCompletedPayload {
     text: String,
     backend: String,
     latency_ms: u64,
+    engine_kind: EngineKind,
+    fallback_used: bool,
+}
+
+fn classify_local_engine(device: &str, configured: GpuBackend) -> EngineKind {
+    let lower = device.to_ascii_lowercase();
+    if lower.contains("cuda") {
+        EngineKind::Cuda
+    } else if lower.contains("cpu") {
+        EngineKind::Cpu
+    } else if lower.contains("vulkan") {
+        EngineKind::Vulkan
+    } else {
+        match configured {
+            GpuBackend::Cuda => EngineKind::Cuda,
+            GpuBackend::Vulkan => EngineKind::Vulkan,
+        }
+    }
+}
+
+fn compute_fallback_used(
+    mode: TranscriptionMode,
+    cloud_attempted: bool,
+    live_failed: bool,
+    engine_kind: EngineKind,
+) -> bool {
+    match engine_kind {
+        EngineKind::Cloud => mode == TranscriptionMode::Auto && live_failed,
+        EngineKind::Cpu => true,
+        EngineKind::Vulkan | EngineKind::Cuda => mode == TranscriptionMode::Auto && cloud_attempted,
+    }
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -265,7 +305,7 @@ fn start_dictation(app: &AppHandle) -> DictationStatus {
         TranscriptionMode::Cloud if api_key.is_none() => {
             emit_error(
                 app,
-                "Cloud mode requires a Gemini API key. Open Settings to save one.",
+                "cloud mode requires a gemini api key. open settings to save one.",
             );
             return DictationStatus::Idle;
         }
@@ -274,14 +314,14 @@ fn start_dictation(app: &AppHandle) -> DictationStatus {
                 app,
                 local_model_res
                     .err()
-                    .unwrap_or_else(|| "Selected local Whisper model is not downloaded.".to_string()),
+                    .unwrap_or_else(|| "selected local whisper model is not downloaded.".to_string()),
             );
             return DictationStatus::Idle;
         }
         TranscriptionMode::Auto if api_key.is_none() && local_model_res.is_err() => {
             emit_error(
                 app,
-                "Configure a Gemini API key or download a local Whisper model in Settings to start dictating.",
+                "configure a gemini api key or download a local whisper model in settings to start dictating.",
             );
             return DictationStatus::Idle;
         }
@@ -399,6 +439,10 @@ fn stop_dictation(app: &AppHandle) -> DictationStatus {
 
         let mut final_text = String::new();
         let mut backend_used = String::new();
+        let mut engine_kind = EngineKind::Cloud;
+        let mut live_failed = false;
+        let cloud_attempted =
+            session.settings.mode != TranscriptionMode::Local && session.api_key.is_some();
         let mut errors: Vec<String> = Vec::new();
 
         // 3. Tier 1: Streaming `gemini-transcribe-live-1` (when Cloud/Auto with API key)
@@ -407,18 +451,23 @@ fn stop_dictation(app: &AppHandle) -> DictationStatus {
                 Ok(Ok(Ok(text))) if !text.trim().is_empty() => {
                     final_text = text.trim().to_string();
                     backend_used = DEFAULT_LIVE_MODEL.to_string();
+                    engine_kind = EngineKind::Cloud;
                 }
                 Ok(Ok(Ok(_))) => {
-                    errors.push("Live WS returned empty transcript".to_string());
+                    live_failed = true;
+                    errors.push("live ws returned empty transcript".to_string());
                 }
                 Ok(Ok(Err(err))) => {
-                    errors.push(format!("Live WS: {err}"));
+                    live_failed = true;
+                    errors.push(format!("live ws: {err}"));
                 }
                 Ok(Err(join_err)) => {
-                    errors.push(format!("Live WS task error: {join_err}"));
+                    live_failed = true;
+                    errors.push(format!("live ws task error: {join_err}"));
                 }
                 Err(_) => {
-                    errors.push("Live WS finalize timed out".to_string());
+                    live_failed = true;
+                    errors.push("live ws finalize timed out".to_string());
                 }
             }
         }
@@ -444,6 +493,7 @@ fn stop_dictation(app: &AppHandle) -> DictationStatus {
                     Ok(text) if !text.trim().is_empty() => {
                         final_text = text.trim().to_string();
                         backend_used = DEFAULT_UNARY_MODEL.to_string();
+                        engine_kind = EngineKind::Cloud;
                     }
                     Ok(_) => {
                         // Cloud succeeded cleanly with empty output (silence / accidental tap);
@@ -452,7 +502,7 @@ fn stop_dictation(app: &AppHandle) -> DictationStatus {
                         errors.clear();
                     }
                     Err(unary_err) => {
-                        errors.push(format!("Unary: {unary_err}"));
+                        errors.push(format!("unary: {unary_err}"));
                     }
                 }
             }
@@ -491,12 +541,13 @@ fn stop_dictation(app: &AppHandle) -> DictationStatus {
                         match local_res {
                             Ok(Ok((text, device))) if !text.trim().is_empty() => {
                                 final_text = text.trim().to_string();
-                                backend_used = format!("whisper-rs ({device})");
+                                engine_kind = classify_local_engine(&device, gpu_backend);
+                                backend_used = format!("whisper-rs ({})", device.to_lowercase());
                             }
                             Ok(Ok(_)) => {}
-                            Ok(Err(err)) => errors.push(format!("Local worker: {err}")),
+                            Ok(Err(err)) => errors.push(format!("local worker: {err}")),
                             Err(join_err) => {
-                                errors.push(format!("Local worker join error: {join_err}"))
+                                errors.push(format!("local worker join error: {join_err}"))
                             }
                         }
                     }
@@ -524,14 +575,16 @@ fn stop_dictation(app: &AppHandle) -> DictationStatus {
                                 {
                                     Ok((text, device)) if !text.trim().is_empty() => {
                                         final_text = text.trim().to_string();
-                                        backend_used = format!("llama-server ({device})");
+                                        engine_kind = classify_local_engine(&device, gpu_backend);
+                                        backend_used =
+                                            format!("llama-server ({})", device.to_lowercase());
                                     }
                                     Ok(_) => {}
-                                    Err(err) => errors.push(format!("Gemma 4 worker: {err}")),
+                                    Err(err) => errors.push(format!("gemma 4 worker: {err}")),
                                 }
                             }
                             _ => errors.push(
-                                "Gemma 4 E2B-it audio artifacts are incomplete.".to_string(),
+                                "gemma 4 e2b-it audio artifacts are incomplete.".to_string(),
                             ),
                         }
                     }
@@ -570,10 +623,10 @@ fn stop_dictation(app: &AppHandle) -> DictationStatus {
                                         });
                                         let (draft_bn, _) = h_bn
                                             .join()
-                                            .map_err(|_| "BN Whisper thread panicked".to_string())??;
+                                            .map_err(|_| "bn whisper thread panicked".to_string())??;
                                         let (draft_en, _) = h_en
                                             .join()
-                                            .map_err(|_| "EN Whisper thread panicked".to_string())??;
+                                            .map_err(|_| "en whisper thread panicked".to_string())??;
                                         Ok::<(String, String), String>((draft_bn, draft_en))
                                     })
                                 })
@@ -618,7 +671,10 @@ fn stop_dictation(app: &AppHandle) -> DictationStatus {
                                         match fuse_res {
                                             Ok((fused, device)) if !fused.trim().is_empty() => {
                                                 final_text = fused.trim().to_string();
-                                                backend_used = format!("dual-pass ({device})");
+                                                engine_kind =
+                                                    classify_local_engine(&device, gpu_backend);
+                                                backend_used =
+                                                    format!("dual-pass ({})", device.to_lowercase());
                                             }
                                             _ => {
                                                 let fallback = if !draft_en.trim().is_empty() {
@@ -627,6 +683,7 @@ fn stop_dictation(app: &AppHandle) -> DictationStatus {
                                                     draft_bn.trim().to_string()
                                                 };
                                                 final_text = fallback;
+                                                engine_kind = EngineKind::Vulkan;
                                                 backend_used =
                                                     "dual-pass (whisper fallback)".to_string();
                                             }
@@ -634,20 +691,20 @@ fn stop_dictation(app: &AppHandle) -> DictationStatus {
                                     }
                                     Ok(Ok(_)) => {}
                                     Ok(Err(err)) => {
-                                        errors.push(format!("Dual-Pass Whisper: {err}"))
+                                        errors.push(format!("dual-pass whisper: {err}"))
                                     }
                                     Err(join_err) => errors
-                                        .push(format!("Dual-Pass join error: {join_err}")),
+                                        .push(format!("dual-pass join error: {join_err}")),
                                 }
                             }
                             _ => errors.push(
-                                "Dual-Pass Mixed-Script artifacts are incomplete.".to_string(),
+                                "dual-pass mixed-script artifacts are incomplete.".to_string(),
                             ),
                         }
                     }
                 }
             } else if session.settings.mode == TranscriptionMode::Local {
-                errors.push("Selected local model is not downloaded.".to_string());
+                errors.push("selected local model is not downloaded.".to_string());
             }
         }
 
@@ -664,8 +721,15 @@ fn stop_dictation(app: &AppHandle) -> DictationStatus {
             .await;
 
             if let Ok(Err(err)) = paste_res {
-                emit_error(&app_handle, format!("Transcribed, but auto-paste failed: {err}"));
+                emit_error(&app_handle, format!("transcribed, but auto-paste failed: {err}"));
             }
+
+            let fallback_used = compute_fallback_used(
+                session.settings.mode,
+                cloud_attempted,
+                live_failed,
+                engine_kind,
+            );
 
             let _ = app_handle.emit(
                 EVENT_DICTATION_COMPLETED,
@@ -673,6 +737,8 @@ fn stop_dictation(app: &AppHandle) -> DictationStatus {
                     text: final_text,
                     backend: backend_used,
                     latency_ms,
+                    engine_kind,
+                    fallback_used,
                 },
             );
         } else if !errors.is_empty() {
@@ -699,5 +765,86 @@ mod tests {
         // 150ms lead pad + 200ms speech + 150ms tail pad = 8,000 samples (0.5s)
         assert_eq!(trimmed.len(), 8_000);
         assert!(trimmed.iter().any(|&s| s > 0.2));
+    }
+
+    #[test]
+    fn classifies_local_engine_kind_from_worker_device() {
+        assert_eq!(
+            classify_local_engine("vulkan", GpuBackend::Vulkan),
+            EngineKind::Vulkan
+        );
+        assert_eq!(
+            classify_local_engine("cuda · gemma-4-e2b", GpuBackend::Cuda),
+            EngineKind::Cuda
+        );
+        assert_eq!(
+            classify_local_engine("cpu · gemma-4-e2b", GpuBackend::Vulkan),
+            EngineKind::Cpu
+        );
+        assert_eq!(
+            classify_local_engine("unknown", GpuBackend::Cuda),
+            EngineKind::Cuda
+        );
+    }
+
+    #[test]
+    fn computes_fallback_flag_deterministically_across_tiers() {
+        // Auto mode: Tier 1 live cloud succeeded -> no fallback
+        assert!(!compute_fallback_used(
+            TranscriptionMode::Auto,
+            true,
+            false,
+            EngineKind::Cloud
+        ));
+        // Auto mode: Tier 1 live failed, Tier 2 unary cloud succeeded -> fallback used
+        assert!(compute_fallback_used(
+            TranscriptionMode::Auto,
+            true,
+            true,
+            EngineKind::Cloud
+        ));
+        // Auto mode: Cloud attempted & failed, Tier 3 local Vulkan succeeded -> fallback used
+        assert!(compute_fallback_used(
+            TranscriptionMode::Auto,
+            true,
+            true,
+            EngineKind::Vulkan
+        ));
+        // Auto mode: No API key configured -> local directly, no fallback
+        assert!(!compute_fallback_used(
+            TranscriptionMode::Auto,
+            false,
+            false,
+            EngineKind::Vulkan
+        ));
+        // Local mode: Vulkan GPU succeeded -> no fallback
+        assert!(!compute_fallback_used(
+            TranscriptionMode::Local,
+            false,
+            false,
+            EngineKind::Vulkan
+        ));
+        // Local mode: GPU fell back to CPU -> fallback used
+        assert!(compute_fallback_used(
+            TranscriptionMode::Local,
+            false,
+            false,
+            EngineKind::Cpu
+        ));
+    }
+
+    #[test]
+    fn dictation_completed_payload_serializes_engine_kind_and_fallback_used() {
+        let payload = DictationCompletedPayload {
+            text: "হ্যালো world".to_string(),
+            backend: "whisper-rs (vulkan)".to_string(),
+            latency_ms: 420,
+            engine_kind: EngineKind::Vulkan,
+            fallback_used: true,
+        };
+        let json = serde_json::to_value(&payload).expect("serialize payload");
+        assert_eq!(json["engineKind"], "vulkan");
+        assert_eq!(json["fallbackUsed"], true);
+        assert_eq!(json["latencyMs"], 420);
     }
 }

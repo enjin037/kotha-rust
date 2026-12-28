@@ -257,23 +257,23 @@ fn spawn_worker_idle_watchdog(app: AppHandle) {
 }
 
 fn setup_tray(app: &tauri::App) -> tauri::Result<()> {
-    let show_item = MenuItem::with_id(app, "show_hide", "Show / Hide kotha", true, None::<&str>)?;
+    let show_item = MenuItem::with_id(app, "show_hide", "show / hide kotha", true, None::<&str>)?;
     let toggle_item = MenuItem::with_id(
         app,
         "toggle_dictation",
-        "Toggle Dictation (Ctrl+Alt+Space)",
+        "toggle dictation (ctrl+alt+space)",
         true,
         None::<&str>,
     )?;
     let unload_item = MenuItem::with_id(
         app,
         "unload_worker",
-        "Unload Local GPU Worker (0 MB VRAM)",
+        "unload local gpu worker (0 mb vram)",
         true,
         None::<&str>,
     )?;
     let separator = PredefinedMenuItem::separator(app)?;
-    let quit_item = MenuItem::with_id(app, "quit", "Quit kotha", true, None::<&str>)?;
+    let quit_item = MenuItem::with_id(app, "quit", "quit kotha", true, None::<&str>)?;
 
     let menu = Menu::with_items(
         app,

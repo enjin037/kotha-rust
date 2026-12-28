@@ -24,6 +24,9 @@ run("Glossary guardrail unit tests", process.execPath, ["--test", "scripts/check
 run("Glossary guardrail scan", process.execPath, ["scripts/check-glossary.mjs"], {
   cwd: REPO_ROOT,
 });
+run("UI helper unit tests", process.execPath, ["--test", "scripts/check-ui-helpers.test.mjs"], {
+  cwd: REPO_ROOT,
+});
 
 const cargoEnv = {
   ...buildCargoEnv(),

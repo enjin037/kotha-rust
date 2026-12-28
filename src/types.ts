@@ -2,6 +2,7 @@ export type DictationStatus = "idle" | "listening" | "transcribing";
 
 export type TranscriptionMode = "auto" | "cloud" | "local";
 export type GpuBackend = "vulkan" | "cuda";
+export type EngineKind = "cloud" | "vulkan" | "cuda" | "cpu";
 
 export interface AppSettings {
   mode: TranscriptionMode;
@@ -30,6 +31,8 @@ export interface DictationCompletedPayload {
   text: string;
   backend: string;
   latencyMs: number;
+  engineKind: EngineKind;
+  fallbackUsed: boolean;
 }
 
 export interface DictationErrorPayload {

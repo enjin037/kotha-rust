@@ -91,14 +91,14 @@ impl ResolvedLocalModel {
         let fuser_path = self.aux_paths.get(1)?;
         let bn_model = ResolvedLocalModel {
             id: "bengaliai-whisper-medium".to_string(),
-            name: "Bengali.AI Whisper Medium (Q8_0)".to_string(),
+            name: "bengali.ai whisper medium (q8_0)".to_string(),
             path: self.path.clone(),
             aux_paths: Vec::new(),
             inference: BENGALIAI_INFERENCE,
         };
         let en_model = ResolvedLocalModel {
             id: "large-v3-turbo-q5_0".to_string(),
-            name: "Whisper Large v3 Turbo (Q5_0)".to_string(),
+            name: "whisper large v3 turbo (q5_0)".to_string(),
             path: en_path.clone(),
             aux_paths: Vec::new(),
             inference: CODE_SWITCH_INFERENCE,
@@ -265,72 +265,72 @@ const DUAL_PASS_MIXED_SCRIPT_ARTIFACTS: &[ArtifactSpec] = &[
 const CATALOG: &[CatalogSpec] = &[
     CatalogSpec {
         id: "large-v3-turbo-q5_0",
-        name: "Whisper Large v3 Turbo (Q5_0)",
-        size_label: "~574 MB",
-        description: "Fastest Vulkan GPU speed with Bangladeshi বাংলা + English code-switching.",
+        name: "whisper large v3 turbo (q5_0)",
+        size_label: "~574 mb",
+        description: "fastest vulkan gpu speed with bangladeshi বাংলা + english code-switching.",
         recommended: true,
         artifacts: TURBO_Q5_ARTIFACTS,
         inference: CODE_SWITCH_INFERENCE,
     },
     CatalogSpec {
         id: "gemma-4-e2b-audio",
-        name: "Gemma 4 E2B-it (Mixed-Script Speech-LLM)",
-        size_label: "~3.2 GB",
-        description: "Single-pass Speech-LLM (Apache-2.0) for promptable বাংলা + English Mixed-Script dictation with punctuation via on-demand llama-server Vulkan.",
+        name: "gemma 4 e2b-it (mixed-script speech-llm)",
+        size_label: "~3.2 gb",
+        description: "single-pass speech-llm (apache-2.0) for promptable বাংলা + english mixed-script dictation with punctuation via on-demand llama-server vulkan.",
         recommended: false,
         artifacts: GEMMA4_E2B_ARTIFACTS,
         inference: GEMMA4_AUDIO_INFERENCE,
     },
     CatalogSpec {
         id: "dual-pass-mixed-script",
-        name: "Dual-Pass Mixed-Script (Bengali.AI + Turbo + Qwen3)",
-        size_label: "~2.6 GB",
-        description: "Combines Bengali.AI (Bangla) + Whisper Turbo (English) and fuses both drafts with Qwen3-1.7B into punctuated Mixed-Script dictation.",
+        name: "dual-pass mixed-script (bengali.ai + turbo + qwen3)",
+        size_label: "~2.6 gb",
+        description: "combines bengali.ai (bangla) + whisper turbo (english) and fuses both drafts with qwen3-1.7b into punctuated mixed-script dictation.",
         recommended: false,
         artifacts: DUAL_PASS_MIXED_SCRIPT_ARTIFACTS,
         inference: DUAL_PASS_MIXED_SCRIPT_INFERENCE,
     },
     CatalogSpec {
         id: "large-v3-q5_0",
-        name: "Whisper Large v3 (Q5_0)",
-        size_label: "~1.08 GB",
-        description: "Highest multilingual accuracy for complex Bengali + English meetings.",
+        name: "whisper large v3 (q5_0)",
+        size_label: "~1.08 gb",
+        description: "highest multilingual accuracy for complex bengali + english meetings.",
         recommended: false,
         artifacts: LARGE_V3_Q5_ARTIFACTS,
         inference: CODE_SWITCH_INFERENCE,
     },
     CatalogSpec {
         id: "bengaliai-whisper-medium",
-        name: "Bengali.AI Whisper Medium (Q8_0)",
-        size_label: "~823 MB",
-        description: "Near-lossless conversational Bangladeshi বাংলা fine-tune (dictation only; Bangla script).",
+        name: "bengali.ai whisper medium (q8_0)",
+        size_label: "~823 mb",
+        description: "near-lossless conversational bangladeshi বাংলা fine-tune (dictation only; bangla script).",
         recommended: false,
         artifacts: BENGALIAI_Q8_ARTIFACTS,
         inference: BENGALIAI_INFERENCE,
     },
     CatalogSpec {
         id: "bengaliai-whisper-medium-f16",
-        name: "Bengali.AI Whisper Medium (FP16)",
-        size_label: "~1.53 GB",
-        description: "Unquantized FP16 conversational Bangladeshi বাংলা fine-tune (dictation only; Bangla script).",
+        name: "bengali.ai whisper medium (fp16)",
+        size_label: "~1.53 gb",
+        description: "unquantized fp16 conversational bangladeshi বাংলা fine-tune (dictation only; bangla script).",
         recommended: false,
         artifacts: BENGALIAI_F16_ARTIFACTS,
         inference: BENGALIAI_INFERENCE,
     },
     CatalogSpec {
         id: "distil-large-v3.5",
-        name: "Distil-Whisper Large v3.5 (FP16)",
-        size_label: "~1.52 GB",
-        description: "Fastest high-accuracy conversational English on Vulkan GPU (2 decoder layers).",
+        name: "distil-whisper large v3.5 (fp16)",
+        size_label: "~1.52 gb",
+        description: "fastest high-accuracy conversational english on vulkan gpu (2 decoder layers).",
         recommended: false,
         artifacts: DISTIL_V35_ARTIFACTS,
         inference: ENGLISH_INFERENCE,
     },
     CatalogSpec {
         id: "small-en-q5_1",
-        name: "Whisper Small.en (Q5_1)",
-        size_label: "~190 MB",
-        description: "Lightweight fast English model for CPU or low-VRAM machines.",
+        name: "whisper small.en (q5_1)",
+        size_label: "~190 mb",
+        description: "lightweight fast english model for cpu or low-vram machines.",
         recommended: false,
         artifacts: SMALL_EN_ARTIFACTS,
         inference: ENGLISH_INFERENCE,
@@ -385,14 +385,14 @@ pub fn resolve_dictation_model(
 ) -> Result<ResolvedLocalModel, String> {
     let spec = find_spec(model_id).ok_or_else(|| {
         format!(
-            "Local model '{model_id}' is not in the catalog. Select a model in Settings → Local Offline Models."
+            "local model '{model_id}' is not in the catalog. select a model in settings → local offline models."
         )
     })?;
 
     let (installed, _) = check_spec_installed(data_dir, spec, gpu_backend);
     if !installed {
         return Err(format!(
-            "Local model '{}' is not downloaded yet for the selected GPU backend. Open Settings → Local Offline Models to download it.",
+            "local model '{}' is not downloaded yet for the selected gpu backend. open settings → local offline models to download it.",
             spec.name
         ));
     }
@@ -419,12 +419,12 @@ pub fn resolve_meeting_model(
 ) -> Result<ResolvedLocalModel, String> {
     let spec = find_spec(model_id).ok_or_else(|| {
         format!(
-            "Local model '{model_id}' is not in the catalog. Select a model in Settings → Local Offline Models."
+            "local model '{model_id}' is not in the catalog. select a model in settings → local offline models."
         )
     })?;
     if !spec.inference.supports_timestamps {
         return Err(format!(
-            "{} does not support segment timestamps required for Meeting Sessions. Switch to Whisper Large v3 Turbo (Q5_0) or Whisper Large v3 (Q5_0) in Settings.",
+            "{} does not support segment timestamps required for meeting sessions. switch to whisper large v3 turbo (q5_0) or whisper large v3 (q5_0) in settings.",
             spec.name
         ));
     }
@@ -650,6 +650,23 @@ mod tests {
         assert!(entries
             .iter()
             .all(|m| m.download_url.starts_with("https://huggingface.co/")));
+        for entry in &entries {
+            assert!(
+                !entry.name.chars().any(|c| c.is_ascii_uppercase()),
+                "model name must be lowercase: {}",
+                entry.name
+            );
+            assert!(
+                !entry.size_label.chars().any(|c| c.is_ascii_uppercase()),
+                "model size_label must be lowercase: {}",
+                entry.size_label
+            );
+            assert!(
+                !entry.description.chars().any(|c| c.is_ascii_uppercase()),
+                "model description must be lowercase: {}",
+                entry.description
+            );
+        }
 
         let ids: Vec<&str> = entries.iter().map(|m| m.id.as_str()).collect();
         assert!(ids.contains(&"large-v3-turbo-q5_0"));
@@ -755,7 +772,7 @@ mod tests {
             // Even before downloading, Meeting Sessions must reject non-timestamped models up front.
             let uninstalled_meeting_err = resolve_meeting_model(&dir, id).unwrap_err();
             assert!(uninstalled_meeting_err.contains("timestamps"));
-            assert!(uninstalled_meeting_err.contains("Whisper Large v3 Turbo"));
+            assert!(uninstalled_meeting_err.contains("whisper large v3 turbo"));
 
             fs::write(mdir.join(filename), b"ggml-bn").unwrap();
 
@@ -770,7 +787,7 @@ mod tests {
 
             let meeting_err = resolve_meeting_model(&dir, id).unwrap_err();
             assert!(meeting_err.contains("timestamps"));
-            assert!(meeting_err.contains("Whisper Large v3 Turbo"));
+            assert!(meeting_err.contains("whisper large v3 turbo"));
         }
 
         let _ = fs::remove_dir_all(&dir);

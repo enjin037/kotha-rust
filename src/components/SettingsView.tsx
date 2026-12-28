@@ -1,17 +1,24 @@
 import { useEffect, useState } from "react";
 import type {
   AppSettings,
+  GpuBackend,
   ModelCatalogEntry,
   ModelDownloadProgress,
   TranscriptionMode,
   WorkerStatusInfo,
 } from "../types";
+import { STAGE_QUOTES, formatHotkeyLabel } from "../utils";
 import { InfoBar } from "./InfoBar";
 
 const ENGINE_OPTIONS: Array<{ value: TranscriptionMode; label: string; hint: string }> = [
-  { value: "auto", label: "Auto", hint: "Gemini Live → Unary → Local Vulkan" },
-  { value: "cloud", label: "Cloud", hint: "gemini-transcribe-live-1 · 0 MB VRAM" },
-  { value: "local", label: "Local GPU", hint: "Offline whisper-rs · Vulkan" },
+  { value: "auto", label: "auto", hint: "gemini live → unary → local gpu" },
+  { value: "cloud", label: "cloud", hint: "gemini-transcribe-live-1 · 0 mb vram" },
+  { value: "local", label: "local gpu", hint: "offline whisper-rs · vulkan / cuda" },
+];
+
+const GPU_BACKEND_OPTIONS: Array<{ value: GpuBackend; label: string; hint: string }> = [
+  { value: "vulkan", label: "vulkan", hint: "vulkan gpu backend (amd / intel / nvidia)" },
+  { value: "cuda", label: "cuda (nvidia)", hint: "nvidia cuda backend" },
 ];
 
 interface SettingsViewProps {
@@ -29,7 +36,7 @@ interface SettingsViewProps {
 }
 
 function formatMb(bytes: number): string {
-  return `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
+  return `${(bytes / (1024 * 1024)).toFixed(1)} mb`;
 }
 
 export function SettingsView({
@@ -53,6 +60,7 @@ export function SettingsView({
       setEditingKey(false);
     }
   }, [hasApiKey]);
+
   const [apiKeyInput, setApiKeyInput] = useState<string>("");
   const [vocabText, setVocabText] = useState<string>(settings.customVocabulary.join("\n"));
   const [feedback, setFeedback] = useState<string | null>(null);
@@ -67,7 +75,7 @@ export function SettingsView({
       await onSaveSettings({ ...settings, ...partial });
       if (toast) setFeedback(toast);
     } catch (err) {
-      setError(String(err));
+      setError(String(err).toLowerCase());
     } finally {
       setSaving(false);
     }
@@ -76,7 +84,7 @@ export function SettingsView({
   async function handleSaveKey(event: React.FormEvent) {
     event.preventDefault();
     if (!apiKeyInput.trim()) {
-      setError("Paste a Gemini API key before saving.");
+      setError("paste a gemini api key before saving.");
       return;
     }
     setSaving(true);
@@ -86,9 +94,9 @@ export function SettingsView({
       await onSaveApiKey(apiKeyInput.trim());
       setApiKeyInput("");
       setEditingKey(false);
-      setFeedback("Gemini API key saved in Windows Credential Manager.");
+      setFeedback("gemini api key saved in windows credential manager.");
     } catch (err) {
-      setError(String(err));
+      setError(String(err).toLowerCase());
     } finally {
       setSaving(false);
     }
@@ -101,9 +109,9 @@ export function SettingsView({
     try {
       await onClearApiKey();
       setEditingKey(true);
-      setFeedback("Gemini API key removed from Windows Credential Manager.");
+      setFeedback("gemini api key removed from windows credential manager.");
     } catch (err) {
-      setError(String(err));
+      setError(String(err).toLowerCase());
     } finally {
       setSaving(false);
     }
@@ -115,7 +123,7 @@ export function SettingsView({
       .split(/\r?\n|,/)
       .map((s) => s.trim())
       .filter(Boolean);
-    await patchSettings({ customVocabulary }, "Custom vocabulary updated.");
+    await patchSettings({ customVocabulary }, "custom vocabulary updated.");
     setEditingVocab(false);
   }
 
@@ -125,9 +133,9 @@ export function SettingsView({
     try {
       await onDownloadModel(modelId);
       await onSaveSettings({ ...settings, localModelId: modelId });
-      setFeedback(`Model '${modelId}' downloaded and active for Vulkan GPU dictation.`);
+      setFeedback(`model '${modelId}' downloaded and active for ${settings.gpuBackend} gpu dictation.`);
     } catch (err) {
-      setError(String(err));
+      setError(String(err).toLowerCase());
     }
   }
 
@@ -136,24 +144,17 @@ export function SettingsView({
     setFeedback(null);
     try {
       await onDeleteModel(modelId);
-      setFeedback(`Removed local model '${modelId}'.`);
+      setFeedback(`removed local model '${modelId}'.`);
     } catch (err) {
-      setError(String(err));
+      setError(String(err).toLowerCase());
     }
   }
 
   return (
     <section className="editorial-section">
-      <div className="section-eyebrow">
-        <span className="eyebrow-num">03</span>
-        <span>Preferences &amp; Models</span>
-      </div>
-
       <h2 className="editorial-subhead">
-        <span className="ink-strong">Quietly configured.</span>{" "}
-        <span className="ink-muted">
-          Tap any chip to toggle instantly. Credentials live in Windows Credential Manager.
-        </span>
+        <span className="ink-strong">{STAGE_QUOTES.settings.lead}</span>{" "}
+        <span className="ink-muted">{STAGE_QUOTES.settings.rest}</span>
       </h2>
 
       {feedback && (
@@ -166,9 +167,9 @@ export function SettingsView({
         <div className="editorial-row">
           <div className="editorial-row-main">
             <div>
-              <div className="editorial-row-title">Transcription Engine</div>
+              <div className="editorial-row-title">transcription engine</div>
               <div className="editorial-row-desc">
-                Choose live cloud streaming (0 MB VRAM), offline Vulkan GPU, or automatic fallback.
+                choose live cloud streaming (0 mb vram), offline local gpu, or automatic fallback.
               </div>
             </div>
             <div className="editorial-row-actions">
@@ -192,22 +193,22 @@ export function SettingsView({
         <div className="editorial-row">
           <div className="editorial-row-main">
             <div>
-              <div className="editorial-row-title">Gemini API Key</div>
+              <div className="editorial-row-title">gemini api key</div>
               <div className="editorial-row-desc">
-                Stored under <code>com.enjin037.kotha</code> in Windows Credential Manager — never
+                stored under <code>com.enjin037.kotha</code> in windows credential manager — never
                 written to disk.
               </div>
             </div>
             <div className="editorial-row-actions">
               <span className={`accent-tag ${hasApiKey ? "tag-lilac" : "tag-muted"}`}>
-                {hasApiKey ? "Stored securely" : "Not set"}
+                {hasApiKey ? "stored securely" : "not set"}
               </span>
               <button
                 type="button"
                 className="tactile-chip chip-sm"
                 onClick={() => setEditingKey((v) => !v)}
               >
-                {editingKey ? "Close" : hasApiKey ? "Replace Key" : "Add Key"}
+                {editingKey ? "close" : hasApiKey ? "replace key" : "add key"}
               </button>
               {hasApiKey && (
                 <button
@@ -216,7 +217,7 @@ export function SettingsView({
                   onClick={handleClearKey}
                   disabled={saving}
                 >
-                  Clear
+                  clear
                 </button>
               )}
             </div>
@@ -229,7 +230,7 @@ export function SettingsView({
                 className="editorial-input"
                 value={apiKeyInput}
                 onChange={(e) => setApiKeyInput(e.target.value)}
-                placeholder="Paste your Gemini API key…"
+                placeholder="paste your gemini api key…"
                 autoComplete="off"
               />
               <button
@@ -237,7 +238,7 @@ export function SettingsView({
                 className="cta-pill cta-pill-primary cta-pill-sm"
                 disabled={saving}
               >
-                Save Key
+                save key
               </button>
             </form>
           )}
@@ -247,9 +248,9 @@ export function SettingsView({
         <div className="editorial-row">
           <div className="editorial-row-main">
             <div>
-              <div className="editorial-row-title">Delivery &amp; Shortcut</div>
+              <div className="editorial-row-title">delivery &amp; shortcut</div>
               <div className="editorial-row-desc">
-                Modifier-safe Ctrl+V delivery that never clobbers images or files on your clipboard.
+                modifier-safe ctrl+v delivery that never clobbers images or files on your clipboard.
               </div>
             </div>
             <div className="editorial-row-actions">
@@ -259,7 +260,7 @@ export function SettingsView({
                 onClick={() => patchSettings({ autoPaste: !settings.autoPaste })}
                 disabled={saving}
               >
-                Auto-Paste · {settings.autoPaste ? "On" : "Off"}
+                auto-paste · {settings.autoPaste ? "on" : "off"}
               </button>
               <button
                 type="button"
@@ -267,9 +268,9 @@ export function SettingsView({
                 onClick={() => patchSettings({ restoreClipboard: !settings.restoreClipboard })}
                 disabled={saving || !settings.autoPaste}
               >
-                Restore Clipboard · {settings.restoreClipboard ? "On" : "Off"}
+                restore clipboard · {settings.restoreClipboard ? "on" : "off"}
               </button>
-              <span className="mono-chip mono-chip-sm">{settings.hotkey}</span>
+              <span className="mono-chip mono-chip-sm">{formatHotkeyLabel(settings.hotkey)}</span>
             </div>
           </div>
         </div>
@@ -278,9 +279,9 @@ export function SettingsView({
         <div className="editorial-row">
           <div className="editorial-row-main">
             <div>
-              <div className="editorial-row-title">Custom Vocabulary</div>
+              <div className="editorial-row-title">custom vocabulary</div>
               <div className="editorial-row-desc">
-                Names, domain jargon, and বাংলা + English code-switching terms.
+                names, domain jargon, and বাংলা + english code-switching terms.
               </div>
             </div>
             <div className="editorial-row-actions">
@@ -293,7 +294,7 @@ export function SettingsView({
                   setEditingVocab((v) => !v);
                 }}
               >
-                {editingVocab ? "Cancel" : "Edit"}
+                {editingVocab ? "cancel" : "edit"}
               </button>
             </div>
           </div>
@@ -319,16 +320,16 @@ export function SettingsView({
                 lang="bn"
                 value={vocabText}
                 onChange={(e) => setVocabText(e.target.value)}
-                placeholder={"কথা\nঢাকা\nTauri\nWhisper"}
+                placeholder={"কথা\nঢাকা\ntauri\nwhisper"}
               />
               <div className="disclosure-footer">
-                <span className="mono-caption">One term per line or comma-separated</span>
+                <span className="mono-caption">one term per line or comma-separated</span>
                 <button
                   type="submit"
                   className="cta-pill cta-pill-primary cta-pill-sm"
                   disabled={saving}
                 >
-                  Save Vocabulary
+                  save vocabulary
                 </button>
               </div>
             </form>
@@ -340,40 +341,41 @@ export function SettingsView({
           <div className="editorial-row-main">
             <div>
               <div className="editorial-row-title">
-                Local Offline Models · {settings.gpuBackend === "cuda" ? "CUDA (NVIDIA)" : "Vulkan GPU"}
+                local offline models · {settings.gpuBackend === "cuda" ? "cuda (nvidia)" : "vulkan gpu"}
               </div>
               <div className="editorial-row-desc">
-                Pre-warms on dictation start for instant responses and terminates after 5 minutes
-                idle so Optimus dGPUs return to D3cold sleep.
+                pre-warms on dictation start for instant responses and terminates after 5 minutes
+                idle so optimus dgpus return to d3cold sleep.
               </div>
             </div>
             <div className="editorial-row-actions">
-              <div className="segmented-control" role="radiogroup" aria-label="GPU Backend">
-                <button
-                  type="button"
-                  role="radio"
-                  aria-checked={settings.gpuBackend !== "cuda"}
-                  className={`segmented-option ${settings.gpuBackend !== "cuda" ? "is-active" : ""}`}
-                  onClick={() => patchSettings({ gpuBackend: "vulkan" })}
-                  disabled={Boolean(downloadProgress)}
-                >
-                  Vulkan
-                </button>
-                <button
-                  type="button"
-                  role="radio"
-                  aria-checked={settings.gpuBackend === "cuda"}
-                  className={`segmented-option ${settings.gpuBackend === "cuda" ? "is-active" : ""}`}
-                  onClick={() => patchSettings({ gpuBackend: "cuda" })}
-                  disabled={Boolean(downloadProgress)}
-                >
-                  CUDA (NVIDIA)
-                </button>
+              <div className="editorial-row-actions" role="radiogroup" aria-label="gpu backend">
+                {GPU_BACKEND_OPTIONS.map((opt) => {
+                  const isActive =
+                    opt.value === "cuda"
+                      ? settings.gpuBackend === "cuda"
+                      : settings.gpuBackend !== "cuda";
+                  return (
+                    <button
+                      key={opt.value}
+                      type="button"
+                      role="radio"
+                      aria-checked={isActive}
+                      className={`tactile-chip chip-sm ${isActive ? "is-active" : ""}`}
+                      onClick={() => patchSettings({ gpuBackend: opt.value })}
+                      disabled={Boolean(downloadProgress) || saving}
+                      title={opt.hint}
+                    >
+                      {opt.label}
+                    </button>
+                  );
+                })}
               </div>
+              <span className="chip-divider" aria-hidden="true" />
               <span className={`accent-tag ${workerStatus.running ? "tag-lilac" : "tag-muted"}`}>
                 {workerStatus.running
-                  ? `Active (${workerStatus.device ?? "gpu"})`
-                  : "0 MB VRAM · Idle"}
+                  ? `active (${(workerStatus.device ?? "gpu").toLowerCase()})`
+                  : "0 mb vram · idle"}
               </span>
               {workerStatus.running && (
                 <button
@@ -381,7 +383,7 @@ export function SettingsView({
                   className="tactile-chip chip-sm"
                   onClick={() => onUnloadWorker()}
                 >
-                  Unload GPU
+                  unload gpu
                 </button>
               )}
             </div>
@@ -394,7 +396,9 @@ export function SettingsView({
               return (
                 <div
                   key={m.id}
-                  className={`model-card ${isSelected ? "is-selected" : ""}`}
+                  className={`model-card ${isSelected ? "is-selected" : ""} ${
+                    isDownloading ? "is-downloading" : ""
+                  }`}
                   onClick={() => patchSettings({ localModelId: m.id })}
                   role="button"
                   tabIndex={0}
@@ -406,57 +410,41 @@ export function SettingsView({
                   }}
                 >
                   <div className="model-card-top">
-                    <div className="model-card-name">{m.name}</div>
-                    <span className="mono-caption">{m.sizeLabel}</span>
+                    <div className="model-card-name">{m.name.toLowerCase()}</div>
+                    <span className="mono-caption">{m.sizeLabel.toLowerCase()}</span>
                   </div>
 
-                  <p className="model-card-desc">{m.description}</p>
+                  <p className="model-card-desc">{m.description.toLowerCase()}</p>
 
                   {isDownloading && downloadProgress && (
-                    <div className="model-download-progress">
-                      <div
-                        className={`hairline-progress ${
-                          downloadProgress.percent === null ? "is-indeterminate" : ""
-                        }`}
-                      >
-                        <div
-                          className="hairline-progress-fill"
-                          style={
-                            downloadProgress.percent !== null
-                              ? { width: `${downloadProgress.percent}%` }
-                              : undefined
-                          }
-                        />
-                      </div>
-                      <span className="mono-caption">
-                        {formatMb(downloadProgress.downloadedBytes)}
-                        {downloadProgress.totalBytes
-                          ? ` / ${formatMb(downloadProgress.totalBytes)}`
-                          : ""}
-                      </span>
-                    </div>
+                    <span className="mono-caption">
+                      {formatMb(downloadProgress.downloadedBytes)}
+                      {downloadProgress.totalBytes
+                        ? ` / ${formatMb(downloadProgress.totalBytes)}`
+                        : ""}
+                    </span>
                   )}
 
                   <div className="model-card-footer" onClick={(e) => e.stopPropagation()}>
                     <div className="model-card-tags">
                       <span className="accent-tag tag-muted">
                         {m.role === "codeSwitch"
-                          ? "Bangla + English"
+                          ? "bangla + english"
                           : m.role === "banglaOnly"
-                            ? "Bangla Only"
-                            : "English Only"}
+                            ? "bangla only"
+                            : "english only"}
                       </span>
                       {m.engine === "gemma4Audio" && (
-                        <span className="accent-tag tag-lilac">Speech-LLM</span>
+                        <span className="accent-tag tag-lilac">speech-llm</span>
                       )}
                       {m.engine === "dualPassWhisperLlama" && (
-                        <span className="accent-tag tag-lilac">Dual-Pass + LLM</span>
+                        <span className="accent-tag tag-lilac">dual-pass + llm</span>
                       )}
                       {!m.supportsTimestamps && (
-                        <span className="accent-tag tag-muted">Dictation Only</span>
+                        <span className="accent-tag tag-muted">dictation only</span>
                       )}
-                      {m.recommended && <span className="accent-tag tag-lilac">Recommended</span>}
-                      {m.installed && <span className="accent-tag tag-sun">Installed</span>}
+                      {m.recommended && <span className="accent-tag tag-lilac">recommended</span>}
+                      {m.installed && <span className="accent-tag tag-sun">installed</span>}
                     </div>
 
                     {m.installed ? (
@@ -466,7 +454,7 @@ export function SettingsView({
                         onClick={() => triggerDelete(m.id)}
                         disabled={Boolean(downloadProgress)}
                       >
-                        Delete
+                        delete
                       </button>
                     ) : (
                       <button
@@ -475,10 +463,28 @@ export function SettingsView({
                         onClick={() => triggerDownload(m.id)}
                         disabled={Boolean(downloadProgress)}
                       >
-                        {isDownloading ? "Downloading…" : "Download"}
+                        {isDownloading ? "downloading…" : "download"}
                       </button>
                     )}
                   </div>
+
+                  {isDownloading && downloadProgress && (
+                    <div
+                      className={`model-card-bottom-progress ${
+                        downloadProgress.percent === null ? "is-indeterminate" : ""
+                      }`}
+                      aria-hidden="true"
+                    >
+                      <div
+                        className="model-card-bottom-progress-fill"
+                        style={
+                          downloadProgress.percent !== null
+                            ? { transform: `scaleX(${downloadProgress.percent / 100})` }
+                            : undefined
+                        }
+                      />
+                    </div>
+                  )}
                 </div>
               );
             })}

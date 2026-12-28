@@ -4,25 +4,26 @@ interface VoiceOrbProps {
   status: DictationStatus;
   audioLevel?: number;
   size?: "hero" | "mini";
+  completedSeq?: number;
   onClick?: () => void;
   disabled?: boolean;
 }
 
 const ORB_COPY: Record<DictationStatus, { ariaLabel: string; title: string; baseGlow: number }> = {
   idle: {
-    ariaLabel: "Start voice dictation",
-    title: "Click to start dictation",
-    baseGlow: 0.22,
+    ariaLabel: "start voice dictation",
+    title: "click to start dictation",
+    baseGlow: 0.16,
   },
   listening: {
-    ariaLabel: "Stop listening and paste transcript",
-    title: "Click to stop & paste",
-    baseGlow: 0.35,
+    ariaLabel: "stop listening and paste transcript",
+    title: "click to stop & paste",
+    baseGlow: 0.42,
   },
   transcribing: {
-    ariaLabel: "Transcribing audio",
-    title: "Transcribing…",
-    baseGlow: 0.55,
+    ariaLabel: "transcribing audio",
+    title: "transcribing…",
+    baseGlow: 0.28,
   },
 };
 
@@ -30,13 +31,16 @@ export function VoiceOrb({
   status,
   audioLevel = 0,
   size = "hero",
+  completedSeq = 0,
   onClick,
   disabled = false,
 }: VoiceOrbProps) {
   const clamped = Math.min(1, Math.max(0, audioLevel));
   const copy = ORB_COPY[status];
   const scale = status === "listening" ? 1 + clamped * 0.14 : 1;
-  const glowOpacity = status === "listening" ? copy.baseGlow + clamped * 0.65 : copy.baseGlow;
+  const glowOpacity = status === "listening" ? copy.baseGlow + clamped * 0.52 : copy.baseGlow;
+  const auroraOpacity = status === "listening" ? 0.5 + clamped * 0.5 : 0;
+  const auroraScale = status === "listening" ? 1 + clamped * 0.08 : 0.96;
 
   const orbBody = (
     <span
@@ -45,12 +49,19 @@ export function VoiceOrb({
         {
           "--orb-scale": scale.toFixed(3),
           "--orb-glow": glowOpacity.toFixed(3),
+          "--orb-aurora": auroraOpacity.toFixed(3),
+          "--orb-aurora-scale": auroraScale.toFixed(3),
         } as React.CSSProperties
       }
       aria-hidden={onClick ? undefined : true}
     >
-      <span className="voice-orb-halo" />
-      {status === "listening" && <span className="voice-orb-ripple" />}
+      {size === "hero" && <span className="voice-orb-idle-ring" aria-hidden="true" />}
+      <span className="voice-orb-halo" aria-hidden="true" />
+      <span className="voice-orb-aurora" aria-hidden="true" />
+      {status === "listening" && <span className="voice-orb-ripple" aria-hidden="true" />}
+      {size === "hero" && completedSeq > 0 && (
+        <span key={completedSeq} className="voice-orb-flyout" aria-hidden="true" />
+      )}
       <span className="voice-orb-sphere">
         <span className="voice-orb-liquid" />
         <span className="voice-orb-specular" />

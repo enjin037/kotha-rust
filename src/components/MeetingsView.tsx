@@ -9,7 +9,7 @@ import type {
   MeetingJobResult,
   MeetingProgressEvent,
 } from "../types";
-import { InfoBar } from "./InfoBar";
+import { STAGE_QUOTES } from "../utils";
 import {
   ArrowRightIcon,
   CheckIcon,
@@ -17,6 +17,7 @@ import {
   DocumentWaveformIcon,
   FolderOpenIcon,
 } from "./Icons";
+import { InfoBar } from "./InfoBar";
 
 interface MeetingsViewProps {
   hasApiKey: boolean;
@@ -86,10 +87,10 @@ export function MeetingsView({ hasApiKey, onGoToSettings }: MeetingsViewProps) {
     setError(null);
     const picked = await open({
       multiple: false,
-      title: "Select Meeting Audio File",
+      title: "select meeting audio file",
       filters: [
         {
-          name: "Audio Files",
+          name: "audio files",
           extensions: ["m4a", "mp3", "wav", "flac", "ogg", "aac", "mp4", "webm", "mkv", "wma"],
         },
       ],
@@ -101,12 +102,12 @@ export function MeetingsView({ hasApiKey, onGoToSettings }: MeetingsViewProps) {
 
   async function handleDownloadDiarization() {
     setError(null);
-    setDiarDownloading({ label: "Starting download…", percent: 0 });
+    setDiarDownloading({ label: "starting download…", percent: 0 });
     try {
       const updated = await invoke<DiarizationStatus>("download_diarization_models");
       setDiarStatus(updated);
     } catch (err) {
-      setError(String(err));
+      setError(String(err).toLowerCase());
     } finally {
       setDiarDownloading(null);
     }
@@ -114,13 +115,13 @@ export function MeetingsView({ hasApiKey, onGoToSettings }: MeetingsViewProps) {
 
   async function handleStartMeeting() {
     if (!selectedPath) {
-      setError("Drop or browse an audio file (.m4a, .mp3, .wav, etc.) first.");
+      setError("drop or browse an audio file (.m4a, .mp3, .wav, etc.) first.");
       return;
     }
     setRunning(true);
     setError(null);
     setResult(null);
-    setProgress({ stage: "starting", detail: "Starting meeting pipeline…", percent: null });
+    setProgress({ stage: "starting", detail: "starting meeting pipeline…", percent: null });
 
     try {
       const res = await invoke<MeetingJobResult>("transcribe_meeting", {
@@ -133,7 +134,7 @@ export function MeetingsView({ hasApiKey, onGoToSettings }: MeetingsViewProps) {
       });
       setResult(res);
     } catch (err) {
-      setError(String(err));
+      setError(String(err).toLowerCase());
     } finally {
       setRunning(false);
     }
@@ -154,16 +155,9 @@ export function MeetingsView({ hasApiKey, onGoToSettings }: MeetingsViewProps) {
 
   return (
     <section className="editorial-section">
-      <div className="section-eyebrow">
-        <span className="eyebrow-num">02</span>
-        <span>3-Hour Meetings</span>
-      </div>
-
       <h2 className="editorial-subhead">
-        <span className="ink-strong">Drop a long recording.</span>{" "}
-        <span className="ink-muted">
-          Native Rust decoding, Vulkan transcription, and speaker-labeled Markdown.
-        </span>
+        <span className="ink-strong">{STAGE_QUOTES.meetings.lead}</span>{" "}
+        <span className="ink-muted">{STAGE_QUOTES.meetings.rest}</span>
       </h2>
 
       {error && <InfoBar severity="error" message={error} onDismiss={() => setError(null)} />}
@@ -174,12 +168,12 @@ export function MeetingsView({ hasApiKey, onGoToSettings }: MeetingsViewProps) {
         </div>
         <div className="dropzone-copy">
           <div className="dropzone-title">
-            {fileName ?? "Drop .m4a, .mp3, .wav, .flac, or iPhone Voice Memo here"}
+            {fileName ?? "drop .m4a, .mp3, .wav, .flac, or iphone voice memo here"}
           </div>
           <div className="dropzone-sub">
             {selectedPath
               ? selectedPath
-              : "Up to 3 hours — processed privately on your Vulkan GPU or via auto-deleted Gemini Files API."}
+              : "up to 3 hours — processed privately on your vulkan gpu or via auto-deleted gemini files api."}
           </div>
         </div>
         <div className="dropzone-actions">
@@ -190,7 +184,7 @@ export function MeetingsView({ hasApiKey, onGoToSettings }: MeetingsViewProps) {
             disabled={running}
           >
             <FolderOpenIcon size={14} />
-            <span>{selectedPath ? "Change File" : "Browse Audio"}</span>
+            <span>{selectedPath ? "change file" : "browse audio"}</span>
           </button>
           <button
             type="button"
@@ -198,28 +192,28 @@ export function MeetingsView({ hasApiKey, onGoToSettings }: MeetingsViewProps) {
             onClick={handleStartMeeting}
             disabled={running || !selectedPath}
           >
-            {running ? "Transcribing…" : "Transcribe Meeting"}
+            {running ? "transcribing…" : "transcribe meeting"}
           </button>
         </div>
       </div>
 
-      <div className="flow-chip-row" aria-label="Meeting pipeline options">
+      <div className="flow-chip-row" aria-label="meeting pipeline options">
         <button
           type="button"
           className={`tactile-chip ${!cloud ? "is-active" : ""}`}
           onClick={() => setCloud(false)}
           disabled={running}
         >
-          Local Vulkan · Free
+          local vulkan · free
         </button>
         <button
           type="button"
           className={`tactile-chip ${cloud ? "is-active" : ""}`}
           onClick={() => setCloud(true)}
           disabled={running}
-          title="Uploads via Gemini Files API and deletes immediately after completion or error"
+          title="uploads via gemini files api and deletes immediately after completion or error"
         >
-          Cloud · Auto-Delete
+          cloud · auto-delete
         </button>
 
         <span className="chip-divider" aria-hidden="true" />
@@ -230,7 +224,7 @@ export function MeetingsView({ hasApiKey, onGoToSettings }: MeetingsViewProps) {
           onClick={() => setDiarize((v) => !v)}
           disabled={running}
         >
-          Speakers · {diarize ? "On" : "Off"}
+          speakers · {diarize ? "on" : "off"}
         </button>
 
         <button
@@ -240,16 +234,16 @@ export function MeetingsView({ hasApiKey, onGoToSettings }: MeetingsViewProps) {
           disabled={running || !hasApiKey}
           title={
             hasApiKey
-              ? "Writes a cleaned .polished.md via gemini-helium"
-              : "Add a Gemini API key in Settings to enable Markdown Polish"
+              ? "writes a cleaned .polished.md via gemini-helium"
+              : "add a gemini api key in settings to enable markdown polish"
           }
         >
-          Gemini Polish · {polish ? "On" : "Off"}
+          gemini polish · {polish ? "on" : "off"}
         </button>
 
         {cloud && !hasApiKey && (
           <button type="button" className="tactile-chip chip-sun" onClick={onGoToSettings}>
-            <span>Needs Gemini Key</span>
+            <span>needs gemini key</span>
             <ArrowRightIcon size={12} />
           </button>
         )}
@@ -262,8 +256,8 @@ export function MeetingsView({ hasApiKey, onGoToSettings }: MeetingsViewProps) {
             disabled={Boolean(diarDownloading) || running}
           >
             {diarDownloading
-              ? `${diarDownloading.label} (${diarDownloading.percent}%)`
-              : `Download ONNX Pack · ${diarStatus.sizeLabel}`}
+              ? `${diarDownloading.label.toLowerCase()} (${diarDownloading.percent}%)`
+              : `download onnx pack · ${diarStatus.sizeLabel.toLowerCase()}`}
           </button>
         )}
       </div>
@@ -272,7 +266,7 @@ export function MeetingsView({ hasApiKey, onGoToSettings }: MeetingsViewProps) {
         <div className="hairline-progress">
           <div
             className="hairline-progress-fill"
-            style={{ width: `${diarDownloading.percent}%` }}
+            style={{ transform: `scaleX(${diarDownloading.percent / 100})` }}
           />
         </div>
       )}
@@ -280,7 +274,7 @@ export function MeetingsView({ hasApiKey, onGoToSettings }: MeetingsViewProps) {
       {running && progress && (
         <div className="wash-card">
           <div className="wash-card-header">
-            <span className="wash-card-title">{progress.detail}</span>
+            <span className="wash-card-title">{progress.detail.toLowerCase()}</span>
             {progress.percent !== null && (
               <span className="mono-caption">{progress.percent}%</span>
             )}
@@ -290,7 +284,11 @@ export function MeetingsView({ hasApiKey, onGoToSettings }: MeetingsViewProps) {
           >
             <div
               className="hairline-progress-fill"
-              style={progress.percent !== null ? { width: `${progress.percent}%` } : undefined}
+              style={
+                progress.percent !== null
+                  ? { transform: `scaleX(${progress.percent / 100})` }
+                  : undefined
+              }
             />
           </div>
         </div>
@@ -300,15 +298,15 @@ export function MeetingsView({ hasApiKey, onGoToSettings }: MeetingsViewProps) {
         <div className="wash-card">
           <div className="wash-card-header">
             <div className="wash-card-meta">
-              <span className="wash-card-title">Transcript Saved</span>
+              <span className="wash-card-title">transcript saved</span>
               <span className="accent-tag tag-lilac">
-                {result.mode} · {result.elapsedSec}s
+                {result.mode.toLowerCase()} · {result.elapsedSec}s
                 {result.speakerCount > 0 ? ` · ${result.speakerCount} speakers` : ""}
               </span>
             </div>
             <button type="button" className="tactile-chip chip-sm" onClick={handleCopyMarkdown}>
               {copied ? <CheckIcon size={13} /> : <CopyIcon size={13} />}
-              <span>{copied ? "Copied" : "Copy"}</span>
+              <span>{copied ? "copied" : "copy"}</span>
             </button>
           </div>
           <div className="result-paths mono-caption">
