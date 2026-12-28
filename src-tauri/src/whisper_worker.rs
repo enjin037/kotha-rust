@@ -2,6 +2,7 @@ use crate::models::{ModelInferenceProfile, ResolvedLocalModel};
 use base64::engine::general_purpose::STANDARD as BASE64;
 use base64::Engine;
 use serde::{Deserialize, Serialize};
+use std::fs::{self, OpenOptions};
 use std::io::{BufRead, BufReader, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
@@ -318,6 +319,32 @@ impl WhisperWorkerManager {
         let _ = self.acquire_worker(model_path, max_resident);
     }
 
+    fn open_whisper_log(model_path: &Path) -> Stdio {
+        // model_path lives under `<data_dir>/models/<file>.bin`; write rolling logs to `<data_dir>/logs/whisper-worker.log`.
+        let Some(data_dir) = model_path.parent().and_then(|p| p.parent()) else {
+            return Stdio::inherit();
+        };
+        let logs_dir = data_dir.join("logs");
+        if fs::create_dir_all(&logs_dir).is_err() {
+            return Stdio::inherit();
+        }
+        let log_path = logs_dir.join("whisper-worker.log");
+        let truncate = fs::metadata(&log_path).is_ok_and(|m| m.len() >= 5 * 1024 * 1024);
+        let file_res = if truncate {
+            OpenOptions::new()
+                .create(true)
+                .write(true)
+                .truncate(true)
+                .open(&log_path)
+        } else {
+            OpenOptions::new()
+                .create(true)
+                .append(true)
+                .open(&log_path)
+        };
+        file_res.map(Stdio::from).unwrap_or_else(|_| Stdio::inherit())
+    }
+
     fn spawn_worker(model_path: &Path) -> Result<RunningWorker, String> {
         let worker_bin = find_worker_binary()?;
         let mut cmd = Command::new(&worker_bin);
@@ -325,7 +352,7 @@ impl WhisperWorkerManager {
             .arg(model_path)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
-            .stderr(Stdio::inherit());
+            .stderr(Self::open_whisper_log(model_path));
 
         #[cfg(windows)]
         cmd.creation_flags(CREATE_NO_WINDOW);

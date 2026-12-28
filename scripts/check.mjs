@@ -18,9 +18,18 @@ run("Secret guardrail unit tests", process.execPath, ["--test", "scripts/check-s
 run("Secret guardrail scan (tracked files)", process.execPath, ["scripts/check-secrets.mjs"], {
   cwd: REPO_ROOT,
 });
+run("Glossary guardrail unit tests", process.execPath, ["--test", "scripts/check-glossary.test.mjs"], {
+  cwd: REPO_ROOT,
+});
+run("Glossary guardrail scan", process.execPath, ["scripts/check-glossary.mjs"], {
+  cwd: REPO_ROOT,
+});
 
-const cargoEnv = buildCargoEnv();
-run("Rust unit tests (cargo test)", "cargo", ["test"], {
+const cargoEnv = {
+  ...buildCargoEnv(),
+  RUSTFLAGS: [process.env.RUSTFLAGS, "-D warnings"].filter(Boolean).join(" "),
+};
+run("Rust unit tests (cargo test, -D warnings)", "cargo", ["test"], {
   cwd: TAURI_DIR,
   env: cargoEnv,
 });
