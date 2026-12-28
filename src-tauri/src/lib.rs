@@ -6,6 +6,7 @@ mod dictation_policy;
 mod gemini_live;
 mod gemini_unary;
 mod llama_worker;
+mod meeting_moments;
 mod meetings;
 mod models;
 mod paste;
@@ -18,7 +19,8 @@ mod whisper_worker;
 use diarization::DiarizationStatus;
 use dictation::{DictationController, TRAY_ID};
 use llama_worker::LlamaWorkerManager;
-use meetings::{MeetingJobRequest, MeetingJobResult};
+use meeting_moments::MeetingMomentsResult;
+use meetings::{MeetingAudioProbe, MeetingJobRequest, MeetingJobResult};
 use models::ModelCatalogEntry;
 use serde::Serialize;
 use settings::{AppSettings, OutputStyle, TranscriptionMode};
@@ -267,11 +269,26 @@ async fn download_diarization_models(app: AppHandle) -> Result<DiarizationStatus
 }
 
 #[tauri::command]
+async fn probe_meeting_audio(
+    app: AppHandle,
+    audio_path: String,
+    cloud: bool,
+    diarize: bool,
+) -> Result<MeetingAudioProbe, String> {
+    meetings::probe_meeting_audio(app, audio_path, cloud, diarize).await
+}
+
+#[tauri::command]
 async fn transcribe_meeting(
     app: AppHandle,
     request: MeetingJobRequest,
 ) -> Result<MeetingJobResult, String> {
     meetings::run_meeting_job(app, request).await
+}
+
+#[tauri::command]
+async fn extract_meeting_moments(markdown: String) -> Result<MeetingMomentsResult, String> {
+    meeting_moments::extract_meeting_moments(&markdown).await
 }
 
 #[tauri::command]
@@ -563,7 +580,9 @@ pub fn run() {
             unload_local_worker,
             get_diarization_status,
             download_diarization_models,
+            probe_meeting_audio,
             transcribe_meeting,
+            extract_meeting_moments,
             check_for_updates,
             download_and_launch_update,
         ])
