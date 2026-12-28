@@ -12,6 +12,7 @@ mod models;
 mod paste;
 mod phonetic;
 mod phonetic_hook;
+mod romanize;
 mod secrets;
 mod settings;
 mod state;

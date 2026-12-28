@@ -8,7 +8,7 @@ use std::thread::{self, JoinHandle};
 use tokio::sync::mpsc::UnboundedSender;
 
 pub const TARGET_SAMPLE_RATE: u32 = 16_000;
-const CHUNK_SAMPLES_16K: usize = 1_600; // 100 ms at 16 kHz
+const CHUNK_SAMPLES_16K: usize = 1_280; // 80 ms at 16 kHz for low-latency live streaming
 const LEVEL_WINDOW_SAMPLES_16K: usize = 800; // 50 ms at 16 kHz (~20 Hz)
 
 fn rms_to_level(rms: f32) -> f32 {
@@ -279,7 +279,7 @@ impl AudioRecorder {
                 let _ = ready_tx.send(Ok(()));
 
                 while !stop_clone.load(Ordering::Relaxed) {
-                    thread::sleep(std::time::Duration::from_millis(15));
+                    thread::sleep(std::time::Duration::from_millis(5));
                 }
 
                 drop(stream);

@@ -7,8 +7,9 @@ use crate::gemini_unary::{self, DEFAULT_UNARY_MODEL};
 use crate::llama_worker::{Gemma4AudioRequest, LlamaWorkerManager};
 use crate::models::{self, ModelEngine, ResolvedLocalModel};
 use crate::paste;
+use crate::romanize;
 use crate::secrets;
-use crate::settings::{self, AppSettings, GpuBackend, TranscriptionMode};
+use crate::settings::{self, AppSettings, GpuBackend, OutputStyle, TranscriptionMode};
 use crate::state::{DictationState, DictationStatus};
 use crate::whisper_worker::WhisperWorkerManager;
 use serde::Serialize;
@@ -526,12 +527,14 @@ fn stop_dictation(app: &AppHandle) -> DictationStatus {
         let stop_started = Instant::now();
 
         // 1. Stop microphone capture and collect full 16 kHz mono buffer
+        let mic_t0 = Instant::now();
         let recorder = session.recorder;
         let recorded = tauri::async_runtime::spawn_blocking(move || recorder.stop())
             .await
             .unwrap_or_default();
+        let mic_stop_ms = mic_t0.elapsed().as_millis() as u64;
 
-        // 2. Close PCM channel to trigger `audioStreamEnd: true` on the Live WebSocket
+        // 2. Close PCM channel immediately to trigger `audioStreamEnd: true` on the Live WebSocket
         drop(session.pcm_tx.take());
 
         if recorded.len() < MIN_AUDIO_SAMPLES {
@@ -549,10 +552,15 @@ fn stop_dictation(app: &AppHandle) -> DictationStatus {
         let cloud_attempted =
             session.settings.mode != TranscriptionMode::Local && session.api_key.is_some();
         let mut errors: Vec<String> = Vec::new();
+        let mut live_ws_ms: u64 = 0;
+        let mut unary_ms: u64 = 0;
+        let mut local_ms: u64 = 0;
+        let mut format_ms: u64 = 0;
 
         // 3. Tier 1: Streaming `gemini-transcribe-live-1` (when Cloud/Auto with API key)
         if let Some(live_handle) = session.live_task.take() {
-            match tokio::time::timeout(Duration::from_secs(6), live_handle).await {
+            let live_t0 = Instant::now();
+            match tokio::time::timeout(Duration::from_millis(3_500), live_handle).await {
                 Ok(Ok(Ok(text))) if !text.trim().is_empty() => {
                     final_text = text.trim().to_string();
                     backend_used = DEFAULT_LIVE_MODEL.to_string();
@@ -575,12 +583,14 @@ fn stop_dictation(app: &AppHandle) -> DictationStatus {
                     errors.push("live ws finalize timed out".to_string());
                 }
             }
+            live_ws_ms = live_t0.elapsed().as_millis() as u64;
         }
 
         // 4. Tier 2: Unary `gemini-transcribe-1` fallback (when Cloud/Auto with API key)
         let mut cloud_confirmed_silence = false;
         if final_text.is_empty() && session.settings.mode != TranscriptionMode::Local {
             if let Some(api_key) = &session.api_key {
+                let unary_t0 = Instant::now();
                 if !errors.is_empty() {
                     eprintln!(
                         "[Kotha Dictation] Tier 1 fallback triggered: {}",
@@ -611,6 +621,7 @@ fn stop_dictation(app: &AppHandle) -> DictationStatus {
                         errors.push(format!("unary: {unary_err}"));
                     }
                 }
+                unary_ms = unary_t0.elapsed().as_millis() as u64;
             }
         }
 
@@ -621,11 +632,14 @@ fn stop_dictation(app: &AppHandle) -> DictationStatus {
                 && (session.api_key.is_none() || !errors.is_empty()));
 
         if final_text.is_empty() && allow_local {
+            let local_t0 = Instant::now();
             if let Some(local_model) = session.local_model.clone() {
                 let trimmed_audio = trim_silence_16k(&recorded);
                 let whisper_mgr = app_handle.state::<WhisperWorkerManager>().inner().clone();
                 let llama_mgr = app_handle.state::<LlamaWorkerManager>().inner().clone();
                 let gpu_backend = session.settings.gpu_backend;
+                let whisper_lang_override =
+                    (session.plan.output_style == OutputStyle::CleanBangla).then_some("bn");
 
                 match local_model.inference.engine {
                     ModelEngine::Whisper => {
@@ -640,6 +654,7 @@ fn stop_dictation(app: &AppHandle) -> DictationStatus {
                                 &local_model,
                                 &audio_for_local,
                                 prompt.as_deref(),
+                                whisper_lang_override,
                             )
                         })
                         .await;
@@ -700,10 +715,13 @@ fn stop_dictation(app: &AppHandle) -> DictationStatus {
             } else if session.settings.mode == TranscriptionMode::Local {
                 errors.push("selected local model is not downloaded.".to_string());
             }
+            local_ms = local_t0.elapsed().as_millis() as u64;
         }
 
-        // 6. Apply Cloud Output Style / Cursor Mode formatting & deterministic filler stripping
+        // 6. Apply Cloud Output Style / Cursor Mode formatting, deterministic filler stripping,
+        //    and offline <0.1 ms Bangla -> Romanized transliteration across ALL engines.
         if !final_text.is_empty() {
+            let fmt_t0 = Instant::now();
             if engine_kind == EngineKind::Cloud && session.plan.needs_cloud_formatting() {
                 if let Some(api_key) = &session.api_key {
                     final_text = gemini_unary::format_transcript_with_gemini(
@@ -722,11 +740,19 @@ fn stop_dictation(app: &AppHandle) -> DictationStatus {
                     final_text = cleaned;
                 }
             }
+
+            if session.plan.output_style == OutputStyle::Romanized {
+                let romanized = romanize::romanize_bangla_text(&final_text);
+                if !romanized.trim().is_empty() {
+                    final_text = romanized;
+                }
+            }
+            format_ms = fmt_t0.elapsed().as_millis() as u64;
         }
 
         // 7. Deliver transcript or report errors
         if !final_text.is_empty() {
-            let latency_ms = stop_started.elapsed().as_millis() as u64;
+            let paste_t0 = Instant::now();
             let text_to_paste = final_text.clone();
             let auto_paste = session.settings.auto_paste;
             let restore_clipboard = session.settings.restore_clipboard;
@@ -735,6 +761,20 @@ fn stop_dictation(app: &AppHandle) -> DictationStatus {
                 paste::deliver_transcript(&text_to_paste, auto_paste, restore_clipboard)
             })
             .await;
+            let paste_ms = paste_t0.elapsed().as_millis() as u64;
+            let latency_ms = stop_started.elapsed().as_millis() as u64;
+
+            eprintln!(
+                "[Kotha Latency] backend={} total={}ms (mic_stop={}ms live_ws={}ms unary={}ms local={}ms format={}ms paste={}ms)",
+                backend_used,
+                latency_ms,
+                mic_stop_ms,
+                live_ws_ms,
+                unary_ms,
+                local_ms,
+                format_ms,
+                paste_ms
+            );
 
             if let Ok(Err(err)) = paste_res {
                 emit_error(&app_handle, format!("transcribed, but auto-paste failed: {err}"));

@@ -448,8 +448,12 @@ pub struct DictationPlan {
 }
 
 impl DictationPlan {
+    /// Returns true only when a cloud LLM post-formatting round-trip is actually needed.
+    /// `OutputStyle::Romanized` alone is handled offline in <0.1 ms by `crate::romanize`,
+    /// avoiding an unnecessary network hop.
     pub fn needs_cloud_formatting(&self) -> bool {
-        self.style_instruction.is_some()
+        self.cursor_category != CursorAppCategory::General
+            || self.output_style == OutputStyle::CleanBangla
     }
 }
 
@@ -999,7 +1003,7 @@ mod tests {
             .unwrap()
             .contains("email"));
 
-        // Output style Romanized with General app -> needs cloud formatting, no filler strip
+        // Output style Romanized with General app -> handled offline in <0.1ms (no cloud LLM hop)
         settings.cursor_mode_enabled = false;
         settings.output_style = OutputStyle::Romanized;
         let rom_plan = resolve_dictation_plan(
@@ -1009,12 +1013,23 @@ mod tests {
             &ActiveWindowInfo::default(),
             PowerStatus::default(),
         );
-        assert!(rom_plan.needs_cloud_formatting());
+        assert!(!rom_plan.needs_cloud_formatting());
         assert!(!rom_plan.strip_fillers);
         assert!(rom_plan
             .style_instruction
             .as_deref()
             .unwrap()
             .contains("romanized"));
+
+        // Output style CleanBangla with General app -> still requests cloud formatting
+        settings.output_style = OutputStyle::CleanBangla;
+        let clean_plan = resolve_dictation_plan(
+            &settings,
+            true,
+            &[],
+            &ActiveWindowInfo::default(),
+            PowerStatus::default(),
+        );
+        assert!(clean_plan.needs_cloud_formatting());
     }
 }

@@ -3,13 +3,27 @@ use crate::settings::OutputStyle;
 use base64::engine::general_purpose::STANDARD as BASE64;
 use base64::Engine;
 use serde_json::{json, Value};
+use std::sync::OnceLock;
 use std::time::Duration;
 
 pub const DEFAULT_UNARY_MODEL: &str = "gemini-transcribe-1";
 pub const DEFAULT_FORMAT_MODEL: &str = "gemini-helium";
 const INTERACTIONS_URL: &str = "https://generativelanguage.googleapis.com/v1beta/interactions";
 const UNARY_TIMEOUT_SECS: u64 = 20;
-const FORMAT_TIMEOUT_SECS: u64 = 8;
+const FORMAT_TIMEOUT_SECS: u64 = 6;
+
+/// Shared pooled HTTP/2 client so repeated dictations reuse warm TLS connections
+/// instead of paying a fresh DNS + TCP + TLS handshake on every utterance.
+fn shared_http_client() -> &'static reqwest::Client {
+    static CLIENT: OnceLock<reqwest::Client> = OnceLock::new();
+    CLIENT.get_or_init(|| {
+        reqwest::Client::builder()
+            .pool_idle_timeout(Duration::from_secs(90))
+            .tcp_keepalive(Duration::from_secs(30))
+            .build()
+            .expect("failed to build shared reqwest client")
+    })
+}
 
 /// Build the `POST /v1beta/interactions` JSON payload for `gemini-transcribe-1`.
 pub fn build_unary_request_body(
@@ -62,6 +76,9 @@ pub fn build_format_request_body(
         "model": DEFAULT_FORMAT_MODEL,
         "system_instruction": instruction,
         "input": trimmed,
+        "generation_config": {
+            "thinking_level": "low"
+        },
         "store": false
     }))
 }
@@ -121,10 +138,7 @@ pub async fn transcribe_wav_unary(
     custom_vocabulary: &[String],
     output_style: OutputStyle,
 ) -> Result<String, String> {
-    let client = reqwest::Client::builder()
-        .timeout(Duration::from_secs(UNARY_TIMEOUT_SECS))
-        .build()
-        .map_err(|err| format!("Failed to construct HTTP client: {err}"))?;
+    let client = shared_http_client();
 
     let payload = build_unary_request_body(
         DEFAULT_UNARY_MODEL,
@@ -135,6 +149,7 @@ pub async fn transcribe_wav_unary(
 
     let response = client
         .post(INTERACTIONS_URL)
+        .timeout(Duration::from_secs(UNARY_TIMEOUT_SECS))
         .header("x-goog-api-key", api_key)
         .json(&payload)
         .send()
@@ -157,8 +172,8 @@ pub async fn transcribe_wav_unary(
     Ok(extract_interaction_text(&json_body))
 }
 
-/// Apply fast, bounded-timeout (8s) `gemini-helium` Output Style / Cursor Mode formatting
-/// on a cloud transcript, falling back cleanly to `raw_text` on any error or timeout.
+/// Apply fast, bounded-timeout (6s) `gemini-helium` (`thinking_level: low`) Output Style /
+/// Cursor Mode formatting on a cloud transcript, falling back cleanly to `raw_text` on any error.
 pub async fn format_transcript_with_gemini(
     api_key: &str,
     raw_text: &str,
@@ -169,15 +184,11 @@ pub async fn format_transcript_with_gemini(
         return raw_text.to_string();
     };
 
-    let Ok(client) = reqwest::Client::builder()
-        .timeout(Duration::from_secs(FORMAT_TIMEOUT_SECS))
-        .build()
-    else {
-        return raw_text.to_string();
-    };
+    let client = shared_http_client();
 
     let response = match client
         .post(INTERACTIONS_URL)
+        .timeout(Duration::from_secs(FORMAT_TIMEOUT_SECS))
         .header("x-goog-api-key", api_key)
         .json(&payload)
         .send()
@@ -290,7 +301,7 @@ mod tests {
         let sys = req["system_instruction"].as_str().unwrap();
         assert!(sys.contains("romanized"));
         assert!(sys.contains("chat"));
-        assert!(req.get("generation_config").is_none());
+        assert_eq!(req["generation_config"]["thinking_level"], "low");
     }
 
     #[test]

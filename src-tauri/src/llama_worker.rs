@@ -10,8 +10,19 @@ use std::io::{self, Write};
 use std::net::TcpListener;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
+
+fn shared_llama_http_client() -> &'static reqwest::Client {
+    static CLIENT: OnceLock<reqwest::Client> = OnceLock::new();
+    CLIENT.get_or_init(|| {
+        reqwest::Client::builder()
+            .pool_idle_timeout(Duration::from_secs(90))
+            .tcp_keepalive(Duration::from_secs(30))
+            .build()
+            .expect("failed to build shared llama reqwest client")
+    })
+}
 use unicode_normalization::UnicodeNormalization;
 
 #[cfg(windows)]
@@ -617,10 +628,7 @@ impl LlamaWorkerManager {
             .spawn()
             .map_err(|err| format!("Failed spawning {}: {err}", server_bin.display()))?;
 
-        let client = reqwest::Client::builder()
-            .timeout(Duration::from_secs(2))
-            .build()
-            .map_err(|err| format!("Failed building health client: {err}"))?;
+        let client = shared_llama_http_client();
         let health_url = format!("http://127.0.0.1:{port}/health");
         let deadline = Instant::now() + HEALTH_POLL_TIMEOUT;
 
@@ -631,7 +639,12 @@ impl LlamaWorkerManager {
                     config.model_path.display()
                 ));
             }
-            if let Ok(resp) = client.get(&health_url).send().await {
+            if let Ok(resp) = client
+                .get(&health_url)
+                .timeout(Duration::from_secs(2))
+                .send()
+                .await
+            {
                 if resp.status().is_success() {
                     return Ok((child, port));
                 }
@@ -762,14 +775,12 @@ impl LlamaWorkerManager {
         port: u16,
         payload: &serde_json::Value,
     ) -> Result<String, String> {
-        let client = reqwest::Client::builder()
-            .timeout(INFERENCE_TIMEOUT)
-            .build()
-            .map_err(|err| format!("Failed building llama HTTP client: {err}"))?;
+        let client = shared_llama_http_client();
         let url = format!("http://127.0.0.1:{port}/v1/chat/completions");
 
         let resp = client
             .post(&url)
+            .timeout(INFERENCE_TIMEOUT)
             .json(payload)
             .send()
             .await

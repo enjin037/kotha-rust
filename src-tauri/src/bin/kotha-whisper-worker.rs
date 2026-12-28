@@ -31,8 +31,10 @@ struct TranscribeOptions {
 #[serde(tag = "cmd", rename_all = "snake_case")]
 enum WorkerCommand {
     Transcribe {
-        #[serde(rename = "audioB64")]
-        audio_b64: String,
+        #[serde(default, rename = "audioB64")]
+        audio_b64: Option<String>,
+        #[serde(default, rename = "audioI16B64")]
+        audio_i16_b64: Option<String>,
         #[serde(flatten)]
         options: TranscribeOptions,
     },
@@ -111,6 +113,24 @@ fn decode_f32_le(audio_b64: &str) -> Result<Vec<f32>, String> {
     bytes_to_f32_le(&bytes)
 }
 
+fn decode_i16_le(audio_b64: &str) -> Result<Vec<f32>, String> {
+    let bytes = BASE64
+        .decode(audio_b64)
+        .map_err(|err| format!("Invalid base64 i16 audio payload: {err}"))?;
+    if bytes.len() % 2 != 0 {
+        return Err(format!(
+            "Audio i16 byte length ({}) is not a multiple of 2.",
+            bytes.len()
+        ));
+    }
+    let mut samples = Vec::with_capacity(bytes.len() / 2);
+    for chunk in bytes.chunks_exact(2) {
+        let s = i16::from_le_bytes([chunk[0], chunk[1]]);
+        samples.push((s as f32) / 32_768.0);
+    }
+    Ok(samples)
+}
+
 fn load_f32_file(path: &str) -> Result<Vec<f32>, String> {
     let bytes = fs::read(path).map_err(|err| format!("Failed reading audio file {path}: {err}"))?;
     bytes_to_f32_le(&bytes)
@@ -123,6 +143,7 @@ fn load_context(
     if !cpu_only {
         let mut gpu_params = WhisperContextParameters::default();
         gpu_params.use_gpu(true);
+        gpu_params.flash_attn(true);
         match WhisperContext::new_with_params(model_path, gpu_params) {
             Ok(ctx) => return Ok((ctx, "vulkan".to_string(), None)),
             Err(gpu_err) => {
@@ -281,9 +302,20 @@ fn main() {
                 emit(&WorkerEvent::Bye);
                 break;
             }
-            WorkerCommand::Transcribe { audio_b64, options } => {
+            WorkerCommand::Transcribe {
+                audio_b64,
+                audio_i16_b64,
+                options,
+            } => {
                 let t1 = Instant::now();
-                match decode_f32_le(&audio_b64)
+                let decoded = if let Some(b64) = audio_i16_b64.as_deref() {
+                    decode_i16_le(b64)
+                } else if let Some(b64) = audio_b64.as_deref() {
+                    decode_f32_le(b64)
+                } else {
+                    Err("Missing audioI16B64 / audioB64 payload.".to_string())
+                };
+                match decoded
                     .and_then(|samples| transcribe_segments(&ctx, &samples, &options, false))
                 {
                     Ok(segs) => {
