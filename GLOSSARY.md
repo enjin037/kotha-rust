@@ -27,15 +27,15 @@ _Avoid_: Engine, daemon
 ## Interface
 
 **Editorial Canvas**:
-The main window's scrollable surface composed of full-viewport **Stages** where **Dictation**, **Meeting Session**, and preferences glide smoothly into one another without hard tab cuts or a sidebar.
+The main window's full-viewport surface composed of horizontally gliding **Stages** where **Dictation**, **Meeting Session**, and preferences transition smoothly without a sidebar.
 _Avoid_: Dashboard, settings page
 
 **Stage**:
-A single full-viewport chapter of the **Editorial Canvas** (Dictate, Meetings, or Settings) that locks cleanly into view and dissolves smoothly into nothing as the user glides to another chapter.
+A single full-viewport chapter of the **Editorial Canvas** (Dictate, Meetings, or Settings) that glides horizontally into view while outgoing chapters fade out smoothly.
 _Avoid_: Tab pane, page, route
 
 **Floating Pill Dock**:
-The centered, translucent top bar integrated into the frameless window header that jumps smoothly between sections of the **Editorial Canvas** and exposes quick theme and idle-VRAM status.
+The centered, translucent top bar integrated into the frameless window header that glides smoothly between **Stages** on the **Editorial Canvas** and exposes quick theme and idle-VRAM status.
 _Avoid_: Sidebar, navigation rail, toolbar
 
 **Voice Orb**:

@@ -1,24 +1,17 @@
 import { useEffect, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
+import { subscribeSystemAndStorageTheme } from "../theme";
 import type {
   DictationAudioLevelPayload,
   DictationEventPayload,
   DictationInterimPayload,
   DictationStatus,
 } from "../types";
+import { splitInterimWords } from "../utils";
 import { VoiceOrb } from "./VoiceOrb";
 
 const BAR_WEIGHTS = [0.42, 0.72, 0.96, 1.0, 0.86, 0.62, 0.38];
-
-function applyStoredTheme() {
-  const stored = window.localStorage.getItem("kotha-theme");
-  if (stored === "light" || stored === "dark") {
-    document.documentElement.setAttribute("data-theme", stored);
-  } else {
-    document.documentElement.removeAttribute("data-theme");
-  }
-}
 
 export function HudWindow() {
   const [status, setStatus] = useState<DictationStatus>("idle");
@@ -26,13 +19,9 @@ export function HudWindow() {
   const [interimText, setInterimText] = useState<string>("");
   const [tick, setTick] = useState<number>(0);
 
-  useEffect(() => {
-    applyStoredTheme();
-    const onStorage = (e: StorageEvent) => {
-      if (e.key === "kotha-theme") applyStoredTheme();
-    };
-    window.addEventListener("storage", onStorage);
+  useEffect(() => subscribeSystemAndStorageTheme(() => {}), []);
 
+  useEffect(() => {
     const unlisteners: Array<() => void> = [];
 
     async function setup() {
@@ -50,7 +39,6 @@ export function HudWindow() {
             setLevel(0);
           } else if (next === "listening") {
             setInterimText("");
-            applyStoredTheme();
           }
         }),
         await listen<DictationInterimPayload>("dictation-interim", (event) => {
@@ -65,7 +53,6 @@ export function HudWindow() {
 
     setup();
     return () => {
-      window.removeEventListener("storage", onStorage);
       for (const unlisten of unlisteners) {
         unlisten();
       }
@@ -77,11 +64,8 @@ export function HudWindow() {
   }
 
   const isListening = status === "listening";
-  const trimmed = interimText.trim();
-  const hasInterim = isListening && trimmed.length > 0;
-  const words = hasInterim ? trimmed.split(/\s+/) : [];
-  const leadText = words.length > 2 ? words.slice(0, -2).join(" ") : "";
-  const tailText = words.length > 2 ? words.slice(-2).join(" ") : trimmed;
+  const interim = splitInterimWords(interimText);
+  const hasInterim = isListening && interim.hasText;
 
   return (
     <div className="hud-stage">
@@ -118,8 +102,8 @@ export function HudWindow() {
 
         {hasInterim && (
           <div className="hud-interim-text" lang="bn">
-            {leadText && <span className="hud-interim-solid">{leadText} </span>}
-            <span className="hud-interim-soft">{tailText}</span>
+            {interim.lead && <span className="hud-interim-solid">{interim.lead} </span>}
+            <span className="hud-interim-soft">{interim.tail}</span>
           </div>
         )}
       </div>

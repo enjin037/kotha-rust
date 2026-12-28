@@ -4,9 +4,10 @@ import type {
   DictationStatus,
   TranscriptionMode,
 } from "../types";
-import { InfoBar } from "./FluentControls";
+import { InfoBar } from "./InfoBar";
 import { ArrowRightIcon, CheckIcon, CopyIcon } from "./Icons";
 import { VoiceOrb } from "./VoiceOrb";
+import { splitInterimWords } from "../utils";
 
 interface DictationViewProps {
   status: DictationStatus;
@@ -57,10 +58,7 @@ export function DictationView({
     }
   }
 
-  const trimmedInterim = interimText.trim();
-  const interimWords = trimmedInterim ? trimmedInterim.split(/\s+/) : [];
-  const solidPart = interimWords.length > 2 ? interimWords.slice(0, -2).join(" ") : "";
-  const softPart = interimWords.length > 2 ? interimWords.slice(-2).join(" ") : trimmedInterim;
+  const interim = splitInterimWords(interimText);
 
   return (
     <div className="editorial-section hero-section">
@@ -132,10 +130,10 @@ export function DictationView({
           </div>
 
           <div className="orb-commentary" lang="bn">
-            {isListening && trimmedInterim ? (
+            {isListening && interim.hasText ? (
               <p className="live-stream-text">
-                {solidPart && <span className="ink-strong">{solidPart} </span>}
-                <span className="ink-muted">{softPart}</span>
+                {interim.lead && <span className="ink-strong">{interim.lead} </span>}
+                <span className="ink-muted">{interim.tail}</span>
               </p>
             ) : isListening ? (
               <p className="orb-caption">

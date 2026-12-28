@@ -17,7 +17,7 @@ Replace the v0.2.0 Windows 11 Mica + `NavigationView` sidebar shell with a warm,
 
 - **Frameless Main Window (`decorations: false`):** Edge-to-edge canvas with a sticky translucent **Floating Pill Dock** acting as the custom drag region:
   - **Left:** `Kotha · কথা` two-tone wordmark + quiet live VRAM status indicator (`0 MB VRAM · Idle` / `Listening` / `GPU Active`).
-  - **Center:** Centered frosted pills (`Dictate` · `Meetings` · `Settings`) that smooth-scroll to each section and track scroll position automatically.
+  - **Center:** Centered frosted pills (`Dictate` · `Meetings` · `Settings`) that glide horizontally between full-viewport **Stages**.
   - **Right:** 1-click Light/Dark theme pill + minimal `_` / `□` / `×` window controls (`×` hides to tray).
 
 ## 3. Living Spatial Anchor — 0 MB VRAM Voice Orb
@@ -28,11 +28,11 @@ Replace the v0.2.0 Windows 11 Mica + `NavigationView` sidebar shell with a warm,
   - **Transcribing:** Smooth orbital chrome shimmer.
 - Appears as the clickable hero centerpiece on the **Editorial Canvas** and as the mini orb inside the **Floating HUD Pill**.
 
-## 4. Full-Viewport Stages & Atmospheric Dissolve
+## 4. Full-Viewport Stages & Smooth Horizontal Glide
 
-Each section occupies a full `100%` viewport-height **Stage** (`scroll-snap-type: y mandatory`) so only one chapter is ever visible at a time—zero peeking content below:
+Each section occupies a full `100%` viewport-height **Stage** so only one chapter is ever visible at a time—zero peeking content:
 
-- **Transition Choreography:** Switching via the **Floating Pill Dock** or smooth mouse-wheel scroll glides the viewport vertically while the outgoing **Stage** dissolves into nothing (`opacity: 0`, `±22px` drift, `7px` atmospheric blur) and the incoming **Stage** rises and sharpens into existence (`480ms cubic-bezier(0.22, 1, 0.36, 1)`).
+- **Transition Choreography:** Switching via the **Floating Pill Dock** glides horizontally left/right using compositor-only `transform: translate3d(±44px, 0, 0)` + `opacity` (`340ms cubic-bezier(0.22, 1, 0.36, 1)`, no CPU-heavy `filter: blur`, with `prefers-reduced-motion` support) for silky 60/120 fps transitions while preserving inner vertical scroll on long content.
 - **`01` Dictate (Pure Live Stage):** Two-tone headline, clickable **Voice Orb**, `Start Listening` + `Ctrl + Alt + Space` keycap, live two-tone streaming `বাংলা` + English words, one quiet clickable engine indicator pill, and a `#f5f5f2` copyable **Last Transcript** card shown only after dictating.
 - **`02` Meetings:** Tactile `#f5f5f2` dropzone stage + inline flowing option chips (`Local Vulkan` / `Cloud`, `Speakers On/Off` with inline 1-click ONNX pack download, `Gemini Polish On/Off`), thin progress bar, and copyable Markdown output viewer.
 - **`03` Preferences & Local Models:** Hairline-separated editorial rows with instant-save tactile chips (Engine Mode `Auto · Cloud · Local`, Auto-Paste, Restore Clipboard, Global Hotkey) and smooth inline disclosure panels for Gemini API Key (Windows Credential Manager), Custom `বাংলা` + English Vocabulary chips/editor, and Local Offline Whisper GGML model cards (select, download, delete, unload GPU worker).

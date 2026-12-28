@@ -1,4 +1,4 @@
-import { useState } from "react";
+import { useEffect, useState } from "react";
 import type {
   AppSettings,
   ModelCatalogEntry,
@@ -6,7 +6,7 @@ import type {
   TranscriptionMode,
   WorkerStatusInfo,
 } from "../types";
-import { InfoBar } from "./FluentControls";
+import { InfoBar } from "./InfoBar";
 
 const ENGINE_OPTIONS: Array<{ value: TranscriptionMode; label: string; hint: string }> = [
   { value: "auto", label: "Auto", hint: "Gemini Live → Unary → Local Vulkan" },
@@ -45,8 +45,14 @@ export function SettingsView({
   onDeleteModel,
   onUnloadWorker,
 }: SettingsViewProps) {
-  const [editingKey, setEditingKey] = useState<boolean>(!hasApiKey);
+  const [editingKey, setEditingKey] = useState<boolean>(false);
   const [editingVocab, setEditingVocab] = useState<boolean>(false);
+
+  useEffect(() => {
+    if (hasApiKey) {
+      setEditingKey(false);
+    }
+  }, [hasApiKey]);
   const [apiKeyInput, setApiKeyInput] = useState<string>("");
   const [vocabText, setVocabText] = useState<string>(settings.customVocabulary.join("\n"));
   const [feedback, setFeedback] = useState<string | null>(null);

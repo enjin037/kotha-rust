@@ -9,7 +9,7 @@ import type {
   MeetingJobResult,
   MeetingProgressEvent,
 } from "../types";
-import { InfoBar } from "./FluentControls";
+import { InfoBar } from "./InfoBar";
 import {
   ArrowRightIcon,
   CheckIcon,

@@ -1,12 +1,18 @@
-import { useEffect, useRef, useState } from "react";
+import { useEffect, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
 import { getCurrentWindow } from "@tauri-apps/api/window";
 import { DictationView } from "./components/DictationView";
-import { InfoBar } from "./components/FluentControls";
 import { DismissIcon, MaximizeIcon, MinimizeIcon, MoonIcon, SunIcon } from "./components/Icons";
+import { InfoBar } from "./components/InfoBar";
 import { MeetingsView } from "./components/MeetingsView";
 import { SettingsView } from "./components/SettingsView";
+import {
+  getResolvedTheme,
+  persistThemeOverride,
+  subscribeSystemAndStorageTheme,
+  type ThemeChoice,
+} from "./theme";
 import type {
   AppSettings,
   DictationAudioLevelPayload,
@@ -20,10 +26,9 @@ import type {
   WorkerStatusInfo,
 } from "./types";
 
-type SectionId = "dictation" | "meetings" | "settings";
-type ThemeChoice = "light" | "dark";
+type StageId = "dictation" | "meetings" | "settings";
 
-const SECTION_ORDER: SectionId[] = ["dictation", "meetings", "settings"];
+const STAGE_ORDER: StageId[] = ["dictation", "meetings", "settings"];
 
 const DEFAULT_SETTINGS: AppSettings = {
   mode: "auto",
@@ -35,15 +40,9 @@ const DEFAULT_SETTINGS: AppSettings = {
   workerIdleUnloadSecs: 300,
 };
 
-function getInitialTheme(): ThemeChoice {
-  const stored = window.localStorage.getItem("kotha-theme");
-  if (stored === "light" || stored === "dark") return stored;
-  return window.matchMedia("(prefers-color-scheme: dark)").matches ? "dark" : "light";
-}
-
 export default function App() {
-  const [activeSection, setActiveSection] = useState<SectionId>("dictation");
-  const [theme, setTheme] = useState<ThemeChoice>(getInitialTheme);
+  const [activeStage, setActiveStage] = useState<StageId>("dictation");
+  const [theme, setTheme] = useState<ThemeChoice>(getResolvedTheme);
   const [status, setStatus] = useState<DictationStatus>("idle");
   const [audioLevel, setAudioLevel] = useState<number>(0);
   const [settings, setSettings] = useState<AppSettings>(DEFAULT_SETTINGS);
@@ -60,50 +59,7 @@ export default function App() {
   const [dictationError, setDictationError] = useState<string | null>(null);
   const [bootError, setBootError] = useState<string | null>(null);
 
-  const scrollRef = useRef<HTMLDivElement | null>(null);
-  const dictationRef = useRef<HTMLDivElement | null>(null);
-  const meetingsRef = useRef<HTMLDivElement | null>(null);
-  const settingsRef = useRef<HTMLDivElement | null>(null);
-  const programmaticScrollTimer = useRef<number | null>(null);
-
-  useEffect(() => {
-    document.documentElement.setAttribute("data-theme", theme);
-    window.localStorage.setItem("kotha-theme", theme);
-  }, [theme]);
-
-  useEffect(() => {
-    const root = scrollRef.current;
-    if (!root) return;
-
-    const entries: Array<[SectionId, HTMLElement | null]> = [
-      ["dictation", dictationRef.current],
-      ["meetings", meetingsRef.current],
-      ["settings", settingsRef.current],
-    ];
-
-    const observer = new IntersectionObserver(
-      (observed) => {
-        if (programmaticScrollTimer.current !== null) return;
-        const best = observed
-          .filter((entry) => entry.isIntersecting)
-          .sort((a, b) => b.intersectionRatio - a.intersectionRatio)[0];
-        if (best && best.intersectionRatio >= 0.45) {
-          const next = best.target.getAttribute("data-section") as SectionId | null;
-          if (next) setActiveSection(next);
-        }
-      },
-      {
-        root,
-        threshold: [0.45, 0.65, 0.85],
-      },
-    );
-
-    for (const [, el] of entries) {
-      if (el) observer.observe(el);
-    }
-
-    return () => observer.disconnect();
-  }, []);
+  useEffect(() => subscribeSystemAndStorageTheme(setTheme), []);
 
   useEffect(() => {
     const unlisteners: Array<() => void> = [];
@@ -168,35 +124,17 @@ export default function App() {
     };
   }, []);
 
-  function scrollToSection(section: SectionId) {
-    setActiveSection(section);
-    if (programmaticScrollTimer.current !== null) {
-      window.clearTimeout(programmaticScrollTimer.current);
-    }
-    programmaticScrollTimer.current = window.setTimeout(() => {
-      programmaticScrollTimer.current = null;
-    }, 620);
-
-    const target =
-      section === "dictation"
-        ? dictationRef.current
-        : section === "meetings"
-          ? meetingsRef.current
-          : settingsRef.current;
-
-    if (target && scrollRef.current) {
-      scrollRef.current.scrollTo({
-        top: target.offsetTop,
-        behavior: "smooth",
-      });
-    }
+  function stageStateClass(id: StageId): string {
+    const activeIdx = STAGE_ORDER.indexOf(activeStage);
+    const idx = STAGE_ORDER.indexOf(id);
+    if (idx === activeIdx) return "is-active";
+    return idx < activeIdx ? "is-left" : "is-right";
   }
 
-  function stageStateClass(id: SectionId): string {
-    const activeIdx = SECTION_ORDER.indexOf(activeSection);
-    const idx = SECTION_ORDER.indexOf(id);
-    if (idx === activeIdx) return "is-active";
-    return idx < activeIdx ? "is-above" : "is-below";
+  function handleToggleTheme() {
+    const next: ThemeChoice = theme === "light" ? "dark" : "light";
+    setTheme(next);
+    persistThemeOverride(next);
   }
 
   async function handleToggleDictation() {
@@ -274,36 +212,37 @@ export default function App() {
     <div className="editorial-shell">
       <header className="pill-dock-bar" data-tauri-drag-region>
         <div className="dock-left" data-tauri-drag-region>
-          <span className="dock-brand" data-tauri-drag-region>
+          <span className="dock-brand dock-drag-pass">
             <strong>Kotha</strong>
+            <span className="dock-brand-sep">·</span>
             <span className="dock-brand-bn">কথা</span>
           </span>
-          <span className="dock-status-pill" title={vramStatusLabel}>
+          <span className="dock-status-pill dock-drag-pass" title={vramStatusLabel}>
             <span className={`status-dot ${vramDotClass}`} />
             <span>{vramStatusLabel}</span>
           </span>
         </div>
 
-        <nav className="dock-center" aria-label="Stages">
+        <nav className="dock-center" aria-label="Stages" data-tauri-drag-region>
           <div className="dock-pill-group">
             <button
               type="button"
-              className={`dock-pill ${activeSection === "dictation" ? "active" : ""}`}
-              onClick={() => scrollToSection("dictation")}
+              className={`dock-pill ${activeStage === "dictation" ? "active" : ""}`}
+              onClick={() => setActiveStage("dictation")}
             >
               Dictate
             </button>
             <button
               type="button"
-              className={`dock-pill ${activeSection === "meetings" ? "active" : ""}`}
-              onClick={() => scrollToSection("meetings")}
+              className={`dock-pill ${activeStage === "meetings" ? "active" : ""}`}
+              onClick={() => setActiveStage("meetings")}
             >
               Meetings
             </button>
             <button
               type="button"
-              className={`dock-pill ${activeSection === "settings" ? "active" : ""}`}
-              onClick={() => scrollToSection("settings")}
+              className={`dock-pill ${activeStage === "settings" ? "active" : ""}`}
+              onClick={() => setActiveStage("settings")}
             >
               Settings
             </button>
@@ -314,7 +253,7 @@ export default function App() {
           <button
             type="button"
             className="dock-icon-pill"
-            onClick={() => setTheme((t) => (t === "light" ? "dark" : "light"))}
+            onClick={handleToggleTheme}
             aria-label={`Switch to ${theme === "light" ? "dark" : "light"} mode`}
             title={`Switch to ${theme === "light" ? "dark" : "light"} mode`}
           >
@@ -351,10 +290,10 @@ export default function App() {
         </div>
       </header>
 
-      <main className="editorial-canvas" ref={scrollRef}>
+      <main className="editorial-canvas">
         <section
-          ref={dictationRef}
-          data-section="dictation"
+          aria-hidden={activeStage !== "dictation"}
+          inert={activeStage !== "dictation"}
           className={`canvas-stage ${stageStateClass("dictation")}`}
         >
           <div className="stage-scroll-inner stage-centered">
@@ -377,30 +316,30 @@ export default function App() {
                 error={dictationError}
                 onDismissError={() => setDictationError(null)}
                 onToggle={handleToggleDictation}
-                onGoToSettings={() => scrollToSection("settings")}
+                onGoToSettings={() => setActiveStage("settings")}
               />
             </div>
           </div>
         </section>
 
         <section
-          ref={meetingsRef}
-          data-section="meetings"
+          aria-hidden={activeStage !== "meetings"}
+          inert={activeStage !== "meetings"}
           className={`canvas-stage ${stageStateClass("meetings")}`}
         >
           <div className="stage-scroll-inner stage-centered">
             <div className="stage-container">
               <MeetingsView
                 hasApiKey={hasApiKey}
-                onGoToSettings={() => scrollToSection("settings")}
+                onGoToSettings={() => setActiveStage("settings")}
               />
             </div>
           </div>
         </section>
 
         <section
-          ref={settingsRef}
-          data-section="settings"
+          aria-hidden={activeStage !== "settings"}
+          inert={activeStage !== "settings"}
           className={`canvas-stage ${stageStateClass("settings")}`}
         >
           <div className="stage-scroll-inner">
