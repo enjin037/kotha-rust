@@ -4,6 +4,9 @@ A fast, 100% pure-Rust Windows desktop app (Tauri v2 + React + TypeScript) for *
 
 ## Features
 
+- **Windows 11 Fluent 2 Desktop UI & Floating Dictation HUD (`v0.2.0`):**
+  - Native Windows 11 **Mica** backdrop (with clean solid fallback on Windows 10), automatic Light/Dark system theme sync, PowerToys-style `SettingsCard` rows, and monochrome Fluent System Icons.
+  - **`smooth.exe`-style Floating Dictation Pill HUD:** Bottom-center frosted glass island (`focusable: false`, click-through, 0 MB VRAM) with a real-time 20 Hz RMS audio waveform and expanding live `বাংলা` + English interim preview.
 - **Live Global Dictation (`Ctrl+Alt+Space`):**
   - **Tier 1 (0 MB VRAM, <500 ms):** Real-time WebSocket streaming via `gemini-transcribe-live-1` (`v1beta` `BidiGenerateContent`, `SMART` mode + custom vocabulary).
   - **Tier 2 (Cloud Fallback):** Unary REST fallback via `gemini-transcribe-1` (`v1beta` Interactions API, 20s timeout, `store: false`).
@@ -31,10 +34,8 @@ npm run tauri dev
 
 ### Run Automated Checks
 ```powershell
+npm run check
 npm run build
-npm run test:secrets
-npm run check:secrets
-cd src-tauri && cargo test
 ```
 
 ### Build Windows Installer (NSIS + MSI)
