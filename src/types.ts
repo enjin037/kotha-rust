@@ -35,6 +35,7 @@ export interface DictationErrorPayload {
 }
 
 export type ModelRole = "codeSwitch" | "banglaOnly" | "englishOnly";
+export type ModelEngine = "whisper" | "gemma4Audio" | "dualPassWhisperLlama";
 
 export interface ModelCatalogEntry {
   id: string;
@@ -44,6 +45,7 @@ export interface ModelCatalogEntry {
   description: string;
   downloadUrl: string;
   role: ModelRole;
+  engine: ModelEngine;
   supportsTimestamps: boolean;
   recommended: boolean;
   installed: boolean;

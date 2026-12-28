@@ -487,6 +487,7 @@ mod tests {
     fn transcribe_request_serializes_model_inference_profile() {
         let profile = ModelInferenceProfile {
             role: crate::models::ModelRole::BanglaOnly,
+            engine: crate::models::ModelEngine::Whisper,
             language: Some("bn"),
             supports_timestamps: false,
             normalize_nfc: true,

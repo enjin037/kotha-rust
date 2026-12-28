@@ -4,6 +4,7 @@ mod diarization;
 mod dictation;
 mod gemini_live;
 mod gemini_unary;
+mod llama_worker;
 mod meetings;
 mod models;
 mod paste;
@@ -14,6 +15,7 @@ mod whisper_worker;
 
 use diarization::DiarizationStatus;
 use dictation::{DictationController, TRAY_ID};
+use llama_worker::LlamaWorkerManager;
 use meetings::{MeetingJobRequest, MeetingJobResult};
 use models::ModelCatalogEntry;
 use serde::Serialize;
@@ -136,14 +138,40 @@ fn delete_model(app: AppHandle, model_id: String) -> Result<Vec<ModelCatalogEntr
 }
 
 #[tauri::command]
-fn get_worker_status(worker: State<'_, WhisperWorkerManager>) -> WorkerStatusInfo {
-    worker.status()
+fn get_worker_status(
+    whisper: State<'_, WhisperWorkerManager>,
+    llama: State<'_, LlamaWorkerManager>,
+) -> WorkerStatusInfo {
+    let w = whisper.status();
+    let l = llama.status();
+    match (w.running, l.running) {
+        (true, true) => WorkerStatusInfo {
+            running: true,
+            device: Some("vulkan · whisper + llama".to_string()),
+            model_path: l.model_path.or(w.model_path),
+        },
+        (true, false) => w,
+        (false, true) => l,
+        (false, false) => WorkerStatusInfo {
+            running: false,
+            device: None,
+            model_path: None,
+        },
+    }
 }
 
 #[tauri::command]
-fn unload_local_worker(worker: State<'_, WhisperWorkerManager>) -> WorkerStatusInfo {
-    worker.unload();
-    worker.status()
+fn unload_local_worker(
+    whisper: State<'_, WhisperWorkerManager>,
+    llama: State<'_, LlamaWorkerManager>,
+) -> WorkerStatusInfo {
+    whisper.unload();
+    llama.unload();
+    WorkerStatusInfo {
+        running: false,
+        device: None,
+        model_path: None,
+    }
 }
 
 #[tauri::command]
@@ -188,9 +216,10 @@ fn spawn_worker_idle_watchdog(app: AppHandle) {
         let mut interval = tokio::time::interval(Duration::from_secs(15));
         loop {
             interval.tick().await;
-            let worker = app.state::<WhisperWorkerManager>().inner().clone();
-            // Zero disk I/O and zero blocking-thread spawns while the local GPU worker is already unloaded.
-            if !worker.status().running {
+            let whisper = app.state::<WhisperWorkerManager>().inner().clone();
+            let llama = app.state::<LlamaWorkerManager>().inner().clone();
+            // Zero disk I/O and zero blocking-thread spawns while both local GPU workers are already unloaded.
+            if !whisper.status().running && !llama.status().running {
                 continue;
             }
 
@@ -203,7 +232,9 @@ fn spawn_worker_idle_watchdog(app: AppHandle) {
                 .unwrap_or(300);
 
             let _ = tauri::async_runtime::spawn_blocking(move || {
-                worker.unload_if_idle(Duration::from_secs(idle_secs));
+                let timeout = Duration::from_secs(idle_secs);
+                whisper.unload_if_idle(timeout);
+                llama.unload_if_idle(timeout);
             })
             .await;
         }
@@ -211,7 +242,7 @@ fn spawn_worker_idle_watchdog(app: AppHandle) {
 }
 
 fn setup_tray(app: &tauri::App) -> tauri::Result<()> {
-    let show_item = MenuItem::with_id(app, "show_hide", "Show / Hide Kotha", true, None::<&str>)?;
+    let show_item = MenuItem::with_id(app, "show_hide", "Show / Hide kotha", true, None::<&str>)?;
     let toggle_item = MenuItem::with_id(
         app,
         "toggle_dictation",
@@ -227,7 +258,7 @@ fn setup_tray(app: &tauri::App) -> tauri::Result<()> {
         None::<&str>,
     )?;
     let separator = PredefinedMenuItem::separator(app)?;
-    let quit_item = MenuItem::with_id(app, "quit", "Quit Kotha", true, None::<&str>)?;
+    let quit_item = MenuItem::with_id(app, "quit", "Quit kotha", true, None::<&str>)?;
 
     let menu = Menu::with_items(
         app,
@@ -245,9 +276,11 @@ fn setup_tray(app: &tauri::App) -> tauri::Result<()> {
             }
             "unload_worker" => {
                 app.state::<WhisperWorkerManager>().unload();
+                app.state::<LlamaWorkerManager>().unload();
             }
             "quit" => {
                 app.state::<WhisperWorkerManager>().unload();
+                app.state::<LlamaWorkerManager>().unload();
                 app.exit(0);
             }
             _ => {}
@@ -290,6 +323,7 @@ pub fn run() {
         .manage(DictationState::default())
         .manage(DictationController::default())
         .manage(WhisperWorkerManager::new())
+        .manage(LlamaWorkerManager::new())
         .plugin(tauri_plugin_global_shortcut::Builder::new().build())
         .plugin(tauri_plugin_dialog::init())
         .setup(|app| {

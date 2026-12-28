@@ -1,3 +1,4 @@
+use crate::llama_worker;
 use futures_util::StreamExt;
 use serde::{Deserialize, Serialize};
 use std::fs::{self, File};
@@ -14,9 +15,18 @@ pub enum ModelRole {
     EnglishOnly,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum ModelEngine {
+    Whisper,
+    Gemma4Audio,
+    DualPassWhisperLlama,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ModelInferenceProfile {
     pub role: ModelRole,
+    pub engine: ModelEngine,
     pub language: Option<&'static str>,
     pub supports_timestamps: bool,
     pub normalize_nfc: bool,
@@ -27,6 +37,13 @@ impl ModelInferenceProfile {
     pub const fn no_timestamps(&self) -> bool {
         !self.supports_timestamps
     }
+
+    pub const fn requires_llama_runtime(&self) -> bool {
+        matches!(
+            self.engine,
+            ModelEngine::Gemma4Audio | ModelEngine::DualPassWhisperLlama
+        )
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -34,6 +51,7 @@ pub struct ResolvedLocalModel {
     pub id: String,
     pub name: String,
     pub path: PathBuf,
+    aux_paths: Vec<PathBuf>,
     pub inference: ModelInferenceProfile,
 }
 
@@ -53,6 +71,39 @@ impl ResolvedLocalModel {
             (None, false) => Some(vocab),
         }
     }
+
+    /// Returns `(model_gguf_path, mmproj_gguf_path)` for `Gemma4Audio` profiles.
+    pub fn gemma4_paths(&self) -> Option<(&Path, &Path)> {
+        if self.inference.engine != ModelEngine::Gemma4Audio {
+            return None;
+        }
+        let mmproj = self.aux_paths.first()?;
+        Some((self.path.as_path(), mmproj.as_path()))
+    }
+
+    /// Returns `(bangla_whisper, english_whisper, fuser_gguf_path)` for `DualPassWhisperLlama`.
+    pub fn dual_pass_components(&self) -> Option<(ResolvedLocalModel, ResolvedLocalModel, &Path)> {
+        if self.inference.engine != ModelEngine::DualPassWhisperLlama {
+            return None;
+        }
+        let en_path = self.aux_paths.first()?;
+        let fuser_path = self.aux_paths.get(1)?;
+        let bn_model = ResolvedLocalModel {
+            id: "bengaliai-whisper-medium".to_string(),
+            name: "Bengali.AI Whisper Medium (Q8_0)".to_string(),
+            path: self.path.clone(),
+            aux_paths: Vec::new(),
+            inference: BENGALIAI_INFERENCE,
+        };
+        let en_model = ResolvedLocalModel {
+            id: "large-v3-turbo-q5_0".to_string(),
+            name: "Whisper Large v3 Turbo (Q5_0)".to_string(),
+            path: en_path.clone(),
+            aux_paths: Vec::new(),
+            inference: CODE_SWITCH_INFERENCE,
+        };
+        Some((bn_model, en_model, fuser_path.as_path()))
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -65,6 +116,7 @@ pub struct ModelCatalogEntry {
     pub description: String,
     pub download_url: String,
     pub role: ModelRole,
+    pub engine: ModelEngine,
     pub supports_timestamps: bool,
     pub recommended: bool,
     pub installed: bool,
@@ -80,19 +132,26 @@ pub struct ModelDownloadProgress {
     pub percent: Option<u8>,
 }
 
+struct ArtifactSpec {
+    filename: &'static str,
+    url: &'static str,
+    /// Shared artifacts (e.g. Whisper weights reused by Dual-Pass) are preserved when deleting a composite profile.
+    shared: bool,
+}
+
 struct CatalogSpec {
     id: &'static str,
     name: &'static str,
-    filename: &'static str,
     size_label: &'static str,
     description: &'static str,
-    download_url: &'static str,
     recommended: bool,
+    artifacts: &'static [ArtifactSpec],
     inference: ModelInferenceProfile,
 }
 
 const CODE_SWITCH_INFERENCE: ModelInferenceProfile = ModelInferenceProfile {
     role: ModelRole::CodeSwitch,
+    engine: ModelEngine::Whisper,
     language: None,
     supports_timestamps: true,
     normalize_nfc: false,
@@ -101,6 +160,7 @@ const CODE_SWITCH_INFERENCE: ModelInferenceProfile = ModelInferenceProfile {
 
 const BENGALIAI_INFERENCE: ModelInferenceProfile = ModelInferenceProfile {
     role: ModelRole::BanglaOnly,
+    engine: ModelEngine::Whisper,
     language: Some("bn"),
     supports_timestamps: false,
     normalize_nfc: true,
@@ -109,77 +169,169 @@ const BENGALIAI_INFERENCE: ModelInferenceProfile = ModelInferenceProfile {
 
 const ENGLISH_INFERENCE: ModelInferenceProfile = ModelInferenceProfile {
     role: ModelRole::EnglishOnly,
+    engine: ModelEngine::Whisper,
     language: Some("en"),
     supports_timestamps: true,
     normalize_nfc: false,
     default_prompt: None,
 };
 
+const GEMMA4_AUDIO_INFERENCE: ModelInferenceProfile = ModelInferenceProfile {
+    role: ModelRole::CodeSwitch,
+    engine: ModelEngine::Gemma4Audio,
+    language: None,
+    supports_timestamps: false,
+    normalize_nfc: true,
+    default_prompt: None,
+};
+
+const DUAL_PASS_MIXED_SCRIPT_INFERENCE: ModelInferenceProfile = ModelInferenceProfile {
+    role: ModelRole::CodeSwitch,
+    engine: ModelEngine::DualPassWhisperLlama,
+    language: None,
+    supports_timestamps: false,
+    normalize_nfc: true,
+    default_prompt: None,
+};
+
+const TURBO_Q5_ARTIFACTS: &[ArtifactSpec] = &[ArtifactSpec {
+    filename: "ggml-large-v3-turbo-q5_0.bin",
+    url: "https://huggingface.co/ggerganov/whisper.cpp/resolve/main/ggml-large-v3-turbo-q5_0.bin",
+    shared: false,
+}];
+
+const LARGE_V3_Q5_ARTIFACTS: &[ArtifactSpec] = &[ArtifactSpec {
+    filename: "ggml-large-v3-q5_0.bin",
+    url: "https://huggingface.co/ggerganov/whisper.cpp/resolve/main/ggml-large-v3-q5_0.bin",
+    shared: false,
+}];
+
+const BENGALIAI_Q8_ARTIFACTS: &[ArtifactSpec] = &[ArtifactSpec {
+    filename: "bengaliai-whisper-medium.bin",
+    url: "https://huggingface.co/SayedShaun/bengali-whisper-medium-ggml/resolve/main/ggml-model-q8_0.bin",
+    shared: false,
+}];
+
+const BENGALIAI_F16_ARTIFACTS: &[ArtifactSpec] = &[ArtifactSpec {
+    filename: "bengaliai-whisper-medium-f16.bin",
+    url: "https://huggingface.co/SayedShaun/bengali-whisper-medium-ggml/resolve/main/ggml-model-f16.bin",
+    shared: false,
+}];
+
+const DISTIL_V35_ARTIFACTS: &[ArtifactSpec] = &[ArtifactSpec {
+    filename: "ggml-distil-large-v3.5.bin",
+    url: "https://huggingface.co/distil-whisper/distil-large-v3.5-ggml/resolve/main/ggml-model.bin",
+    shared: false,
+}];
+
+const SMALL_EN_ARTIFACTS: &[ArtifactSpec] = &[ArtifactSpec {
+    filename: "ggml-small.en-q5_1.bin",
+    url: "https://huggingface.co/ggerganov/whisper.cpp/resolve/main/ggml-small.en-q5_1.bin",
+    shared: false,
+}];
+
+const GEMMA4_E2B_ARTIFACTS: &[ArtifactSpec] = &[
+    ArtifactSpec {
+        filename: "gemma-4-E2B-it-Q4_0.gguf",
+        url: "https://huggingface.co/ggml-org/gemma-4-E2B-it-GGUF/resolve/main/gemma-4-E2B-it-Q4_0.gguf",
+        shared: false,
+    },
+    ArtifactSpec {
+        filename: "mmproj-gemma-4-E2B-it-Q8_0.gguf",
+        url: "https://huggingface.co/ggml-org/gemma-4-E2B-it-GGUF/resolve/main/mmproj-gemma-4-E2B-it-Q8_0.gguf",
+        shared: false,
+    },
+];
+
+const DUAL_PASS_MIXED_SCRIPT_ARTIFACTS: &[ArtifactSpec] = &[
+    ArtifactSpec {
+        filename: "bengaliai-whisper-medium.bin",
+        url: "https://huggingface.co/SayedShaun/bengali-whisper-medium-ggml/resolve/main/ggml-model-q8_0.bin",
+        shared: true,
+    },
+    ArtifactSpec {
+        filename: "ggml-large-v3-turbo-q5_0.bin",
+        url: "https://huggingface.co/ggerganov/whisper.cpp/resolve/main/ggml-large-v3-turbo-q5_0.bin",
+        shared: true,
+    },
+    ArtifactSpec {
+        filename: "Qwen3-1.7B-Q4_K_M.gguf",
+        url: "https://huggingface.co/ggml-org/Qwen3-1.7B-GGUF/resolve/main/Qwen3-1.7B-Q4_K_M.gguf",
+        shared: false,
+    },
+];
+
 const CATALOG: &[CatalogSpec] = &[
     CatalogSpec {
         id: "large-v3-turbo-q5_0",
         name: "Whisper Large v3 Turbo (Q5_0)",
-        filename: "ggml-large-v3-turbo-q5_0.bin",
         size_label: "~574 MB",
         description: "Fastest Vulkan GPU speed with Bangladeshi বাংলা + English code-switching.",
-        download_url:
-            "https://huggingface.co/ggerganov/whisper.cpp/resolve/main/ggml-large-v3-turbo-q5_0.bin",
         recommended: true,
+        artifacts: TURBO_Q5_ARTIFACTS,
         inference: CODE_SWITCH_INFERENCE,
+    },
+    CatalogSpec {
+        id: "gemma-4-e2b-audio",
+        name: "Gemma 4 E2B-it (Mixed-Script Speech-LLM)",
+        size_label: "~3.2 GB",
+        description: "Single-pass Speech-LLM (Apache-2.0) for promptable বাংলা + English Mixed-Script dictation with punctuation via on-demand llama-server Vulkan.",
+        recommended: false,
+        artifacts: GEMMA4_E2B_ARTIFACTS,
+        inference: GEMMA4_AUDIO_INFERENCE,
+    },
+    CatalogSpec {
+        id: "dual-pass-mixed-script",
+        name: "Dual-Pass Mixed-Script (Bengali.AI + Turbo + Qwen3)",
+        size_label: "~2.6 GB",
+        description: "Combines Bengali.AI (Bangla) + Whisper Turbo (English) and fuses both drafts with Qwen3-1.7B into punctuated Mixed-Script dictation.",
+        recommended: false,
+        artifacts: DUAL_PASS_MIXED_SCRIPT_ARTIFACTS,
+        inference: DUAL_PASS_MIXED_SCRIPT_INFERENCE,
     },
     CatalogSpec {
         id: "large-v3-q5_0",
         name: "Whisper Large v3 (Q5_0)",
-        filename: "ggml-large-v3-q5_0.bin",
         size_label: "~1.08 GB",
         description: "Highest multilingual accuracy for complex Bengali + English meetings.",
-        download_url:
-            "https://huggingface.co/ggerganov/whisper.cpp/resolve/main/ggml-large-v3-q5_0.bin",
         recommended: false,
+        artifacts: LARGE_V3_Q5_ARTIFACTS,
         inference: CODE_SWITCH_INFERENCE,
     },
     CatalogSpec {
         id: "bengaliai-whisper-medium",
         name: "Bengali.AI Whisper Medium (Q8_0)",
-        filename: "bengaliai-whisper-medium.bin",
         size_label: "~823 MB",
         description: "Near-lossless conversational Bangladeshi বাংলা fine-tune (dictation only; Bangla script).",
-        download_url:
-            "https://huggingface.co/SayedShaun/bengali-whisper-medium-ggml/resolve/main/ggml-model-q8_0.bin",
         recommended: false,
+        artifacts: BENGALIAI_Q8_ARTIFACTS,
         inference: BENGALIAI_INFERENCE,
     },
     CatalogSpec {
         id: "bengaliai-whisper-medium-f16",
         name: "Bengali.AI Whisper Medium (FP16)",
-        filename: "bengaliai-whisper-medium-f16.bin",
         size_label: "~1.53 GB",
         description: "Unquantized FP16 conversational Bangladeshi বাংলা fine-tune (dictation only; Bangla script).",
-        download_url:
-            "https://huggingface.co/SayedShaun/bengali-whisper-medium-ggml/resolve/main/ggml-model-f16.bin",
         recommended: false,
+        artifacts: BENGALIAI_F16_ARTIFACTS,
         inference: BENGALIAI_INFERENCE,
     },
     CatalogSpec {
         id: "distil-large-v3.5",
         name: "Distil-Whisper Large v3.5 (FP16)",
-        filename: "ggml-distil-large-v3.5.bin",
         size_label: "~1.52 GB",
         description: "Fastest high-accuracy conversational English on Vulkan GPU (2 decoder layers).",
-        download_url:
-            "https://huggingface.co/distil-whisper/distil-large-v3.5-ggml/resolve/main/ggml-model.bin",
         recommended: false,
+        artifacts: DISTIL_V35_ARTIFACTS,
         inference: ENGLISH_INFERENCE,
     },
     CatalogSpec {
         id: "small-en-q5_1",
         name: "Whisper Small.en (Q5_1)",
-        filename: "ggml-small.en-q5_1.bin",
         size_label: "~190 MB",
         description: "Lightweight fast English model for CPU or low-VRAM machines.",
-        download_url:
-            "https://huggingface.co/ggerganov/whisper.cpp/resolve/main/ggml-small.en-q5_1.bin",
         recommended: false,
+        artifacts: SMALL_EN_ARTIFACTS,
         inference: ENGLISH_INFERENCE,
     },
 ];
@@ -196,26 +348,61 @@ pub fn is_known_model_id(model_id: &str) -> bool {
     find_spec(model_id).is_some()
 }
 
+fn check_spec_installed(data_dir: &Path, spec: &CatalogSpec) -> (bool, Option<u64>) {
+    let dir = models_dir(data_dir);
+    let mut total_bytes = 0u64;
+    let mut all_files_present = true;
+
+    for artifact in spec.artifacts {
+        let path = dir.join(artifact.filename);
+        match fs::metadata(&path) {
+            Ok(meta) if meta.is_file() && meta.len() > 0 => {
+                total_bytes = total_bytes.saturating_add(meta.len());
+            }
+            _ => {
+                all_files_present = false;
+            }
+        }
+    }
+
+    let runtime_ok = !spec.inference.requires_llama_runtime()
+        || llama_worker::llama_server_binary(data_dir).is_some();
+
+    let installed = all_files_present && runtime_ok;
+    let size = if total_bytes > 0 { Some(total_bytes) } else { None };
+    (installed, size)
+}
+
 pub fn resolve_dictation_model(
     data_dir: &Path,
     model_id: &str,
 ) -> Result<ResolvedLocalModel, String> {
     let spec = find_spec(model_id).ok_or_else(|| {
         format!(
-            "Local Whisper model '{model_id}' is not in the catalog. Select a model in Settings → Local Offline Models."
+            "Local model '{model_id}' is not in the catalog. Select a model in Settings → Local Offline Models."
         )
     })?;
-    let path = models_dir(data_dir).join(spec.filename);
-    if !path.is_file() {
+
+    let (installed, _) = check_spec_installed(data_dir, spec);
+    if !installed {
         return Err(format!(
             "Local model '{}' is not downloaded yet. Open Settings → Local Offline Models to download it.",
             spec.name
         ));
     }
+
+    let dir = models_dir(data_dir);
+    let primary = dir.join(spec.artifacts[0].filename);
+    let aux_paths = spec.artifacts[1..]
+        .iter()
+        .map(|a| dir.join(a.filename))
+        .collect();
+
     Ok(ResolvedLocalModel {
         id: spec.id.to_string(),
         name: spec.name.to_string(),
-        path,
+        path: primary,
+        aux_paths,
         inference: spec.inference,
     })
 }
@@ -226,7 +413,7 @@ pub fn resolve_meeting_model(
 ) -> Result<ResolvedLocalModel, String> {
     let spec = find_spec(model_id).ok_or_else(|| {
         format!(
-            "Local Whisper model '{model_id}' is not in the catalog. Select a model in Settings → Local Offline Models."
+            "Local model '{model_id}' is not in the catalog. Select a model in Settings → Local Offline Models."
         )
     })?;
     if !spec.inference.supports_timestamps {
@@ -239,25 +426,23 @@ pub fn resolve_meeting_model(
 }
 
 pub fn list_models(data_dir: &Path) -> Vec<ModelCatalogEntry> {
-    let dir = models_dir(data_dir);
     CATALOG
         .iter()
         .map(|spec| {
-            let path = dir.join(spec.filename);
-            let meta = fs::metadata(&path).ok();
-            let installed = meta.as_ref().is_some_and(|m| m.is_file() && m.len() > 0);
+            let (installed, file_size_bytes) = check_spec_installed(data_dir, spec);
             ModelCatalogEntry {
                 id: spec.id.to_string(),
                 name: spec.name.to_string(),
-                filename: spec.filename.to_string(),
+                filename: spec.artifacts[0].filename.to_string(),
                 size_label: spec.size_label.to_string(),
                 description: spec.description.to_string(),
-                download_url: spec.download_url.to_string(),
+                download_url: spec.artifacts[0].url.to_string(),
                 role: spec.inference.role,
+                engine: spec.inference.engine,
                 supports_timestamps: spec.inference.supports_timestamps,
                 recommended: spec.recommended,
                 installed,
-                file_size_bytes: meta.map(|m| m.len()),
+                file_size_bytes,
             }
         })
         .collect()
@@ -266,46 +451,46 @@ pub fn list_models(data_dir: &Path) -> Vec<ModelCatalogEntry> {
 pub fn delete_model(data_dir: &Path, model_id: &str) -> Result<(), String> {
     let spec =
         find_spec(model_id).ok_or_else(|| format!("Unknown model id '{model_id}'."))?;
-    let path = models_dir(data_dir).join(spec.filename);
-    if path.exists() {
-        fs::remove_file(&path)
-            .map_err(|err| format!("Failed to delete {}: {err}", path.display()))?;
+    let dir = models_dir(data_dir);
+    for artifact in spec.artifacts {
+        if artifact.shared {
+            continue;
+        }
+        let path = dir.join(artifact.filename);
+        if path.exists() {
+            fs::remove_file(&path)
+                .map_err(|err| format!("Failed to delete {}: {err}", path.display()))?;
+        }
     }
     Ok(())
 }
 
-pub async fn download_model<F>(
-    data_dir: &Path,
+async fn download_single_artifact<F>(
+    client: &reqwest::Client,
+    dir: &Path,
     model_id: &str,
-    on_progress: F,
+    artifact: &ArtifactSpec,
+    on_progress: &F,
 ) -> Result<PathBuf, String>
 where
     F: Fn(ModelDownloadProgress) + Send + Sync + 'static,
 {
-    let spec =
-        find_spec(model_id).ok_or_else(|| format!("Unknown model id '{model_id}'."))?;
+    let final_path = dir.join(artifact.filename);
+    if fs::metadata(&final_path).is_ok_and(|m| m.is_file() && m.len() > 0) {
+        return Ok(final_path);
+    }
 
-    let dir = models_dir(data_dir);
-    fs::create_dir_all(&dir)
-        .map_err(|err| format!("Failed to create models dir {}: {err}", dir.display()))?;
-
-    let final_path = dir.join(spec.filename);
-    let part_path = dir.join(format!("{}.part", spec.filename));
-
-    let client = reqwest::Client::builder()
-        .user_agent("Kotha/0.3")
-        .build()
-        .map_err(|err| format!("Failed to build download client: {err}"))?;
-
+    let part_path = dir.join(format!("{}.part", artifact.filename));
     let response = client
-        .get(spec.download_url)
+        .get(artifact.url)
         .send()
         .await
-        .map_err(|err| format!("Model download request failed: {err}"))?;
+        .map_err(|err| format!("Model download request failed ({}): {err}", artifact.filename))?;
 
     if !response.status().is_success() {
         return Err(format!(
-            "Model download failed with HTTP {}",
+            "Model download failed ({}) with HTTP {}",
+            artifact.filename,
             response.status()
         ));
     }
@@ -356,6 +541,76 @@ where
     Ok(final_path)
 }
 
+pub async fn download_model<F>(
+    data_dir: &Path,
+    model_id: &str,
+    on_progress: F,
+) -> Result<PathBuf, String>
+where
+    F: Fn(ModelDownloadProgress) + Send + Sync + 'static,
+{
+    let spec =
+        find_spec(model_id).ok_or_else(|| format!("Unknown model id '{model_id}'."))?;
+
+    let dir = models_dir(data_dir);
+    fs::create_dir_all(&dir)
+        .map_err(|err| format!("Failed to create models dir {}: {err}", dir.display()))?;
+
+    let needs_runtime =
+        spec.inference.requires_llama_runtime() && llama_worker::llama_server_binary(data_dir).is_none();
+    let missing_artifacts: Vec<&ArtifactSpec> = spec
+        .artifacts
+        .iter()
+        .filter(|a| !fs::metadata(dir.join(a.filename)).is_ok_and(|m| m.is_file() && m.len() > 0))
+        .collect();
+
+    let total_steps = ((needs_runtime as usize) + missing_artifacts.len()).max(1);
+    let mut completed_steps = 0usize;
+    let on_progress = std::sync::Arc::new(on_progress);
+
+    if needs_runtime {
+        let model_id_owned = model_id.to_string();
+        let cb = on_progress.clone();
+        let step_base = completed_steps;
+        llama_worker::ensure_llama_runtime(data_dir, move |downloaded, total| {
+            let step_pct = total
+                .filter(|&t| t > 0)
+                .map(|t| ((downloaded.saturating_mul(100)) / t).min(100) as usize)
+                .unwrap_or(0);
+            let agg_pct = ((step_base * 100 + step_pct) / total_steps).min(100) as u8;
+            cb(ModelDownloadProgress {
+                model_id: model_id_owned.clone(),
+                downloaded_bytes: downloaded,
+                total_bytes: total,
+                percent: Some(agg_pct),
+            });
+        })
+        .await?;
+        completed_steps += 1;
+    }
+
+    let client = reqwest::Client::builder()
+        .user_agent("kotha/0.4")
+        .build()
+        .map_err(|err| format!("Failed to build download client: {err}"))?;
+
+    for artifact in missing_artifacts {
+        let cb = on_progress.clone();
+        let step_base = completed_steps;
+        download_single_artifact(&client, &dir, model_id, artifact, &move |mut p| {
+            if let Some(step_pct) = p.percent {
+                let agg_pct = ((step_base * 100 + step_pct as usize) / total_steps).min(100) as u8;
+                p.percent = Some(agg_pct);
+            }
+            cb(p);
+        })
+        .await?;
+        completed_steps += 1;
+    }
+
+    Ok(dir.join(spec.artifacts[0].filename))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -369,17 +624,30 @@ mod tests {
         std::env::temp_dir().join(format!("kotha_models_test_{name}_{nanos}"))
     }
 
+    fn write_fake_llama_runtime(dir: &Path) {
+        let rdir = llama_worker::llama_runtime_dir(dir);
+        fs::create_dir_all(&rdir).unwrap();
+        let name = if cfg!(windows) {
+            "llama-server.exe"
+        } else {
+            "llama-server"
+        };
+        fs::write(rdir.join(name), b"llama-bin").unwrap();
+    }
+
     #[test]
     fn every_catalog_model_is_directly_downloadable_with_explicit_role() {
         let dir = unique_temp_dir("catalog");
         let entries = list_models(&dir);
-        assert_eq!(entries.len(), 6);
+        assert_eq!(entries.len(), 8);
         assert!(entries
             .iter()
             .all(|m| m.download_url.starts_with("https://huggingface.co/")));
 
         let ids: Vec<&str> = entries.iter().map(|m| m.id.as_str()).collect();
         assert!(ids.contains(&"large-v3-turbo-q5_0"));
+        assert!(ids.contains(&"gemma-4-e2b-audio"));
+        assert!(ids.contains(&"dual-pass-mixed-script"));
         assert!(ids.contains(&"large-v3-q5_0"));
         assert!(ids.contains(&"bengaliai-whisper-medium"));
         assert!(ids.contains(&"bengaliai-whisper-medium-f16"));
@@ -415,6 +683,49 @@ mod tests {
 
         delete_model(&dir, "large-v3-turbo-q5_0").unwrap();
         assert!(resolve_dictation_model(&dir, "large-v3-turbo-q5_0").is_err());
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn gemma4_and_dual_pass_require_all_artifacts_and_llama_runtime() {
+        let dir = unique_temp_dir("llama_profiles");
+        let mdir = models_dir(&dir);
+        fs::create_dir_all(&mdir).unwrap();
+
+        // Gemma 4 artifacts without llama-server runtime -> not installed
+        fs::write(mdir.join("gemma-4-E2B-it-Q4_0.gguf"), b"g4").unwrap();
+        fs::write(mdir.join("mmproj-gemma-4-E2B-it-Q8_0.gguf"), b"mm").unwrap();
+        assert!(resolve_dictation_model(&dir, "gemma-4-e2b-audio").is_err());
+
+        // Add llama-server runtime -> Gemma 4 resolves cleanly
+        write_fake_llama_runtime(&dir);
+        let g4 = resolve_dictation_model(&dir, "gemma-4-e2b-audio").unwrap();
+        assert_eq!(g4.inference.engine, ModelEngine::Gemma4Audio);
+        let (model_p, mmproj_p) = g4.gemma4_paths().expect("gemma4 paths");
+        assert!(model_p.ends_with("gemma-4-E2B-it-Q4_0.gguf"));
+        assert!(mmproj_p.ends_with("mmproj-gemma-4-E2B-it-Q8_0.gguf"));
+        assert!(resolve_meeting_model(&dir, "gemma-4-e2b-audio").is_err());
+
+        // Dual-Pass Banglish requires BN Whisper + Turbo Whisper + Qwen3 fuser + runtime
+        fs::write(mdir.join("bengaliai-whisper-medium.bin"), b"bn").unwrap();
+        fs::write(mdir.join("ggml-large-v3-turbo-q5_0.bin"), b"en").unwrap();
+        fs::write(mdir.join("Qwen3-1.7B-Q4_K_M.gguf"), b"q3").unwrap();
+
+        let dp = resolve_dictation_model(&dir, "dual-pass-mixed-script").unwrap();
+        assert_eq!(dp.inference.engine, ModelEngine::DualPassWhisperLlama);
+        let (bn_m, en_m, fuser_p) = dp.dual_pass_components().expect("dual pass components");
+        assert_eq!(bn_m.inference.language, Some("bn"));
+        assert!(bn_m.inference.no_timestamps());
+        assert_eq!(en_m.inference.role, ModelRole::CodeSwitch);
+        assert!(fuser_p.ends_with("Qwen3-1.7B-Q4_K_M.gguf"));
+        assert!(resolve_meeting_model(&dir, "dual-pass-mixed-script").is_err());
+
+        // Deleting dual-pass preserves shared Whisper models
+        delete_model(&dir, "dual-pass-mixed-script").unwrap();
+        assert!(!mdir.join("Qwen3-1.7B-Q4_K_M.gguf").exists());
+        assert!(mdir.join("bengaliai-whisper-medium.bin").is_file());
+        assert!(mdir.join("ggml-large-v3-turbo-q5_0.bin").is_file());
 
         let _ = fs::remove_dir_all(&dir);
     }
@@ -469,8 +780,8 @@ mod tests {
             Some("English and বাংলা mixed speech.".to_string())
         );
         assert_eq!(
-            code_switch.build_initial_prompt(&["Kotha".to_string(), "বিএনপি".to_string()]),
-            Some("English and বাংলা mixed speech. Kotha, বিএনপি".to_string())
+            code_switch.build_initial_prompt(&["kotha".to_string(), "বিএনপি".to_string()]),
+            Some("English and বাংলা mixed speech. kotha, বিএনপি".to_string())
         );
 
         let english = resolve_dictation_model(&dir, "distil-large-v3.5").unwrap();

@@ -4,6 +4,7 @@ use crate::gemini_unary::{extract_interaction_text, DEFAULT_UNARY_MODEL};
 use crate::models;
 use crate::secrets;
 use crate::settings;
+use crate::llama_worker::LlamaWorkerManager;
 use crate::whisper_worker::{TimedSegment, WhisperWorkerManager};
 use chrono::Local;
 use serde::{Deserialize, Serialize};
@@ -671,6 +672,8 @@ pub async fn run_meeting_job(
             Some(10),
         );
 
+        // Mutual exclusion on 6 GB VRAM: unload llama-server before local Whisper meeting transcription.
+        app.state::<LlamaWorkerManager>().unload();
         let worker_mgr = app.state::<WhisperWorkerManager>().inner().clone();
         let samples_for_whisper = samples_16k.clone();
         let prompt = local_model.build_initial_prompt(&app_settings.custom_vocabulary);

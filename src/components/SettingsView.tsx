@@ -422,6 +422,12 @@ export function SettingsView({
                             ? "Bangla Only"
                             : "English Only"}
                       </span>
+                      {m.engine === "gemma4Audio" && (
+                        <span className="accent-tag tag-lilac">Speech-LLM</span>
+                      )}
+                      {m.engine === "dualPassWhisperLlama" && (
+                        <span className="accent-tag tag-lilac">Dual-Pass + LLM</span>
+                      )}
                       {!m.supportsTimestamps && (
                         <span className="accent-tag tag-muted">Dictation Only</span>
                       )}
