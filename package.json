@@ -1,7 +1,7 @@
 {
   "name": "kotha",
   "private": true,
-  "version": "0.5.0",
+  "version": "0.5.1",
   "description": "Kotha (কথা) — Bangladeshi Bengali + English code-switching dictation and 3-hour meeting transcription desktop app",
   "type": "module",
   "scripts": {
