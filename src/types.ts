@@ -20,6 +20,10 @@ export interface DictationInterimPayload {
   text: string;
 }
 
+export interface DictationAudioLevelPayload {
+  level: number;
+}
+
 export interface DictationCompletedPayload {
   text: string;
   backend: string;

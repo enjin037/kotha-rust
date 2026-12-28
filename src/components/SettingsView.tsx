@@ -6,6 +6,15 @@ import type {
   TranscriptionMode,
   WorkerStatusInfo,
 } from "../types";
+import { InfoBar, KeycapCombo, SettingsCard, ToggleSwitch } from "./FluentControls";
+import {
+  BookIcon,
+  ChipIcon,
+  ClipboardIcon,
+  CloudIcon,
+  KeyboardIcon,
+  KeyIcon,
+} from "./Icons";
 
 interface SettingsViewProps {
   settings: AppSettings;
@@ -23,23 +32,25 @@ interface SettingsViewProps {
 
 const MODE_OPTIONS: Array<{
   value: TranscriptionMode;
-  title: string;
+  shortLabel: string;
   description: string;
 }> = [
   {
     value: "auto",
-    title: "Auto (Recommended)",
-    description: "Stream via Gemini Live (0 MB VRAM), fall back to unary cloud, then local Vulkan GPU.",
+    shortLabel: "Auto",
+    description:
+      "Stream via Gemini Live (0 MB VRAM), fall back to unary cloud, then local Vulkan GPU.",
   },
   {
     value: "cloud",
-    title: "Cloud Streaming Only",
-    description: "Lowest latency (<500ms) with 0 MB local VRAM usage.",
+    shortLabel: "Cloud",
+    description: "Lowest latency (<500 ms) with 0 MB local VRAM usage.",
   },
   {
     value: "local",
-    title: "Local Offline (Vulkan GPU)",
-    description: "100% private offline inference via whisper-rs in an isolated auto-sleep worker.",
+    shortLabel: "Local GPU",
+    description:
+      "100% private offline inference via whisper-rs in an isolated auto-sleep worker.",
   },
 ];
 
@@ -70,8 +81,9 @@ export function SettingsView({
   const [error, setError] = useState<string | null>(null);
   const [saving, setSaving] = useState<boolean>(false);
 
-  async function handleSavePreferences(event: React.FormEvent) {
-    event.preventDefault();
+  const activeModeOption = MODE_OPTIONS.find((opt) => opt.value === mode) ?? MODE_OPTIONS[0];
+
+  async function persistPreferences(overrides: Partial<AppSettings> = {}) {
     setSaving(true);
     setError(null);
     setFeedback(null);
@@ -87,6 +99,7 @@ export function SettingsView({
         customVocabulary,
         autoPaste,
         restoreClipboard,
+        ...overrides,
       });
       setFeedback("Preferences saved.");
     } catch (err) {
@@ -94,6 +107,11 @@ export function SettingsView({
     } finally {
       setSaving(false);
     }
+  }
+
+  async function handleSavePreferences(event: React.FormEvent) {
+    event.preventDefault();
+    await persistPreferences();
   }
 
   async function handleSaveKey(event: React.FormEvent) {
@@ -164,227 +182,266 @@ export function SettingsView({
   }
 
   return (
-    <section className="panel">
-      <div className="panel-header">
+    <section className="page">
+      <header className="page-header">
         <div>
           <h2>Settings</h2>
-          <p className="muted">
+          <p className="page-subtitle">
             Configure transcription mode, offline Vulkan models, custom বাংলা + English
             vocabulary, and secure API credentials.
           </p>
         </div>
+      </header>
+
+      {feedback && (
+        <InfoBar severity="success" message={feedback} onDismiss={() => setFeedback(null)} />
+      )}
+      {error && <InfoBar severity="error" message={error} onDismiss={() => setError(null)} />}
+
+      <div className="section-group">
+        <div className="section-label">Credentials</div>
+        <form onSubmit={handleSaveKey}>
+          <SettingsCard
+            icon={<KeyIcon size={18} />}
+            title="Gemini API Key"
+            description={
+              <>
+                Stored in Windows Credential Manager under <code>com.enjin037.kotha</code> — never
+                written to disk.
+              </>
+            }
+            action={
+              <span className={`pill-status ${hasApiKey ? "pill-status-ok" : "pill-status-muted"}`}>
+                {hasApiKey ? "Stored securely" : "Not set"}
+              </span>
+            }
+          >
+            <div className="key-row">
+              <input
+                type="password"
+                className="fluent-input"
+                value={apiKeyInput}
+                onChange={(e) => setApiKeyInput(e.target.value)}
+                placeholder={
+                  hasApiKey
+                    ? "Enter a new key to replace existing…"
+                    : "Paste your Gemini API key…"
+                }
+                autoComplete="off"
+              />
+              <button type="submit" className="btn btn-primary" disabled={saving}>
+                Save Key
+              </button>
+              {hasApiKey && (
+                <button
+                  type="button"
+                  className="btn btn-secondary"
+                  onClick={handleClearKey}
+                  disabled={saving}
+                >
+                  Clear
+                </button>
+              )}
+            </div>
+          </SettingsCard>
+        </form>
       </div>
 
-      {feedback && <div className="alert alert-success">{feedback}</div>}
-      {error && <div className="alert alert-error">{error}</div>}
-
-      <form className="card" onSubmit={handleSaveKey}>
-        <div className="card-header">
-          <h3>Gemini API Key</h3>
-          <span className={`badge ${hasApiKey ? "badge-ok" : "badge-muted"}`}>
-            {hasApiKey ? "Stored securely" : "Not set"}
-          </span>
-        </div>
-        <p className="muted small">
-          Stored in Windows Credential Manager under <code>com.enjin037.kotha</code> — never
-          written to <code>settings.json</code> or project files.
-        </p>
-        <div className="key-row">
-          <input
-            type="password"
-            value={apiKeyInput}
-            onChange={(e) => setApiKeyInput(e.target.value)}
-            placeholder={
-              hasApiKey
-                ? "Enter a new key to replace existing…"
-                : "Paste your Gemini API key…"
+      <form className="section-group" onSubmit={handleSavePreferences}>
+        <div className="section-label">Dictation &amp; Behavior</div>
+        <div className="settings-stack">
+          <SettingsCard
+            icon={<CloudIcon size={18} />}
+            title="Transcription Mode"
+            description={activeModeOption.description}
+            action={
+              <div className="segmented" role="radiogroup" aria-label="Transcription Mode">
+                {MODE_OPTIONS.map((opt) => (
+                  <button
+                    key={opt.value}
+                    type="button"
+                    role="radio"
+                    aria-checked={mode === opt.value}
+                    className={`segmented-btn ${mode === opt.value ? "active" : ""}`}
+                    onClick={() => setMode(opt.value)}
+                  >
+                    {opt.shortLabel}
+                  </button>
+                ))}
+              </div>
             }
-            autoComplete="off"
           />
-          <button type="submit" className="btn btn-primary" disabled={saving}>
-            Save Key
-          </button>
-          {hasApiKey && (
-            <button
-              type="button"
-              className="btn btn-secondary"
-              onClick={handleClearKey}
-              disabled={saving}
-            >
-              Clear
-            </button>
-          )}
+
+          <SettingsCard
+            icon={<KeyboardIcon size={18} />}
+            title="Global Dictation Hotkey"
+            description="Works globally even when Kotha is minimized to the system tray."
+            action={<KeycapCombo combo={settings.hotkey} />}
+          />
+
+          <SettingsCard
+            icon={<ClipboardIcon size={18} />}
+            title="Auto-paste Transcript"
+            description="Paste finalized text into the active window using modifier-safe Ctrl+V."
+            action={
+              <ToggleSwitch
+                checked={autoPaste}
+                onChange={setAutoPaste}
+                label="Auto-paste transcript"
+              />
+            }
+          />
+
+          <SettingsCard
+            icon={<ClipboardIcon size={18} />}
+            title="Restore Previous Clipboard"
+            description="Restores text clipboards after pasting without overwriting images or files."
+            action={
+              <ToggleSwitch
+                checked={restoreClipboard}
+                onChange={setRestoreClipboard}
+                disabled={!autoPaste}
+                label="Restore previous clipboard"
+              />
+            }
+          />
+
+          <SettingsCard
+            icon={<BookIcon size={18} />}
+            title="Custom Vocabulary"
+            description="Domain terms, names, and বাংলা + English words (one per line or comma-separated)."
+            action={
+              <button type="submit" className="btn btn-primary btn-sm" disabled={saving}>
+                {saving ? "Saving…" : "Save Preferences"}
+              </button>
+            }
+          >
+            <textarea
+              id="custom-vocab"
+              className="fluent-textarea"
+              rows={3}
+              lang="bn"
+              value={vocabText}
+              onChange={(e) => setVocabText(e.target.value)}
+              placeholder={"কথা\nঢাকা\nTauri\nWhisper"}
+            />
+          </SettingsCard>
         </div>
       </form>
 
-      <div className="card">
-        <div className="card-header">
-          <h3>Local Offline Models (Vulkan GPU)</h3>
-          <div className="inline-row">
-            <span className={`badge ${workerStatus.running ? "badge-ok" : "badge-muted"}`}>
-              {workerStatus.running
-                ? `Worker Active (${workerStatus.device ?? "gpu"})`
-                : "0 MB VRAM (Unloaded)"}
-            </span>
-            {workerStatus.running && (
-              <button
-                type="button"
-                className="btn btn-secondary btn-sm"
-                onClick={() => onUnloadWorker()}
+      <div className="section-group">
+        <div className="section-label">Local Offline Models (Vulkan GPU)</div>
+        <SettingsCard
+          icon={<ChipIcon size={18} />}
+          title="Isolated Whisper Worker"
+          description="Runs in a separate child process that auto-terminates after 5 minutes idle for 0 MB VRAM D3cold sleep."
+          action={
+            <div className="inline-actions">
+              <span
+                className={`pill-status ${
+                  workerStatus.running ? "pill-status-ok" : "pill-status-muted"
+                }`}
               >
-                Unload Now
-              </button>
-            )}
-          </div>
-        </div>
-        <p className="muted small">
-          Runs inside an isolated child worker process that auto-terminates after 5 minutes of
-          inactivity so Optimus laptops enter true D3cold dGPU sleep.
-        </p>
-
-        <div className="model-list">
-          {models.map((m) => {
-            const isDownloading = downloadProgress?.modelId === m.id;
-            const isSelected = localModelId === m.id;
-            return (
-              <div key={m.id} className={`model-row ${isSelected ? "selected" : ""}`}>
-                <label className="model-main">
-                  <input
-                    type="radio"
-                    name="localModel"
-                    value={m.id}
-                    checked={isSelected}
-                    onChange={() => selectLocalModel(m.id)}
-                  />
-                  <div>
-                    <div className="model-title">
-                      <strong>{m.name}</strong>
-                      <span className="muted small">{m.sizeLabel}</span>
-                      {m.recommended && <span className="badge badge-ok">Recommended</span>}
-                      {m.installed && <span className="badge badge-ok">Installed</span>}
-                    </div>
-                    <p className="muted small">{m.description}</p>
-                    {isDownloading && downloadProgress && (
-                      <div className="progress-wrap">
-                        <div className="progress-bar">
-                          <div
-                            className="progress-fill"
-                            style={{ width: `${downloadProgress.percent ?? 15}%` }}
-                          />
-                        </div>
-                        <span className="muted small">
-                          {formatMb(downloadProgress.downloadedBytes)}
-                          {downloadProgress.totalBytes
-                            ? ` / ${formatMb(downloadProgress.totalBytes)} (${downloadProgress.percent ?? 0}%)`
-                            : ""}
-                        </span>
+                {workerStatus.running
+                  ? `Active (${workerStatus.device ?? "gpu"})`
+                  : "0 MB VRAM · Idle"}
+              </span>
+              {workerStatus.running && (
+                <button
+                  type="button"
+                  className="btn btn-secondary btn-sm"
+                  onClick={() => onUnloadWorker()}
+                >
+                  Unload
+                </button>
+              )}
+            </div>
+          }
+        >
+          <div className="model-list">
+            {models.map((m) => {
+              const isDownloading = downloadProgress?.modelId === m.id;
+              const isSelected = localModelId === m.id;
+              return (
+                <div key={m.id} className={`model-row ${isSelected ? "selected" : ""}`}>
+                  <label className="model-main">
+                    <input
+                      type="radio"
+                      name="localModel"
+                      value={m.id}
+                      checked={isSelected}
+                      onChange={() => selectLocalModel(m.id)}
+                    />
+                    <div className="model-info">
+                      <div className="model-title">
+                        <strong>{m.name}</strong>
+                        <span className="muted small">{m.sizeLabel}</span>
+                        {m.recommended && (
+                          <span className="pill-status pill-status-accent">Recommended</span>
+                        )}
+                        {m.installed && (
+                          <span className="pill-status pill-status-ok">Installed</span>
+                        )}
                       </div>
+                      <p className="muted small">{m.description}</p>
+                      {isDownloading && downloadProgress && (
+                        <div className="progress-wrap">
+                          <div
+                            className={`fluent-progress-track ${
+                              downloadProgress.percent === null ? "indeterminate" : ""
+                            }`}
+                          >
+                            <div
+                              className="fluent-progress-fill"
+                              style={
+                                downloadProgress.percent !== null
+                                  ? { width: `${downloadProgress.percent}%` }
+                                  : undefined
+                              }
+                            />
+                          </div>
+                          <span className="muted small">
+                            {formatMb(downloadProgress.downloadedBytes)}
+                            {downloadProgress.totalBytes
+                              ? ` / ${formatMb(downloadProgress.totalBytes)} (${
+                                  downloadProgress.percent ?? 0
+                                }%)`
+                              : ""}
+                          </span>
+                        </div>
+                      )}
+                    </div>
+                  </label>
+
+                  <div className="model-actions">
+                    {m.installed ? (
+                      <button
+                        type="button"
+                        className="btn btn-secondary btn-sm"
+                        onClick={() => triggerDelete(m.id)}
+                        disabled={Boolean(downloadProgress)}
+                      >
+                        Delete
+                      </button>
+                    ) : m.downloadUrl ? (
+                      <button
+                        type="button"
+                        className="btn btn-primary btn-sm"
+                        onClick={() => triggerDownload(m.id)}
+                        disabled={Boolean(downloadProgress)}
+                      >
+                        {isDownloading ? "Downloading…" : "Download"}
+                      </button>
+                    ) : (
+                      <span className="muted small">Manual .bin</span>
                     )}
                   </div>
-                </label>
-
-                <div className="model-actions">
-                  {m.installed ? (
-                    <button
-                      type="button"
-                      className="btn btn-secondary btn-sm"
-                      onClick={() => triggerDelete(m.id)}
-                      disabled={Boolean(downloadProgress)}
-                    >
-                      Delete
-                    </button>
-                  ) : m.downloadUrl ? (
-                    <button
-                      type="button"
-                      className="btn btn-primary btn-sm"
-                      onClick={() => triggerDownload(m.id)}
-                      disabled={Boolean(downloadProgress)}
-                    >
-                      {isDownloading ? "Downloading…" : "Download"}
-                    </button>
-                  ) : (
-                    <span className="muted small">Manual .bin</span>
-                  )}
                 </div>
-              </div>
-            );
-          })}
-        </div>
-      </div>
-
-      <form className="card" onSubmit={handleSavePreferences}>
-        <h3>Transcription Mode &amp; Behavior</h3>
-        <div className="mode-list">
-          {MODE_OPTIONS.map((opt) => (
-            <label
-              key={opt.value}
-              className={`mode-option ${mode === opt.value ? "selected" : ""}`}
-            >
-              <input
-                type="radio"
-                name="transcriptionMode"
-                value={opt.value}
-                checked={mode === opt.value}
-                onChange={() => setMode(opt.value)}
-              />
-              <div>
-                <strong>{opt.title}</strong>
-                <p className="muted small">{opt.description}</p>
-              </div>
-            </label>
-          ))}
-        </div>
-
-        <div className="field">
-          <label htmlFor="custom-vocab">
-            Custom Vocabulary{" "}
-            <span className="muted small">(one term per line or comma-separated)</span>
-          </label>
-          <textarea
-            id="custom-vocab"
-            rows={4}
-            value={vocabText}
-            onChange={(e) => setVocabText(e.target.value)}
-            placeholder={"কথা\nঢাকা\nTauri\nWhisper"}
-          />
-        </div>
-
-        <div className="checkbox-group">
-          <label className="checkbox-row">
-            <input
-              type="checkbox"
-              checked={autoPaste}
-              onChange={(e) => setAutoPaste(e.target.checked)}
-            />
-            <span>Auto-paste transcript into the focused window (modifier-safe Ctrl+V)</span>
-          </label>
-          <label className="checkbox-row">
-            <input
-              type="checkbox"
-              checked={restoreClipboard}
-              onChange={(e) => setRestoreClipboard(e.target.checked)}
-              disabled={!autoPaste}
-            />
-            <span>Restore previous text clipboard after pasting (never overwrites images/files)</span>
-          </label>
-        </div>
-
-        <div className="field">
-          <label>Global Dictation Hotkey</label>
-          <div className="hotkey-box">
-            <kbd>{settings.hotkey}</kbd>
-            <span className="muted small">
-              Works globally even when Kotha is minimized to tray.
-            </span>
+              );
+            })}
           </div>
-        </div>
-
-        <div className="form-actions">
-          <button type="submit" className="btn btn-primary" disabled={saving}>
-            {saving ? "Saving…" : "Save Preferences"}
-          </button>
-        </div>
-      </form>
+        </SettingsCard>
+      </div>
     </section>
   );
 }

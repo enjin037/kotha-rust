@@ -9,6 +9,16 @@ import type {
   MeetingJobResult,
   MeetingProgressEvent,
 } from "../types";
+import { InfoBar, SettingsCard, ToggleSwitch } from "./FluentControls";
+import {
+  CheckIcon,
+  CloudIcon,
+  CopyIcon,
+  DocumentWaveformIcon,
+  FolderOpenIcon,
+  PeopleIcon,
+  SparkleIcon,
+} from "./Icons";
 
 interface MeetingsViewProps {
   hasApiKey: boolean;
@@ -28,6 +38,7 @@ export function MeetingsView({ hasApiKey }: MeetingsViewProps) {
   const [progress, setProgress] = useState<MeetingProgressEvent | null>(null);
   const [result, setResult] = useState<MeetingJobResult | null>(null);
   const [error, setError] = useState<string | null>(null);
+  const [copied, setCopied] = useState<boolean>(false);
 
   useEffect(() => {
     const unlisteners: Array<() => void> = [];
@@ -110,7 +121,7 @@ export function MeetingsView({ hasApiKey }: MeetingsViewProps) {
     setRunning(true);
     setError(null);
     setResult(null);
-    setProgress({ stage: "starting", detail: "Starting meeting pipeline…", percent: 0 });
+    setProgress({ stage: "starting", detail: "Starting meeting pipeline…", percent: null });
 
     try {
       const res = await invoke<MeetingJobResult>("transcribe_meeting", {
@@ -129,180 +140,238 @@ export function MeetingsView({ hasApiKey }: MeetingsViewProps) {
     }
   }
 
+  async function handleCopyMarkdown() {
+    if (!result?.markdownPreview) return;
+    try {
+      await navigator.clipboard.writeText(result.markdownPreview);
+      setCopied(true);
+      window.setTimeout(() => setCopied(false), 1800);
+    } catch {
+      // Clipboard API may be unavailable
+    }
+  }
+
+  const fileName = selectedPath ? selectedPath.split(/[\\/]/).pop() : null;
+
   return (
-    <section className="panel">
-      <div className="panel-header">
+    <section className="page">
+      <header className="page-header">
         <div>
-          <h2>3-Hour Meetings</h2>
-          <p className="muted">
-            Local private Vulkan GPU transcription + native <code>sherpa-onnx</code> speaker
+          <h2>Meetings</h2>
+          <p className="page-subtitle">
+            Private Vulkan GPU transcription and native <code>sherpa-onnx</code> speaker
             diarization for long বাংলা + English recordings.
           </p>
         </div>
-        <span className={`status-pill ${running ? "transcribing" : "idle"}`}>
-          <span className="status-dot" />
+        <span className={`status-badge ${running ? "transcribing" : "idle"}`}>
+          <span className={`status-dot ${running ? "transcribing" : "idle"}`} />
           {running ? "Processing…" : "Ready"}
         </span>
-      </div>
+      </header>
 
-      {error && <div className="alert alert-error">{error}</div>}
+      {error && <InfoBar severity="error" message={error} onDismiss={() => setError(null)} />}
 
-      <div className={`dropzone-placeholder ${isDragging ? "dragging" : ""}`}>
-        <div className="dropzone-icon" aria-hidden="true">
-          🎙️
+      <div className={`dropzone ${isDragging ? "is-dragging" : ""}`}>
+        <div className="dropzone-glyph">
+          <DocumentWaveformIcon size={24} />
         </div>
-        <h3>
-          {selectedPath ? selectedPath.split(/[\\/]/).pop() : "Drop .m4a / Audio Recording Here"}
-        </h3>
+        <h3>{fileName ?? "Drop .m4a or audio recording here"}</h3>
         <p className="muted small">
           {selectedPath
             ? selectedPath
-            : "Supports iPhone Voice Memos (.m4a), .mp3, .wav, .flac, .ogg, .aac — decoded natively in Rust."}
+            : "Supports iPhone Voice Memos (.m4a), .mp3, .wav, .flac, .ogg, and .aac — decoded natively in Rust."}
         </p>
-        <div className="hero-actions">
+        <div className="dropzone-actions">
           <button
             type="button"
-            className="btn btn-secondary"
+            className="btn btn-secondary btn-with-icon"
             onClick={handleBrowseFile}
             disabled={running}
           >
-            Browse Audio File…
+            <FolderOpenIcon size={15} />
+            <span>{selectedPath ? "Choose Different File…" : "Browse Audio File…"}</span>
           </button>
-        </div>
-      </div>
-
-      <div className="card">
-        <h3>Pipeline Options</h3>
-
-        <div className="mode-list">
-          <label className={`mode-option ${!cloud ? "selected" : ""}`}>
-            <input
-              type="radio"
-              name="meetingMode"
-              checked={!cloud}
-              onChange={() => setCloud(false)}
+          {selectedPath && (
+            <button
+              type="button"
+              className="btn btn-primary"
+              onClick={handleStartMeeting}
               disabled={running}
-            />
-            <div>
-              <strong>Local Private (Vulkan GPU — Free)</strong>
-              <p className="muted small">
-                100% offline using your downloaded Whisper GGML model + native sherpa-onnx speaker
-                diarization.
-              </p>
-            </div>
-          </label>
-
-          <label className={`mode-option ${cloud ? "selected" : ""}`}>
-            <input
-              type="radio"
-              name="meetingMode"
-              checked={cloud}
-              onChange={() => setCloud(true)}
-              disabled={running}
-            />
-            <div>
-              <strong>Cloud Meeting Mode (gemini-transcribe-1)</strong>
-              <p className="muted small">
-                Uploads to Gemini Files API for background transcription and automatically deletes
-                the uploaded file immediately on completion or error.
-                {!hasApiKey && " (Requires Gemini API key in Settings.)"}
-              </p>
-            </div>
-          </label>
-        </div>
-
-        <div className="checkbox-group">
-          <label className="checkbox-row">
-            <input
-              type="checkbox"
-              checked={diarize}
-              onChange={(e) => setDiarize(e.target.checked)}
-              disabled={running}
-            />
-            <span>Enable Speaker Diarization (SPEAKER_00, SPEAKER_01…)</span>
-          </label>
-
-          {!cloud && diarize && diarStatus && !diarStatus.installed && (
-            <div className="phase-note inline-row">
-              <span>
-                <strong>ONNX Diarization Pack Required:</strong> {diarStatus.sizeLabel}
-                {diarDownloading &&
-                  ` — ${diarDownloading.label} (${diarDownloading.percent}%)`}
-              </span>
-              <button
-                type="button"
-                className="btn btn-primary btn-sm"
-                onClick={handleDownloadDiarization}
-                disabled={Boolean(diarDownloading) || running}
-              >
-                {diarDownloading ? "Downloading…" : "Download (~45 MB)"}
-              </button>
-            </div>
+            >
+              {running ? "Transcribing…" : "Transcribe Meeting"}
+            </button>
           )}
-
-          <label className="checkbox-row">
-            <input
-              type="checkbox"
-              checked={polish}
-              onChange={(e) => setPolish(e.target.checked)}
-              disabled={running || !hasApiKey}
-            />
-            <span>
-              Polish Markdown transcript with <code>gemini-helium</code> (writes{" "}
-              <code>.polished.md</code>, keeps timestamps &amp; speakers verbatim)
-              {!hasApiKey && " — add Gemini API key in Settings to enable"}
-            </span>
-          </label>
-        </div>
-
-        <div className="form-actions">
-          <button
-            type="button"
-            className="btn btn-primary"
-            onClick={handleStartMeeting}
-            disabled={running || !selectedPath}
-          >
-            {running ? "Transcribing Meeting…" : "Transcribe Meeting"}
-          </button>
         </div>
       </div>
+
+      <div className="section-group">
+        <div className="section-label">Pipeline Options</div>
+        <div className="settings-stack">
+          <SettingsCard
+            icon={<CloudIcon size={18} />}
+            title="Transcription Engine"
+            description={
+              cloud
+                ? "Uploads via Gemini Files API and deletes the remote file immediately on completion or error."
+                : "100% offline using your local Whisper GGML model on Vulkan GPU."
+            }
+            action={
+              <div className="segmented" role="radiogroup" aria-label="Meeting transcription mode">
+                <button
+                  type="button"
+                  role="radio"
+                  aria-checked={!cloud}
+                  className={`segmented-btn ${!cloud ? "active" : ""}`}
+                  onClick={() => setCloud(false)}
+                  disabled={running}
+                >
+                  Local Private
+                </button>
+                <button
+                  type="button"
+                  role="radio"
+                  aria-checked={cloud}
+                  className={`segmented-btn ${cloud ? "active" : ""}`}
+                  onClick={() => setCloud(true)}
+                  disabled={running}
+                >
+                  Cloud
+                </button>
+              </div>
+            }
+          >
+            {cloud && !hasApiKey && (
+              <InfoBar
+                severity="info"
+                message="Cloud Meeting Mode requires a Gemini API key saved in Settings."
+              />
+            )}
+          </SettingsCard>
+
+          <SettingsCard
+            icon={<PeopleIcon size={18} />}
+            title="Speaker Diarization"
+            description="Label turns as SPEAKER_00, SPEAKER_01… using native sherpa-onnx models."
+            action={
+              <ToggleSwitch
+                checked={diarize}
+                onChange={setDiarize}
+                disabled={running}
+                label="Enable Speaker Diarization"
+              />
+            }
+          >
+            {!cloud && diarize && diarStatus && !diarStatus.installed && (
+              <div className="inline-pack-banner">
+                <div className="inline-pack-copy">
+                  <strong>ONNX Diarization Pack Required</strong>
+                  <span className="muted small">
+                    {diarDownloading
+                      ? `${diarDownloading.label} (${diarDownloading.percent}%)`
+                      : diarStatus.sizeLabel}
+                  </span>
+                </div>
+                <button
+                  type="button"
+                  className="btn btn-primary btn-sm"
+                  onClick={handleDownloadDiarization}
+                  disabled={Boolean(diarDownloading) || running}
+                >
+                  {diarDownloading ? "Downloading…" : "Download (~45 MB)"}
+                </button>
+              </div>
+            )}
+            {diarDownloading && (
+              <div className="fluent-progress-track">
+                <div
+                  className="fluent-progress-fill"
+                  style={{ width: `${diarDownloading.percent}%` }}
+                />
+              </div>
+            )}
+          </SettingsCard>
+
+          <SettingsCard
+            icon={<SparkleIcon size={18} />}
+            title="Gemini Markdown Polish"
+            description={
+              hasApiKey
+                ? "Writes a cleaned .polished.md copy via gemini-helium while keeping timestamps & speakers verbatim."
+                : "Add a Gemini API key in Settings to enable transcript polishing."
+            }
+            action={
+              <ToggleSwitch
+                checked={polish}
+                onChange={setPolish}
+                disabled={running || !hasApiKey}
+                label="Enable Gemini Markdown Polish"
+              />
+            }
+          />
+        </div>
+      </div>
+
+      {!selectedPath && (
+        <div className="action-bar">
+          <button type="button" className="btn btn-primary" onClick={handleStartMeeting} disabled>
+            Transcribe Meeting
+          </button>
+        </div>
+      )}
 
       {running && progress && (
-        <div className="card">
-          <div className="card-header">
-            <h3>{progress.detail}</h3>
+        <div className="surface-card">
+          <div className="surface-card-header">
+            <span className="progress-title">{progress.detail}</span>
             {progress.percent !== null && (
-              <span className="badge badge-ok">{progress.percent}%</span>
+              <span className="pill-meta">{progress.percent}%</span>
             )}
           </div>
-          <div className="progress-bar">
+          <div
+            className={`fluent-progress-track ${
+              progress.percent === null ? "indeterminate" : ""
+            }`}
+          >
             <div
-              className="progress-fill"
-              style={{ width: `${progress.percent ?? 15}%` }}
+              className="fluent-progress-fill"
+              style={progress.percent !== null ? { width: `${progress.percent}%` } : undefined}
             />
           </div>
         </div>
       )}
 
       {result && (
-        <div className="card">
-          <div className="card-header">
-            <h3>Transcript Saved</h3>
-            <span className="badge badge-ok">
-              {result.mode} · {result.elapsedSec}s
-              {result.speakerCount > 0 ? ` · ${result.speakerCount} speakers` : ""}
-            </span>
+        <div className="surface-card">
+          <div className="surface-card-header">
+            <div className="surface-card-heading">
+              <h3>Transcript Saved</h3>
+              <span className="pill-status pill-status-ok">
+                {result.mode} · {result.elapsedSec}s
+                {result.speakerCount > 0 ? ` · ${result.speakerCount} speakers` : ""}
+              </span>
+            </div>
+            <button
+              type="button"
+              className="btn btn-secondary btn-sm btn-with-icon"
+              onClick={handleCopyMarkdown}
+            >
+              {copied ? <CheckIcon size={14} /> : <CopyIcon size={14} />}
+              <span>{copied ? "Copied" : "Copy"}</span>
+            </button>
           </div>
-          <p className="muted small">
-            <strong>Markdown:</strong> <code>{result.outputPath}</code>
+          <div className="result-paths muted small">
+            <div>
+              <strong>Markdown:</strong> <code>{result.outputPath}</code>
+            </div>
             {result.polishedPath && (
-              <>
-                <br />
+              <div>
                 <strong>Polished:</strong> <code>{result.polishedPath}</code>
-              </>
+              </div>
             )}
-          </p>
-          <pre className="markdown-preview">{result.markdownPreview}</pre>
+          </div>
+          <pre className="markdown-preview" lang="bn">
+            {result.markdownPreview}
+          </pre>
         </div>
       )}
     </section>

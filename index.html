@@ -3,7 +3,13 @@
   <head>
     <meta charset="UTF-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <meta name="color-scheme" content="light dark" />
     <title>Kotha — কথা</title>
+    <script>
+      if (window.location.search.indexOf("window=hud") !== -1) {
+        document.documentElement.classList.add("hud-window");
+      }
+    </script>
   </head>
   <body>
     <div id="root"></div>
