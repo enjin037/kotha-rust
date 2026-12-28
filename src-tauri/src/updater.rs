@@ -77,9 +77,18 @@ fn asset_priority(name: &str) -> u8 {
     }
 }
 
+#[cfg(test)]
 pub fn parse_latest_release(
     current_version: &str,
     json_value: &Value,
+) -> Result<UpdateCheckResult, String> {
+    parse_latest_release_with_auth(current_version, json_value, false)
+}
+
+pub fn parse_latest_release_with_auth(
+    current_version: &str,
+    json_value: &Value,
+    authenticated: bool,
 ) -> Result<UpdateCheckResult, String> {
     let tag_name = json_value
         .get("tag_name")
@@ -121,7 +130,19 @@ pub fn parse_latest_release(
             let Some(name) = asset.get("name").and_then(|v| v.as_str()) else {
                 continue;
             };
-            let Some(url) = asset.get("browser_download_url").and_then(|v| v.as_str()) else {
+            let api_url = asset
+                .get("url")
+                .and_then(|v| v.as_str())
+                .filter(|s| !s.trim().is_empty());
+            let browser_url = asset
+                .get("browser_download_url")
+                .and_then(|v| v.as_str())
+                .filter(|s| !s.trim().is_empty());
+            let Some(url) = (if authenticated {
+                api_url.or(browser_url)
+            } else {
+                browser_url.or(api_url)
+            }) else {
                 continue;
             };
             let prio = asset_priority(name);
@@ -155,9 +176,48 @@ pub fn parse_latest_release(
 
 const ALLOWED_DOWNLOAD_PREFIXES: &[&str] = &[
     "https://github.com/enjin037/kotha-rust/",
+    "https://api.github.com/repos/enjin037/kotha-rust/",
     "https://objects.githubusercontent.com/",
     "https://release-assets.githubusercontent.com/",
 ];
+
+fn format_404_release_error(authenticated: bool) -> String {
+    if authenticated {
+        "no published github releases found yet.".to_string()
+    } else {
+        "could not access github releases (repo may be private — sign in with gh cli or make releases public).".to_string()
+    }
+}
+
+fn resolve_github_token() -> Option<String> {
+    for var in ["GITHUB_TOKEN", "GH_TOKEN"] {
+        if let Ok(val) = std::env::var(var) {
+            let trimmed = val.trim();
+            if !trimmed.is_empty() {
+                return Some(trimmed.to_string());
+            }
+        }
+    }
+
+    let mut cmd = Command::new("gh");
+    cmd.args(["auth", "token"])
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null());
+    #[cfg(windows)]
+    cmd.creation_flags(CREATE_NO_WINDOW);
+
+    let output = cmd.output().ok()?;
+    if !output.status.success() {
+        return None;
+    }
+    let token = String::from_utf8_lossy(&output.stdout).trim().to_string();
+    if token.is_empty() {
+        None
+    } else {
+        Some(token)
+    }
+}
 
 pub fn validate_download_url(url: &str) -> Result<(), String> {
     let trimmed = url.trim();
@@ -197,15 +257,23 @@ fn sanitize_installer_filename(filename: &str) -> Result<String, String> {
 }
 
 pub async fn check_for_updates(current_version: &str) -> Result<UpdateCheckResult, String> {
+    let token = resolve_github_token();
+    let authenticated = token.is_some();
+
     let client = reqwest::Client::builder()
         .timeout(Duration::from_secs(15))
         .user_agent(format!("kotha/{current_version}"))
         .build()
         .map_err(|err| format!("failed to build update check client: {err}"))?;
 
-    let resp = client
+    let mut req = client
         .get(GITHUB_LATEST_RELEASE_URL)
-        .header("Accept", "application/vnd.github+json")
+        .header("Accept", "application/vnd.github+json");
+    if let Some(ref tok) = token {
+        req = req.header("Authorization", format!("Bearer {tok}"));
+    }
+
+    let resp = req
         .send()
         .await
         .map_err(|err| format!("failed to reach github releases: {err}"))?;
@@ -213,7 +281,7 @@ pub async fn check_for_updates(current_version: &str) -> Result<UpdateCheckResul
     let status = resp.status();
     if !status.is_success() {
         if status.as_u16() == 404 {
-            return Err("no published github releases found yet.".to_string());
+            return Err(format_404_release_error(authenticated));
         }
         return Err(format!("github releases api returned http {status}."));
     }
@@ -223,7 +291,7 @@ pub async fn check_for_updates(current_version: &str) -> Result<UpdateCheckResul
         .await
         .map_err(|err| format!("failed to parse github release json: {err}"))?;
 
-    parse_latest_release(current_version, &payload)
+    parse_latest_release_with_auth(current_version, &payload, authenticated)
 }
 
 pub async fn download_and_launch_update<F>(
@@ -265,8 +333,15 @@ where
         .build()
         .map_err(|err| format!("failed to build update download client: {err}"))?;
 
-    let resp = client
-        .get(url)
+    let mut req = client.get(url);
+    if url.starts_with("https://api.github.com/") {
+        req = req.header("Accept", "application/octet-stream");
+        if let Some(tok) = resolve_github_token() {
+            req = req.header("Authorization", format!("Bearer {tok}"));
+        }
+    }
+
+    let resp = req
         .send()
         .await
         .map_err(|err| format!("failed downloading update installer: {err}"))?;
@@ -484,6 +559,10 @@ mod tests {
         )
         .is_ok());
         assert!(validate_download_url(
+            "https://api.github.com/repos/enjin037/kotha-rust/releases/assets/960091838"
+        )
+        .is_ok());
+        assert!(validate_download_url(
             "https://objects.githubusercontent.com/github-production-release-asset-123/kotha.exe"
         )
         .is_ok());
@@ -504,6 +583,10 @@ mod tests {
         )
         .is_err());
         assert!(validate_download_url(
+            "https://api.github.com/repos/enjin037/other-repo/releases/assets/1"
+        )
+        .is_err());
+        assert!(validate_download_url(
             "https://objects.githubusercontent.com.evil.com/kotha.exe"
         )
         .is_err());
@@ -511,6 +594,34 @@ mod tests {
             "https://github.com/enjin037/kotha-rust/releases/a.exe\n--bad"
         )
         .is_err());
+    }
+
+    #[test]
+    fn authenticated_release_parsing_prefers_api_asset_url_and_404_explains_private_repo() {
+        let fixture = json!({
+            "tag_name": "v0.5.1",
+            "html_url": "https://github.com/enjin037/kotha-rust/releases/tag/v0.5.1",
+            "assets": [
+                {
+                    "name": "Kotha_0.5.1_x64-setup.exe",
+                    "size": 14_000_000,
+                    "url": "https://api.github.com/repos/enjin037/kotha-rust/releases/assets/960091838",
+                    "browser_download_url": "https://github.com/enjin037/kotha-rust/releases/download/v0.5.1/Kotha_0.5.1_x64-setup.exe"
+                }
+            ]
+        });
+        let authed = parse_latest_release_with_auth("0.5.0", &fixture, true).unwrap();
+        assert_eq!(
+            authed.download_url.as_deref(),
+            Some("https://api.github.com/repos/enjin037/kotha-rust/releases/assets/960091838")
+        );
+        let unauthed = parse_latest_release_with_auth("0.5.0", &fixture, false).unwrap();
+        assert_eq!(
+            unauthed.download_url.as_deref(),
+            Some("https://github.com/enjin037/kotha-rust/releases/download/v0.5.1/Kotha_0.5.1_x64-setup.exe")
+        );
+        assert!(format_404_release_error(false).contains("private"));
+        assert!(format_404_release_error(true).contains("no published github releases"));
     }
 
     #[test]

@@ -28,12 +28,15 @@ use phonetic_hook::PhoneticKeyboardManager;
 use serde::Serialize;
 use settings::{AppSettings, OutputStyle, TranscriptionMode, DEFAULT_PHONETIC_HOTKEY};
 use state::{DictationState, DictationStatus};
-use std::sync::Mutex;
+use std::sync::{
+    atomic::{AtomicBool, Ordering},
+    Mutex,
+};
 use std::time::Duration;
 use tauri::{
     menu::{CheckMenuItem, Menu, MenuItem, PredefinedMenuItem},
     tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent},
-    AppHandle, Emitter, Manager, State, WindowEvent, Wry,
+    AppHandle, Emitter, Manager, RunEvent, State, WindowEvent, Wry,
 };
 use tauri_plugin_global_shortcut::{Code, GlobalShortcutExt, Modifiers, Shortcut, ShortcutState};
 use updater::{UpdateCheckResult, EVENT_UPDATE_DOWNLOAD_PROGRESS};
@@ -43,6 +46,17 @@ const EVENT_MODEL_DOWNLOAD_PROGRESS: &str = "model-download-progress";
 const EVENT_DIARIZATION_DOWNLOAD_PROGRESS: &str = "diarization-download-progress";
 const EVENT_SETTINGS_CHANGED: &str = "settings-changed";
 const EVENT_WORKER_STATUS_CHANGED: &str = "worker-status-changed";
+
+#[derive(Default)]
+struct AppQuitting(AtomicBool);
+
+fn shutdown_app_resources(app: &AppHandle) {
+    dictation::abort_dictation(app);
+    app.state::<PhoneticKeyboardManager>().shutdown();
+    app.state::<WhisperWorkerManager>().unload();
+    app.state::<LlamaWorkerManager>().unload();
+    let _ = app.global_shortcut().unregister_all();
+}
 
 struct ActivePhoneticShortcut(Mutex<Option<Shortcut>>);
 
@@ -618,9 +632,12 @@ fn setup_tray(app: &tauri::App) -> tauri::Result<()> {
                 );
             }
             "quit" => {
-                app.state::<PhoneticKeyboardManager>().shutdown();
-                app.state::<WhisperWorkerManager>().unload();
-                app.state::<LlamaWorkerManager>().unload();
+                app.state::<AppQuitting>().0.store(true, Ordering::Release);
+                shutdown_app_resources(app);
+                let _ = app.remove_tray_by_id(TRAY_ID);
+                for window in app.webview_windows().values() {
+                    let _ = window.destroy();
+                }
                 app.exit(0);
             }
             _ => {}
@@ -792,6 +809,7 @@ pub fn run() {
         .manage(LlamaWorkerManager::new())
         .manage(PhoneticKeyboardManager::default())
         .manage(ActivePhoneticShortcut::default())
+        .manage(AppQuitting::default())
         .plugin(tauri_plugin_global_shortcut::Builder::new().build())
         .plugin(tauri_plugin_dialog::init())
         .setup(|app| {
@@ -824,8 +842,15 @@ pub fn run() {
         })
         .on_window_event(|window, event| {
             if let WindowEvent::CloseRequested { api, .. } = event {
-                api.prevent_close();
-                let _ = window.hide();
+                let quitting = window
+                    .app_handle()
+                    .state::<AppQuitting>()
+                    .0
+                    .load(Ordering::Acquire);
+                if !quitting {
+                    api.prevent_close();
+                    let _ = window.hide();
+                }
             }
         })
         .invoke_handler(tauri::generate_handler![
@@ -849,8 +874,13 @@ pub fn run() {
             check_for_updates,
             download_and_launch_update,
         ])
-        .run(tauri::generate_context!())
-        .expect("error while running Kotha");
+        .build(tauri::generate_context!())
+        .expect("error while building Kotha")
+        .run(|app, event| {
+            if matches!(event, RunEvent::Exit) {
+                shutdown_app_resources(app);
+            }
+        });
 }
 
 #[cfg(test)]

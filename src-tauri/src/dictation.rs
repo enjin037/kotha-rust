@@ -100,8 +100,27 @@ struct DictationErrorPayload {
     message: String,
 }
 
+enum SessionRecorder {
+    Live(AudioRecorder),
+    #[cfg(test)]
+    TestHook(Arc<std::sync::atomic::AtomicBool>),
+}
+
+impl SessionRecorder {
+    fn stop(self) -> Vec<f32> {
+        match self {
+            Self::Live(rec) => rec.stop(),
+            #[cfg(test)]
+            Self::TestHook(flag) => {
+                flag.store(true, std::sync::atomic::Ordering::SeqCst);
+                Vec::new()
+            }
+        }
+    }
+}
+
 struct ActiveSession {
-    recorder: AudioRecorder,
+    recorder: SessionRecorder,
     pcm_tx: Option<UnboundedSender<Vec<u8>>>,
     live_task: Option<tauri::async_runtime::JoinHandle<Result<String, String>>>,
     settings: AppSettings,
@@ -110,9 +129,53 @@ struct ActiveSession {
     local_model: Option<ResolvedLocalModel>,
 }
 
+impl ActiveSession {
+    fn abort(mut self) {
+        drop(self.pcm_tx.take());
+        if let Some(handle) = self.live_task.take() {
+            handle.abort();
+        }
+        let _ = self.recorder.stop();
+    }
+}
+
 #[derive(Default)]
 pub struct DictationController {
     active: Mutex<Option<ActiveSession>>,
+}
+
+impl DictationController {
+    /// Immediately cancel any active recording session, dropping the microphone stream
+    /// and aborting any live transcription task. Returns true if a session was active.
+    pub fn abort_active(&self) -> bool {
+        let session = {
+            let mut guard = self
+                .active
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            guard.take()
+        };
+        if let Some(session) = session {
+            session.abort();
+            true
+        } else {
+            false
+        }
+    }
+}
+
+impl Drop for DictationController {
+    fn drop(&mut self) {
+        let _ = self.abort_active();
+    }
+}
+
+/// Immediately abort any in-flight dictation capture, releasing the Windows microphone
+/// handle and hiding the floating HUD (used on tray quit and app exit).
+pub fn abort_dictation(app: &AppHandle) {
+    let controller = app.state::<DictationController>();
+    let _ = controller.abort_active();
+    set_status_and_notify(app, DictationStatus::Idle);
 }
 
 pub fn position_hud_window(app: &AppHandle) {
@@ -419,7 +482,7 @@ fn start_dictation(app: &AppHandle) -> DictationStatus {
     };
 
     let session = ActiveSession {
-        recorder,
+        recorder: SessionRecorder::Live(recorder),
         pcm_tx,
         live_task,
         settings: app_settings,
@@ -799,5 +862,56 @@ mod tests {
         assert_eq!(json["engineKind"], "vulkan");
         assert_eq!(json["fallbackUsed"], true);
         assert_eq!(json["latencyMs"], 420);
+    }
+
+    #[test]
+    fn abort_active_and_drop_immediately_release_active_microphone_session() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        let stopped = Arc::new(AtomicBool::new(false));
+        let controller = DictationController::default();
+        assert!(!controller.abort_active());
+
+        let settings = AppSettings::default();
+        let plan = dictation_policy::resolve_dictation_plan(
+            &settings,
+            false,
+            &[],
+            &ActiveWindowInfo::default(),
+            PowerStatus::default(),
+        );
+        {
+            let mut guard = controller.active.lock().unwrap();
+            *guard = Some(ActiveSession {
+                recorder: SessionRecorder::TestHook(Arc::clone(&stopped)),
+                pcm_tx: None,
+                live_task: None,
+                settings: settings.clone(),
+                plan: plan.clone(),
+                api_key: None,
+                local_model: None,
+            });
+        }
+
+        assert!(controller.abort_active());
+        assert!(stopped.load(Ordering::SeqCst));
+        assert!(!controller.abort_active());
+
+        // Also verify Drop releases any remaining active session.
+        let stopped_on_drop = Arc::new(AtomicBool::new(false));
+        {
+            let dropped_controller = DictationController::default();
+            let mut guard = dropped_controller.active.lock().unwrap();
+            *guard = Some(ActiveSession {
+                recorder: SessionRecorder::TestHook(Arc::clone(&stopped_on_drop)),
+                pcm_tx: None,
+                live_task: None,
+                settings,
+                plan,
+                api_key: None,
+                local_model: None,
+            });
+        }
+        assert!(stopped_on_drop.load(Ordering::SeqCst));
     }
 }

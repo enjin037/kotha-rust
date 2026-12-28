@@ -43,8 +43,8 @@
   --border-hover: rgba(0, 0, 0, 0.14);
 
   --ink: #161615;
-  --muted: #8a8a85;
-  --faint: #c6c6c0;
+  --muted: #61615c;
+  --faint: #a6a69f;
 
   --cta-bg: #161615;
   --cta-hover: #2c2c2a;
@@ -104,8 +104,8 @@
     --border-hover: rgba(255, 255, 255, 0.16);
 
     --ink: #f5f5f2;
-    --muted: #8e8e88;
-    --faint: #555550;
+    --muted: #a8a8a1;
+    --faint: #686862;
 
     --cta-bg: #f5f5f2;
     --cta-hover: #ffffff;
@@ -154,8 +154,8 @@
   --border-hover: rgba(255, 255, 255, 0.16);
 
   --ink: #f5f5f2;
-  --muted: #8e8e88;
-  --faint: #555550;
+  --muted: #a8a8a1;
+  --faint: #686862;
 
   --cta-bg: #f5f5f2;
   --cta-hover: #ffffff;
@@ -216,19 +216,17 @@ body,
   background: var(--canvas);
   color: var(--ink);
   font-family: var(--font-sans);
-  font-size: 14.5px;
-  font-size-adjust: from-font;
-  line-height: 1.5;
-  -webkit-font-smoothing: antialiased;
+  font-size: 15px;
+  font-weight: 400;
+  line-height: 1.58;
+  letter-spacing: 0.006em;
+  font-synthesis-weight: none;
+  text-rendering: optimizeLegibility;
 }
 
-@supports not (font-size-adjust: from-font) {
-  [lang="bn"] {
-    line-height: 1.6;
-  }
-  .dock-brand-bn {
-    font-size: 14.5px;
-  }
+[lang="bn"] {
+  line-height: 1.65;
+  letter-spacing: 0;
 }
 
 .stage-scroll-inner,
@@ -296,15 +294,15 @@ body,
   display: inline-flex;
   align-items: baseline;
   gap: 6px;
-  font-size: 15px;
-  font-size-adjust: from-font;
+  font-size: 15.5px;
 }
 
 .dock-brand-en {
   font-family: var(--font-brand-en);
   font-weight: 700;
+  font-synthesis-weight: auto;
   color: var(--ink);
-  letter-spacing: 0.01em;
+  letter-spacing: 0.015em;
 }
 
 .dock-drag-pass {
@@ -318,8 +316,9 @@ body,
 .dock-brand-bn {
   font-family: var(--font-brand-bn);
   font-weight: 700;
+  font-synthesis-weight: auto;
   color: var(--ink);
-  font-size: 14.5px;
+  font-size: 15.5px;
 }
 
 .dock-status-pill {
@@ -348,7 +347,6 @@ body,
   font-weight: 600;
   color: var(--ink);
   white-space: nowrap;
-  will-change: transform, opacity;
 }
 
 .dock-engine-badge[data-engine="cloud"] {
@@ -547,7 +545,6 @@ body,
   position: absolute;
   inset: 0;
   overflow: hidden;
-  will-change: transform, opacity;
   transition:
     transform 0.34s cubic-bezier(0.22, 1, 0.36, 1),
     opacity 0.26s cubic-bezier(0.22, 1, 0.36, 1);
@@ -555,7 +552,7 @@ body,
 
 .canvas-stage.is-active {
   opacity: 1;
-  transform: translate3d(0, 0, 0);
+  transform: none;
   pointer-events: auto;
   z-index: 2;
 }
@@ -620,20 +617,18 @@ body,
 
 .editorial-headline {
   margin: 0;
-  font-size: clamp(25px, 3.1vw, 33px);
-  font-weight: 500;
-  font-size-adjust: from-font;
-  line-height: 1.26;
-  letter-spacing: -0.024em;
+  font-size: clamp(24px, 3vw, 31px);
+  font-weight: 400;
+  line-height: 1.32;
+  letter-spacing: -0.008em;
 }
 
 .editorial-subhead {
   margin: 0;
-  font-size: clamp(19.5px, 2.35vw, 24.5px);
-  font-weight: 500;
-  font-size-adjust: from-font;
-  line-height: 1.34;
-  letter-spacing: -0.02em;
+  font-size: clamp(19px, 2.3vw, 24px);
+  font-weight: 400;
+  line-height: 1.38;
+  letter-spacing: -0.005em;
   max-width: 700px;
 }
 
@@ -1263,8 +1258,7 @@ body,
 .transcript-body {
   margin: 0;
   font-size: 15px;
-  font-size-adjust: from-font;
-  line-height: 1.65;
+  line-height: 1.68;
   color: var(--ink);
   white-space: pre-wrap;
 }
@@ -1279,7 +1273,6 @@ body,
   align-items: center;
   gap: 18px;
   transition: border-color 0.18s ease, transform 0.3s var(--ease-spring);
-  will-change: transform;
 }
 
 /* Compositor-only dashed expansion ring on drag-over (transform + opacity only) */
@@ -1415,9 +1408,8 @@ body,
   background: var(--canvas);
   border: 1px solid var(--border-subtle);
   font-family: var(--font-sans);
-  font-size: 13.5px;
-  font-size-adjust: from-font;
-  line-height: 1.65;
+  font-size: 14px;
+  line-height: 1.68;
   white-space: pre-wrap;
   max-height: 360px;
   overflow-y: auto;
@@ -1592,9 +1584,8 @@ body,
 }
 
 .moments-item-text {
-  font-size: 13px;
-  font-size-adjust: from-font;
-  line-height: 1.5;
+  font-size: 13.5px;
+  line-height: 1.55;
   color: var(--ink);
 }
 
@@ -1671,9 +1662,8 @@ body,
 }
 
 .moment-jump-summary {
-  font-size: 13px;
-  font-size-adjust: from-font;
-  line-height: 1.45;
+  font-size: 13.5px;
+  line-height: 1.5;
   color: var(--ink);
   min-width: 0;
 }
@@ -1740,9 +1730,8 @@ body,
   position: relative;
   z-index: 1;
   margin: 0;
-  font-size: 13.5px;
-  font-size-adjust: from-font;
-  line-height: 1.65;
+  font-size: 14px;
+  line-height: 1.68;
   color: var(--ink);
   white-space: pre-wrap;
 }
@@ -2121,9 +2110,8 @@ code {
 }
 
 .hud-interim-text {
-  font-size: 13px;
-  font-size-adjust: from-font;
-  line-height: 1.45;
+  font-size: 13.5px;
+  line-height: 1.5;
   text-align: center;
   max-width: 380px;
   display: -webkit-box;
