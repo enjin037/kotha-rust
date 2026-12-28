@@ -46,7 +46,7 @@ fn wait_for_modifiers_released(timeout: Duration) {
         if !any_held {
             return;
         }
-        thread::sleep(Duration::from_millis(15));
+        thread::sleep(Duration::from_millis(8));
     }
 }
 
@@ -133,13 +133,19 @@ pub fn deliver_transcript(
 
     if auto_paste {
         wait_for_modifiers_released(Duration::from_millis(500));
-        thread::sleep(Duration::from_millis(30));
+        thread::sleep(Duration::from_millis(15));
         send_ctrl_v()?;
 
         if restore_clipboard {
             if let Some(prev) = previous_text {
-                thread::sleep(Duration::from_millis(250));
-                let _ = clipboard.set_text(prev);
+                // Restore the previous clipboard asynchronously so we don't block
+                // HUD dismissal or dictation-completed emission for 250 ms.
+                thread::spawn(move || {
+                    thread::sleep(Duration::from_millis(250));
+                    if let Ok(mut cb) = Clipboard::new() {
+                        let _ = cb.set_text(prev);
+                    }
+                });
             }
         }
     }

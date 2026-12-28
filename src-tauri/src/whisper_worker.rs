@@ -107,10 +107,11 @@ fn find_worker_binary() -> Result<PathBuf, String> {
     ))
 }
 
-fn encode_f32_le_b64(samples: &[f32]) -> String {
-    let mut bytes = Vec::with_capacity(samples.len() * 4);
+fn encode_i16_le_b64(samples: &[f32]) -> String {
+    let mut bytes = Vec::with_capacity(samples.len() * 2);
     for &s in samples {
-        bytes.extend_from_slice(&s.to_le_bytes());
+        let scaled = (s.clamp(-1.0, 1.0) * 32_767.0) as i16;
+        bytes.extend_from_slice(&scaled.to_le_bytes());
     }
     BASE64.encode(&bytes)
 }
@@ -141,11 +142,13 @@ fn build_transcribe_request(
     samples_16k: &[f32],
     inference: &ModelInferenceProfile,
     initial_prompt: Option<&str>,
+    language_override: Option<&str>,
 ) -> serde_json::Value {
+    let language = language_override.or(inference.language);
     serde_json::json!({
         "cmd": "transcribe",
-        "audioB64": encode_f32_le_b64(samples_16k),
-        "language": inference.language,
+        "audioI16B64": encode_i16_le_b64(samples_16k),
+        "language": language,
         "initialPrompt": initial_prompt,
         "noTimestamps": inference.no_timestamps(),
         "normalizeNfc": inference.normalize_nfc,
@@ -393,11 +396,17 @@ impl WhisperWorkerManager {
         model: &ResolvedLocalModel,
         samples_16k: &[f32],
         initial_prompt: Option<&str>,
+        language_override: Option<&str>,
     ) -> Result<(String, String), String> {
         let worker_arc = self.acquire_worker(&model.path)?;
         let mut worker = worker_arc.lock().expect("worker instance mutex poisoned");
 
-        let req = build_transcribe_request(samples_16k, &model.inference, initial_prompt);
+        let req = build_transcribe_request(
+            samples_16k,
+            &model.inference,
+            initial_prompt,
+            language_override,
+        );
 
         if let Err(err) = writeln!(worker.stdin, "{req}").and_then(|_| worker.stdin.flush()) {
             let _ = worker.child.kill();
@@ -536,16 +545,16 @@ mod tests {
     use super::*;
 
     #[test]
-    fn encodes_f32_samples_to_base64_little_endian() {
+    fn encodes_i16_samples_to_base64_little_endian() {
         let samples = [0.0f32, 1.0f32, -1.0f32];
-        let b64 = encode_f32_le_b64(&samples);
+        let b64 = encode_i16_le_b64(&samples);
         let decoded = BASE64.decode(b64).unwrap();
-        assert_eq!(decoded.len(), 12);
-        let restored: Vec<f32> = decoded
-            .chunks_exact(4)
-            .map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]]))
+        assert_eq!(decoded.len(), 6);
+        let restored: Vec<i16> = decoded
+            .chunks_exact(2)
+            .map(|c| i16::from_le_bytes([c[0], c[1]]))
             .collect();
-        assert_eq!(restored, samples);
+        assert_eq!(restored, vec![0, 32_767, -32_767]);
     }
 
     #[test]
@@ -567,11 +576,15 @@ mod tests {
             normalize_nfc: true,
             default_prompt: None,
         };
-        let req = build_transcribe_request(&[0.0f32], &profile, Some("কথা"));
+        let req = build_transcribe_request(&[0.0f32], &profile, Some("কথা"), None);
         assert_eq!(req["cmd"], "transcribe");
+        assert!(req["audioI16B64"].as_str().is_some());
         assert_eq!(req["language"], "bn");
         assert_eq!(req["noTimestamps"], true);
         assert_eq!(req["normalizeNfc"], true);
         assert_eq!(req["initialPrompt"], "কথা");
+
+        let overridden = build_transcribe_request(&[0.0f32], &profile, None, Some("en"));
+        assert_eq!(overridden["language"], "en");
     }
 }

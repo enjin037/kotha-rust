@@ -23,12 +23,64 @@
   unicode-range: U+0964-0965, U+0980-09FF, U+200C-200D, U+25CC;
 }
 
+@font-face {
+  font-family: "Plus Jakarta Sans";
+  src: url("/fonts/PlusJakartaSans-400.woff2") format("woff2");
+  font-weight: 400;
+  font-style: normal;
+  font-display: swap;
+}
+
+@font-face {
+  font-family: "Plus Jakarta Sans";
+  src: url("/fonts/PlusJakartaSans-500.woff2") format("woff2");
+  font-weight: 500;
+  font-style: normal;
+  font-display: swap;
+}
+
+@font-face {
+  font-family: "Plus Jakarta Sans";
+  src: url("/fonts/PlusJakartaSans-600.woff2") format("woff2");
+  font-weight: 600;
+  font-style: normal;
+  font-display: swap;
+}
+
+@font-face {
+  font-family: "Hind Siliguri";
+  src: url("/fonts/HindSiliguri-400.woff2") format("woff2");
+  font-weight: 400;
+  font-style: normal;
+  font-display: swap;
+  unicode-range: U+0964-0965, U+0980-09FF, U+200C-200D, U+25CC;
+}
+
+@font-face {
+  font-family: "Hind Siliguri";
+  src: url("/fonts/HindSiliguri-500.woff2") format("woff2");
+  font-weight: 500;
+  font-style: normal;
+  font-display: swap;
+  unicode-range: U+0964-0965, U+0980-09FF, U+200C-200D, U+25CC;
+}
+
+@font-face {
+  font-family: "Hind Siliguri";
+  src: url("/fonts/HindSiliguri-600.woff2") format("woff2");
+  font-weight: 600;
+  font-style: normal;
+  font-display: swap;
+  unicode-range: U+0964-0965, U+0980-09FF, U+200C-200D, U+25CC;
+}
+
 :root {
   color-scheme: light dark;
 
-  --font-brand-en: "Nevera", "TeknafRegular", system-ui, sans-serif;
-  --font-brand-bn: "AlinurOishee", "Nirmala UI", "Noto Sans Bengali", sans-serif;
-  --font-sans: "TeknafRegular", "AlinurOishee", "Segoe UI Variable Text", "Segoe UI", "Nirmala UI", "Noto Sans Bengali", system-ui, sans-serif;
+  --font-brand-en: "Nevera", "Plus Jakarta Sans", system-ui, sans-serif;
+  --font-brand-bn: "AlinurOishee", "Hind Siliguri", "Nirmala UI", sans-serif;
+  --font-display: "TeknafRegular", "Hind Siliguri", "Plus Jakarta Sans", system-ui, sans-serif;
+  --font-sans: "Plus Jakarta Sans", "Hind Siliguri", "Segoe UI Variable Text", "Segoe UI", "Nirmala UI", system-ui, sans-serif;
   --font-mono: "Geist Mono", "Cascadia Code", Consolas, ui-monospace, SFMono-Regular, monospace;
 
   --ease-spring: cubic-bezier(0.22, 1, 0.36, 1);
@@ -216,10 +268,10 @@ body,
   background: var(--canvas);
   color: var(--ink);
   font-family: var(--font-sans);
-  font-size: 15px;
+  font-size: 0.9375rem;
   font-weight: 400;
-  line-height: 1.58;
-  letter-spacing: 0.006em;
+  line-height: 1.56;
+  letter-spacing: -0.004em;
   font-synthesis-weight: none;
   text-rendering: optimizeLegibility;
 }
@@ -227,6 +279,13 @@ body,
 [lang="bn"] {
   line-height: 1.65;
   letter-spacing: 0;
+  font-size-adjust: from-font;
+}
+
+@supports not (font-size-adjust: from-font) {
+  [lang="bn"] {
+    line-height: 1.68;
+  }
 }
 
 .stage-scroll-inner,
@@ -436,9 +495,10 @@ body,
   color: var(--muted);
   padding: 6px 14px;
   border-radius: 999px;
-  font-family: inherit;
+  font-family: var(--font-display);
   font-size: 13px;
-  font-weight: 500;
+  font-weight: 400;
+  letter-spacing: 0.006em;
   text-align: center;
   cursor: pointer;
   transition: color 0.16s ease, transform 0.28s var(--ease-spring);
@@ -617,10 +677,12 @@ body,
 
 .editorial-headline {
   margin: 0;
+  font-family: var(--font-display);
   font-size: clamp(24px, 3vw, 31px);
   font-weight: 400;
   line-height: 1.32;
   letter-spacing: -0.008em;
+  text-wrap: balance;
 }
 
 .editorial-subhead {

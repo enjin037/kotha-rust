@@ -2,7 +2,7 @@ use base64::engine::general_purpose::STANDARD as BASE64;
 use base64::Engine;
 use futures_util::{SinkExt, StreamExt};
 use serde_json::{json, Value};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use tokio::sync::mpsc::UnboundedReceiver;
 use tokio_tungstenite::tungstenite::client::IntoClientRequest;
 use tokio_tungstenite::tungstenite::http::HeaderValue;
@@ -11,6 +11,13 @@ use tokio_tungstenite::tungstenite::Message;
 pub const DEFAULT_LIVE_MODEL: &str = "gemini-transcribe-live-1";
 const BIDI_WS_URL: &str =
     "wss://generativelanguage.googleapis.com/ws/google.ai.generativelanguage.v1beta.GenerativeService.BidiGenerateContent";
+const WS_CONNECT_TIMEOUT: Duration = Duration::from_millis(2_500);
+const WS_SETUP_TIMEOUT: Duration = Duration::from_millis(2_500);
+/// Maximum total time to wait after `audioStreamEnd: true` before returning the best transcript.
+const POST_STOP_MAX_WAIT: Duration = Duration::from_millis(2_400);
+/// Quiet settle window once finalized `inputTranscription` arrives after `audioStreamEnd: true`
+/// (prevents burning the full timeout if `turnComplete` is not emitted immediately).
+const POST_FINAL_SETTLE_WAIT: Duration = Duration::from_millis(320);
 
 /// Build the initial BidiGenerateContentSetup JSON message for `gemini-transcribe-live-1`.
 pub fn build_setup_message(model: &str, custom_vocabulary: &[String]) -> Value {
@@ -138,7 +145,7 @@ where
     request.headers_mut().insert("x-goog-api-key", key_header);
 
     let (ws_stream, _) = tokio::time::timeout(
-        Duration::from_secs(6),
+        WS_CONNECT_TIMEOUT,
         tokio_tungstenite::connect_async(request),
     )
     .await
@@ -154,7 +161,7 @@ where
         .map_err(|err| format!("Failed to send Live WS setup: {err}"))?;
 
     // 2. Wait for setupComplete before sending audio
-    tokio::time::timeout(Duration::from_secs(5), async {
+    tokio::time::timeout(WS_SETUP_TIMEOUT, async {
         while let Some(frame) = stream.next().await {
             let msg = frame.map_err(|err| format!("Live WS error during setup: {err}"))?;
             let text = match msg {
@@ -177,12 +184,23 @@ where
 
     // 3. Concurrently stream PCM chunks and receive live transcriptions
     let mut transcript = String::new();
-    let mut stream_ended = false;
+    let mut latest_interim = String::new();
+    let mut stream_ended_at: Option<Instant> = None;
+    let mut post_stop_final_received = false;
 
     loop {
-        if stream_ended {
-            // Drain final server messages up to 4 seconds after audioStreamEnd
-            match tokio::time::timeout(Duration::from_secs(4), stream.next()).await {
+        if let Some(ended_at) = stream_ended_at {
+            let remaining_cap = POST_STOP_MAX_WAIT.saturating_sub(ended_at.elapsed());
+            if remaining_cap.is_zero() {
+                break;
+            }
+            let frame_wait = if post_stop_final_received {
+                remaining_cap.min(POST_FINAL_SETTLE_WAIT)
+            } else {
+                remaining_cap
+            };
+
+            match tokio::time::timeout(frame_wait, stream.next()).await {
                 Ok(Some(Ok(msg))) => {
                     let text = match msg {
                         Message::Text(t) => t.to_string(),
@@ -192,10 +210,13 @@ where
                     };
                     if let Ok(parsed) = parse_server_message(&text) {
                         if let Some(interim) = parsed.interim_text {
+                            latest_interim = interim.clone();
                             on_interim(interim);
                         }
                         if let Some(final_t) = parsed.final_text {
-                            transcript = final_t;
+                            transcript = final_t.clone();
+                            post_stop_final_received = true;
+                            on_interim(final_t);
                         }
                         if parsed.turn_done || parsed.go_away {
                             break;
@@ -203,6 +224,9 @@ where
                     }
                 }
                 Ok(Some(Err(err))) => {
+                    if !transcript.trim().is_empty() || !latest_interim.trim().is_empty() {
+                        break;
+                    }
                     return Err(format!("Live WS receive error after stop: {err}"));
                 }
                 Ok(None) | Err(_) => break,
@@ -223,7 +247,7 @@ where
                             sink.send(Message::Text(end_msg.to_string().into()))
                                 .await
                                 .map_err(|err| format!("Failed sending audioStreamEnd: {err}"))?;
-                            stream_ended = true;
+                            stream_ended_at = Some(Instant::now());
                         }
                     }
                 }
@@ -243,6 +267,7 @@ where
                                     return Err("Live WS closed early (goAway).".to_string());
                                 }
                                 if let Some(interim) = parsed.interim_text {
+                                    latest_interim = interim.clone();
                                     on_interim(interim);
                                 }
                                 if let Some(final_t) = parsed.final_text {
@@ -265,7 +290,12 @@ where
     }
 
     let _ = sink.close().await;
-    Ok(transcript.trim().to_string())
+    let resolved = if !transcript.trim().is_empty() {
+        transcript
+    } else {
+        latest_interim
+    };
+    Ok(resolved.trim().to_string())
 }
 
 #[cfg(test)]

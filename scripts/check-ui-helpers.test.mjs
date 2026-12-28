@@ -1,5 +1,8 @@
 import test from "node:test";
 import assert from "node:assert/strict";
+import fs from "node:fs";
+import path from "node:path";
+import { fileURLToPath } from "node:url";
 import {
   STAGE_QUOTES,
   findMatchingTurnIndex,
@@ -239,4 +242,23 @@ test("formatDurationSec formats seconds into hh:mm:ss", () => {
   assert.equal(formatDurationSec(0), "00:00:00");
   assert.equal(formatDurationSec(65.2), "00:01:05");
   assert.equal(formatDurationSec(6130), "01:42:10");
+});
+
+test("App.css preserves logo, hero headline, and dock stage fonts while using modern readable body fonts", () => {
+  const dir = path.dirname(fileURLToPath(import.meta.url));
+  const css = fs.readFileSync(path.join(dir, "..", "src", "App.css"), "utf8");
+
+  assert.match(css, /--font-brand-en:\s*"Nevera"/);
+  assert.match(css, /--font-brand-bn:\s*"AlinurOishee"/);
+  assert.match(css, /--font-display:\s*"TeknafRegular"/);
+  assert.match(css, /--font-sans:\s*"Plus Jakarta Sans",\s*"Hind Siliguri"/);
+
+  const fontSansLine = css.match(/--font-sans:[^;]+;/)?.[0] ?? "";
+  assert.equal(fontSansLine.includes("TeknafRegular"), false);
+  assert.equal(fontSansLine.includes("AlinurOishee"), false);
+
+  assert.match(css, /\.dock-pill\s*\{[^}]*font-family:\s*var\(--font-display\)/s);
+  assert.match(css, /\.editorial-headline\s*\{[^}]*font-family:\s*var\(--font-display\)/s);
+  assert.match(css, /\.dock-brand-en\s*\{[^}]*font-family:\s*var\(--font-brand-en\)/s);
+  assert.match(css, /\.dock-brand-bn\s*\{[^}]*font-family:\s*var\(--font-brand-bn\)/s);
 });
