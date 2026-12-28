@@ -10,6 +10,7 @@ import type {
   GpuBackend,
   ModelCatalogEntry,
   ModelDownloadProgress,
+  OutputStyle,
   TranscriptionMode,
   UpdateCheckResult,
   UpdateDownloadProgress,
@@ -28,6 +29,51 @@ const ENGINE_OPTIONS: Array<{ value: TranscriptionMode; label: string; hint: str
 const GPU_BACKEND_OPTIONS: Array<{ value: GpuBackend; label: string; hint: string }> = [
   { value: "vulkan", label: "vulkan", hint: "vulkan gpu backend (amd / intel / nvidia)" },
   { value: "cuda", label: "cuda (nvidia)", hint: "nvidia cuda backend" },
+];
+
+const OUTPUT_STYLE_OPTIONS: Array<{ value: OutputStyle; label: string; hint: string }> = [
+  {
+    value: "mixedScript",
+    label: "mixed script",
+    hint: "বাংলা words in bangla script with english words in latin script",
+  },
+  {
+    value: "cleanBangla",
+    label: "clean bangla",
+    hint: "pure native বাংলা script output",
+  },
+  {
+    value: "romanized",
+    label: "romanized",
+    hint: "phonetic latin-script bengali alongside english words",
+  },
+];
+
+const BD_VOCAB_PACKS: Array<{ id: string; label: string; count: number; hint: string }> = [
+  {
+    id: "tech_dev",
+    label: "tech / dev",
+    count: 20,
+    hint: "react, typescript, tauri, rust, github, docker, কোড, সার্ভার",
+  },
+  {
+    id: "freelancing_upwork",
+    label: "freelancing / upwork",
+    count: 16,
+    hint: "upwork, fiverr, payoneer, bkash, nagad, milestone, ক্লায়েন্ট, পেমেন্ট",
+  },
+  {
+    id: "dhaka_uni_slang",
+    label: "dhaka uni slang",
+    count: 16,
+    hint: "ভাই, বস, মামা, প্যারা, জোস, আড্ডা, টিএসসি, ঢাবি, বুয়েট",
+  },
+  {
+    id: "bd_proper_nouns",
+    label: "bd proper nouns",
+    count: 20,
+    hint: "ঢাকা, চট্টগ্রাম, গুলশান, ধানমন্ডি, বিকাশ, নগদ, গ্রামীণফোন, পাঠাও",
+  },
 ];
 
 interface SettingsViewProps {
@@ -159,6 +205,14 @@ export function SettingsView({
     setEditingVocab(false);
   }
 
+  async function handleToggleVocabPack(packId: string) {
+    const active = settings.activeVocabPacks.includes(packId);
+    const activeVocabPacks = active
+      ? settings.activeVocabPacks.filter((id) => id !== packId)
+      : [...settings.activeVocabPacks, packId];
+    await patchSettings({ activeVocabPacks });
+  }
+
   async function triggerDownload(modelId: string) {
     setError(null);
     setFeedback(null);
@@ -288,6 +342,72 @@ export function SettingsView({
           </div>
         </div>
 
+        {/* Row 0b: Output Style */}
+        <div className="editorial-row">
+          <div className="editorial-row-main">
+            <div>
+              <div className="editorial-row-title">output style</div>
+              <div className="editorial-row-desc">
+                choose script formatting for live dictation — synced live with the system tray menu.
+              </div>
+            </div>
+            <div className="editorial-row-actions" role="radiogroup" aria-label="output style">
+              {OUTPUT_STYLE_OPTIONS.map((opt) => {
+                const isActive = settings.outputStyle === opt.value;
+                return (
+                  <button
+                    key={opt.value}
+                    type="button"
+                    role="radio"
+                    aria-checked={isActive}
+                    className={`tactile-chip chip-sm ${isActive ? "is-active" : ""}`}
+                    onClick={() => patchSettings({ outputStyle: opt.value })}
+                    disabled={saving}
+                    title={opt.hint}
+                  >
+                    {opt.label}
+                  </button>
+                );
+              })}
+            </div>
+          </div>
+        </div>
+
+        {/* Row 0c: Context & Power */}
+        <div className="editorial-row">
+          <div className="editorial-row-main">
+            <div>
+              <div className="editorial-row-title">context &amp; power</div>
+              <div className="editorial-row-desc">
+                cursor mode adapts tone for chat, documents, and filler-stripped email; battery
+                saver favors cloud or lighter local models when unplugged.
+              </div>
+            </div>
+            <div className="editorial-row-actions">
+              <button
+                type="button"
+                className={`tactile-chip chip-sm ${settings.cursorModeEnabled ? "is-active" : ""}`}
+                onClick={() =>
+                  patchSettings({ cursorModeEnabled: !settings.cursorModeEnabled })
+                }
+                disabled={saving}
+                title="detects active windows app at dictation start to tailor chat, document, or email output"
+              >
+                cursor mode · {settings.cursorModeEnabled ? "on" : "off"}
+              </button>
+              <button
+                type="button"
+                className={`tactile-chip chip-sm ${settings.batterySaver ? "is-active" : ""}`}
+                onClick={() => patchSettings({ batterySaver: !settings.batterySaver })}
+                disabled={saving}
+                title="on laptop battery, prefers cloud or lighter local whisper profiles without changing saved settings"
+              >
+                battery saver · {settings.batterySaver ? "on" : "off"}
+              </button>
+            </div>
+          </div>
+        </div>
+
         {/* Row 1: Gemini API Key */}
         <div className="editorial-row">
           <div className="editorial-row-main">
@@ -395,6 +515,33 @@ export function SettingsView({
               >
                 {editingVocab ? "cancel" : "edit"}
               </button>
+            </div>
+          </div>
+
+          <div className="editorial-subrow">
+            <div className="editorial-subrow-copy">
+              <span className="mono-caption">
+                bd vocabulary packs · merged at runtime without editing your personal list
+              </span>
+            </div>
+            <div className="editorial-row-actions">
+              {BD_VOCAB_PACKS.map((pack) => {
+                const isActive = settings.activeVocabPacks.includes(pack.id);
+                return (
+                  <button
+                    key={pack.id}
+                    type="button"
+                    aria-pressed={isActive}
+                    className={`tactile-chip chip-sm ${isActive ? "is-active" : ""}`}
+                    onClick={() => handleToggleVocabPack(pack.id)}
+                    disabled={saving}
+                    title={pack.hint}
+                  >
+                    <span>{pack.label}</span>
+                    <span className="mono-caption">· {pack.count}</span>
+                  </button>
+                );
+              })}
             </div>
           </div>
 

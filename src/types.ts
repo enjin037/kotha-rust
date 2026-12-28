@@ -15,6 +15,9 @@ export interface AppSettings {
   gpuBackend: GpuBackend;
   workerIdleUnloadSecs: number;
   outputStyle: OutputStyle;
+  cursorModeEnabled: boolean;
+  activeVocabPacks: string[];
+  batterySaver: boolean;
   phoneticKeyboardEnabled: boolean;
   meetingCloud: boolean;
   meetingDiarize: boolean;

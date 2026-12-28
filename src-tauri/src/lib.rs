@@ -2,6 +2,7 @@ mod audio;
 mod audio_decode;
 mod diarization;
 mod dictation;
+mod dictation_policy;
 mod gemini_live;
 mod gemini_unary;
 mod llama_worker;

@@ -1089,6 +1089,11 @@ body,
   border-color: transparent;
 }
 
+.tactile-chip.is-active .mono-caption {
+  color: inherit;
+  opacity: 0.72;
+}
+
 .tactile-chip.chip-sm {
   padding: 5px 11px;
   font-size: 12px;

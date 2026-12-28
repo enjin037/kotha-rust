@@ -66,6 +66,12 @@ pub struct AppSettings {
     #[serde(default)]
     pub output_style: OutputStyle,
     #[serde(default)]
+    pub cursor_mode_enabled: bool,
+    #[serde(default)]
+    pub active_vocab_packs: Vec<String>,
+    #[serde(default)]
+    pub battery_saver: bool,
+    #[serde(default)]
     pub phonetic_keyboard_enabled: bool,
     #[serde(default)]
     pub meeting_cloud: bool,
@@ -105,6 +111,9 @@ impl Default for AppSettings {
             gpu_backend: GpuBackend::Vulkan,
             worker_idle_unload_secs: default_idle_unload_secs(),
             output_style: OutputStyle::MixedScript,
+            cursor_mode_enabled: false,
+            active_vocab_packs: Vec::new(),
+            battery_saver: false,
             phonetic_keyboard_enabled: false,
             meeting_cloud: false,
             meeting_diarize: true,
@@ -122,6 +131,16 @@ impl AppSettings {
             .map(|term| term.trim().to_string())
             .filter(|term| !term.is_empty())
             .collect();
+        let mut deduped_packs: Vec<String> = Vec::new();
+        for raw_pack in self.active_vocab_packs {
+            let normalized = raw_pack.trim().to_ascii_lowercase();
+            if crate::dictation_policy::is_known_vocab_pack(&normalized)
+                && !deduped_packs.iter().any(|p| p == &normalized)
+            {
+                deduped_packs.push(normalized);
+            }
+        }
+        self.active_vocab_packs = deduped_packs;
         if self.hotkey.trim().is_empty() {
             self.hotkey = default_hotkey();
         }
@@ -200,6 +219,14 @@ mod tests {
             gpu_backend: GpuBackend::Cuda,
             worker_idle_unload_secs: 300,
             output_style: OutputStyle::CleanBangla,
+            cursor_mode_enabled: true,
+            active_vocab_packs: vec![
+                "tech_dev".to_string(),
+                "  TECH_DEV ".to_string(),
+                "invalid_pack".to_string(),
+                "bd_proper_nouns".to_string(),
+            ],
+            battery_saver: true,
             phonetic_keyboard_enabled: true,
             meeting_cloud: true,
             meeting_diarize: false,
@@ -214,6 +241,9 @@ mod tests {
         assert_eq!(saved.local_model_id, "large-v3-q5_0");
         assert_eq!(saved.gpu_backend, GpuBackend::Cuda);
         assert_eq!(saved.output_style, OutputStyle::CleanBangla);
+        assert!(saved.cursor_mode_enabled);
+        assert_eq!(saved.active_vocab_packs, vec!["tech_dev", "bd_proper_nouns"]);
+        assert!(saved.battery_saver);
         assert!(saved.phonetic_keyboard_enabled);
         assert!(saved.meeting_cloud);
         assert!(!saved.meeting_diarize);
@@ -282,6 +312,9 @@ mod tests {
 
         let loaded = load_settings(&dir).expect("v0.4.2 settings.json should deserialize cleanly");
         assert_eq!(loaded.output_style, OutputStyle::MixedScript);
+        assert!(!loaded.cursor_mode_enabled);
+        assert!(loaded.active_vocab_packs.is_empty());
+        assert!(!loaded.battery_saver);
         assert!(!loaded.phonetic_keyboard_enabled);
         assert!(!loaded.meeting_cloud);
         assert!(loaded.meeting_diarize);

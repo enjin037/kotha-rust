@@ -1,4 +1,7 @@
 use crate::audio::{encode_wav_pcm16_mono, AudioRecorder, TARGET_SAMPLE_RATE};
+use crate::dictation_policy::{
+    self, ActiveWindowInfo, DictationPlan, PowerStatus,
+};
 use crate::gemini_live::{self, DEFAULT_LIVE_MODEL};
 use crate::gemini_unary::{self, DEFAULT_UNARY_MODEL};
 use crate::llama_worker::LlamaWorkerManager;
@@ -102,6 +105,7 @@ struct ActiveSession {
     pcm_tx: Option<UnboundedSender<Vec<u8>>>,
     live_task: Option<tauri::async_runtime::JoinHandle<Result<String, String>>>,
     settings: AppSettings,
+    plan: DictationPlan,
     api_key: Option<String>,
     local_model: Option<ResolvedLocalModel>,
 }
@@ -274,8 +278,6 @@ fn start_dictation(app: &AppHandle) -> DictationStatus {
         }
     };
 
-    let local_model_res =
-        resolve_local_model(app, &app_settings.local_model_id, app_settings.gpu_backend);
     let api_key = match secrets::get_gemini_api_key() {
         Ok(k) => k,
         Err(err) => {
@@ -283,6 +285,58 @@ fn start_dictation(app: &AppHandle) -> DictationStatus {
             None
         }
     };
+
+    let window_info = if app_settings.cursor_mode_enabled {
+        dictation_policy::detect_foreground_window()
+    } else {
+        ActiveWindowInfo::default()
+    };
+    let power_status = if app_settings.battery_saver {
+        dictation_policy::detect_power_status()
+    } else {
+        PowerStatus::default()
+    };
+    let installed_model_ids: Vec<String> = app
+        .path()
+        .app_data_dir()
+        .map(|data_dir| {
+            models::list_models(&data_dir, app_settings.gpu_backend)
+                .into_iter()
+                .filter(|m| m.installed)
+                .map(|m| m.id)
+                .collect()
+        })
+        .unwrap_or_default();
+
+    let plan = dictation_policy::resolve_dictation_plan(
+        &app_settings,
+        api_key.is_some(),
+        &installed_model_ids,
+        &window_info,
+        power_status,
+    );
+
+    if app_settings.cursor_mode_enabled {
+        if let Some(ref proc_name) = window_info.process_name {
+            eprintln!(
+                "[Kotha Dictation] cursor mode: foreground '{}' -> {:?}",
+                proc_name, plan.cursor_category
+            );
+        }
+    }
+    if plan.battery_saver_active && plan.effective_model_id != app_settings.local_model_id {
+        let pct = power_status
+            .battery_percent
+            .map(|p| format!("{p}%"))
+            .unwrap_or_else(|| "unknown%".to_string());
+        eprintln!(
+            "[Kotha Dictation] battery saver ({pct}): routing local model '{}' -> '{}'",
+            app_settings.local_model_id, plan.effective_model_id
+        );
+    }
+
+    let local_model_res =
+        resolve_local_model(app, &plan.effective_model_id, app_settings.gpu_backend);
 
     match app_settings.mode {
         TranscriptionMode::Cloud if api_key.is_none() => {
@@ -313,7 +367,7 @@ fn start_dictation(app: &AppHandle) -> DictationStatus {
 
     let local_model = local_model_res.ok();
 
-    let use_cloud = app_settings.mode != TranscriptionMode::Local && api_key.is_some();
+    let use_cloud = plan.prefer_cloud;
 
     if !use_cloud {
         if let Some(ref model) = local_model {
@@ -327,7 +381,7 @@ fn start_dictation(app: &AppHandle) -> DictationStatus {
         let key = api_key.clone().expect("checked above");
         let task = tauri::async_runtime::spawn(gemini_live::run_live_session(
             key,
-            app_settings.custom_vocabulary.clone(),
+            plan.merged_vocabulary.clone(),
             rx,
             move |interim_text| {
                 let _ = app_for_interim.emit(
@@ -365,6 +419,7 @@ fn start_dictation(app: &AppHandle) -> DictationStatus {
         pcm_tx,
         live_task,
         settings: app_settings,
+        plan,
         api_key,
         local_model,
     };
@@ -469,7 +524,8 @@ fn stop_dictation(app: &AppHandle) -> DictationStatus {
                 match gemini_unary::transcribe_wav_unary(
                     api_key,
                     &wav_bytes,
-                    &session.settings.custom_vocabulary,
+                    &session.plan.merged_vocabulary,
+                    session.plan.output_style,
                 )
                 .await
                 {
@@ -510,7 +566,7 @@ fn stop_dictation(app: &AppHandle) -> DictationStatus {
                         llama_mgr.unload();
                         let audio_for_local = trimmed_audio.clone();
                         let prompt =
-                            local_model.build_initial_prompt(&session.settings.custom_vocabulary);
+                            local_model.build_initial_prompt(&session.plan.merged_vocabulary);
 
                         let local_res = tauri::async_runtime::spawn_blocking(move || {
                             whisper_mgr.transcribe(
@@ -551,7 +607,9 @@ fn stop_dictation(app: &AppHandle) -> DictationStatus {
                                         model_path,
                                         mmproj_path,
                                         &wav_bytes,
-                                        &session.settings.custom_vocabulary,
+                                        &session.plan.merged_vocabulary,
+                                        session.plan.output_style,
+                                        session.plan.cursor_category,
                                         local_model.inference.normalize_nfc,
                                     )
                                     .await
@@ -577,7 +635,29 @@ fn stop_dictation(app: &AppHandle) -> DictationStatus {
             }
         }
 
-        // 6. Deliver transcript or report errors
+        // 6. Apply Cloud Output Style / Cursor Mode formatting & deterministic filler stripping
+        if !final_text.is_empty() {
+            if engine_kind == EngineKind::Cloud && session.plan.needs_cloud_formatting() {
+                if let Some(api_key) = &session.api_key {
+                    final_text = gemini_unary::format_transcript_with_gemini(
+                        api_key,
+                        &final_text,
+                        session.plan.output_style,
+                        session.plan.cursor_category,
+                    )
+                    .await;
+                }
+            }
+
+            if session.plan.strip_fillers {
+                let cleaned = dictation_policy::strip_filler_words(&final_text);
+                if !cleaned.is_empty() {
+                    final_text = cleaned;
+                }
+            }
+        }
+
+        // 7. Deliver transcript or report errors
         if !final_text.is_empty() {
             let latency_ms = stop_started.elapsed().as_millis() as u64;
             let text_to_paste = final_text.clone();

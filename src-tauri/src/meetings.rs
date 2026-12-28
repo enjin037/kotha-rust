@@ -1,5 +1,6 @@
 use crate::audio_decode;
 use crate::diarization;
+use crate::dictation_policy;
 use crate::gemini_unary::{extract_interaction_text, DEFAULT_UNARY_MODEL};
 use crate::models;
 use crate::secrets;
@@ -646,6 +647,10 @@ pub async fn run_meeting_job(
         .app_data_dir()
         .map_err(|err| format!("Failed resolving data dir: {err}"))?;
     let app_settings = settings::load_settings(&config_dir)?;
+    let merged_vocabulary = dictation_policy::merge_vocabulary(
+        &app_settings.custom_vocabulary,
+        &app_settings.active_vocab_packs,
+    );
 
     if let Some(dir) = app_settings.meeting_output_dir.as_deref() {
         fs::create_dir_all(dir)
@@ -661,7 +666,7 @@ pub async fn run_meeting_job(
             &app,
             &audio_path,
             &api_key,
-            &app_settings.custom_vocabulary,
+            &merged_vocabulary,
             req.diarize,
         )
         .await?;
@@ -708,7 +713,7 @@ pub async fn run_meeting_job(
         app.state::<LlamaWorkerManager>().unload();
         let worker_mgr = app.state::<WhisperWorkerManager>().inner().clone();
         let samples_for_whisper = samples_16k.clone();
-        let prompt = local_model.build_initial_prompt(&app_settings.custom_vocabulary);
+        let prompt = local_model.build_initial_prompt(&merged_vocabulary);
         let app_for_progress = app.clone();
         let (mut segments, device) = tauri::async_runtime::spawn_blocking(move || {
             worker_mgr.transcribe_meeting_segments(

@@ -1,4 +1,5 @@
-use crate::settings::GpuBackend;
+use crate::dictation_policy::CursorAppCategory;
+use crate::settings::{GpuBackend, OutputStyle};
 use crate::whisper_worker::WorkerStatusInfo;
 use base64::engine::general_purpose::STANDARD as BASE64;
 use base64::Engine;
@@ -363,10 +364,40 @@ fn allocate_ephemeral_port() -> Result<u16, String> {
     Ok(port)
 }
 
-fn build_gemma4_audio_payload(wav_bytes: &[u8], custom_vocabulary: &[String]) -> serde_json::Value {
-    let mut instruction = String::from(
-        "Transcribe the spoken audio verbatim. Preserve Bangladeshi Bengali in native বাংলা script and English words in Latin script (Mixed-Script Output). Restore natural punctuation. Output ONLY the transcript with no explanation or translation.",
+pub fn build_gemma4_audio_prompt(
+    custom_vocabulary: &[String],
+    output_style: OutputStyle,
+    cursor_category: CursorAppCategory,
+) -> String {
+    let style_directive = match output_style {
+        OutputStyle::MixedScript => {
+            "Transcribe the spoken audio verbatim. Preserve Bangladeshi Bengali in native বাংলা script and English words in Latin script (Mixed-Script Output)."
+        }
+        OutputStyle::CleanBangla => {
+            "Transcribe the spoken audio cleanly in pure native Bangladeshi বাংলা script."
+        }
+        OutputStyle::Romanized => {
+            "Transcribe the spoken audio by writing Bangladeshi Bengali phonetically in natural Latin-script romanized Bengali alongside English words."
+        }
+    };
+
+    let tone_directive = match cursor_category {
+        CursorAppCategory::Chat => {
+            " Keep the phrasing casual and concise for instant chat."
+        }
+        CursorAppCategory::Document => {
+            " Format with clean, structured sentences and proper punctuation for a document."
+        }
+        CursorAppCategory::Email => {
+            " Write cleanly for an email and remove spoken filler words (um, uh, erm, basically, মানে)."
+        }
+        CursorAppCategory::General => " Restore natural punctuation.",
+    };
+
+    let mut instruction = format!(
+        "{style_directive}{tone_directive} Output ONLY the transcript with no explanation or translation."
     );
+
     let vocab = custom_vocabulary
         .iter()
         .map(|s| s.trim())
@@ -376,6 +407,17 @@ fn build_gemma4_audio_payload(wav_bytes: &[u8], custom_vocabulary: &[String]) ->
     if !vocab.is_empty() {
         instruction.push_str(&format!(" Prefer these spellings when heard: {vocab}."));
     }
+
+    instruction
+}
+
+fn build_gemma4_audio_payload(
+    wav_bytes: &[u8],
+    custom_vocabulary: &[String],
+    output_style: OutputStyle,
+    cursor_category: CursorAppCategory,
+) -> serde_json::Value {
+    let instruction = build_gemma4_audio_prompt(custom_vocabulary, output_style, cursor_category);
 
     // Gemma 4 model card requires text instructions BEFORE the input_audio block.
     serde_json::json!({
@@ -767,6 +809,7 @@ impl LlamaWorkerManager {
         Ok(text)
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub async fn transcribe_gemma4_audio(
         &self,
         data_dir: &Path,
@@ -775,6 +818,8 @@ impl LlamaWorkerManager {
         mmproj_path: &Path,
         wav_bytes: &[u8],
         custom_vocabulary: &[String],
+        output_style: OutputStyle,
+        cursor_category: CursorAppCategory,
         normalize_nfc: bool,
     ) -> Result<(String, String), String> {
         let (port, device) = self
@@ -788,7 +833,8 @@ impl LlamaWorkerManager {
             )
             .await?;
 
-        let payload = build_gemma4_audio_payload(wav_bytes, custom_vocabulary);
+        let payload =
+            build_gemma4_audio_payload(wav_bytes, custom_vocabulary, output_style, cursor_category);
         let raw = self.post_completion(port, &payload).await?;
         Ok((
             clean_llm_output(&raw, normalize_nfc),
@@ -855,7 +901,12 @@ Available devices:
 
     #[test]
     fn gemma4_audio_payload_places_text_before_audio_and_disables_thinking() {
-        let payload = build_gemma4_audio_payload(b"RIFFdemo", &["kotha".to_string()]);
+        let payload = build_gemma4_audio_payload(
+            b"RIFFdemo",
+            &["kotha".to_string()],
+            OutputStyle::MixedScript,
+            CursorAppCategory::General,
+        );
         assert_eq!(payload["temperature"], 0.0);
         assert_eq!(payload["chat_template_kwargs"]["enable_thinking"], false);
         let content = payload["messages"][0]["content"].as_array().unwrap();
@@ -864,6 +915,35 @@ Available devices:
         assert!(content[0]["text"].as_str().unwrap().contains("kotha"));
         assert_eq!(content[1]["type"], "input_audio");
         assert_eq!(content[1]["input_audio"]["format"], "wav");
+    }
+
+    #[test]
+    fn gemma4_audio_prompt_adapts_output_style_and_cursor_category() {
+        let clean_doc = build_gemma4_audio_prompt(
+            &["ঢাকা".to_string()],
+            OutputStyle::CleanBangla,
+            CursorAppCategory::Document,
+        );
+        assert!(clean_doc.contains("pure native Bangladeshi বাংলা"));
+        assert!(clean_doc.contains("structured sentences"));
+        assert!(clean_doc.contains("ঢাকা"));
+
+        let rom_chat = build_gemma4_audio_prompt(
+            &[],
+            OutputStyle::Romanized,
+            CursorAppCategory::Chat,
+        );
+        assert!(rom_chat.contains("romanized Bengali"));
+        assert!(rom_chat.contains("casual and concise"));
+
+        let mixed_email = build_gemma4_audio_prompt(
+            &[],
+            OutputStyle::MixedScript,
+            CursorAppCategory::Email,
+        );
+        assert!(mixed_email.contains("Mixed-Script Output"));
+        assert!(mixed_email.contains("email"));
+        assert!(mixed_email.contains("মানে"));
     }
 
     #[test]
