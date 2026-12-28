@@ -17,12 +17,13 @@ import type {
   DictationStatus,
   ModelCatalogEntry,
   ModelDownloadProgress,
-  TranscriptionMode,
   WorkerStatusInfo,
 } from "./types";
 
 type SectionId = "dictation" | "meetings" | "settings";
 type ThemeChoice = "light" | "dark";
+
+const SECTION_ORDER: SectionId[] = ["dictation", "meetings", "settings"];
 
 const DEFAULT_SETTINGS: AppSettings = {
   mode: "auto",
@@ -63,6 +64,7 @@ export default function App() {
   const dictationRef = useRef<HTMLDivElement | null>(null);
   const meetingsRef = useRef<HTMLDivElement | null>(null);
   const settingsRef = useRef<HTMLDivElement | null>(null);
+  const programmaticScrollTimer = useRef<number | null>(null);
 
   useEffect(() => {
     document.documentElement.setAttribute("data-theme", theme);
@@ -81,16 +83,18 @@ export default function App() {
 
     const observer = new IntersectionObserver(
       (observed) => {
-        const visible = observed
+        if (programmaticScrollTimer.current !== null) return;
+        const best = observed
           .filter((entry) => entry.isIntersecting)
-          .sort((a, b) => b.intersectionRatio - a.intersectionRatio);
-        const top = visible[0]?.target.getAttribute("data-section") as SectionId | null;
-        if (top) setActiveSection(top);
+          .sort((a, b) => b.intersectionRatio - a.intersectionRatio)[0];
+        if (best && best.intersectionRatio >= 0.45) {
+          const next = best.target.getAttribute("data-section") as SectionId | null;
+          if (next) setActiveSection(next);
+        }
       },
       {
         root,
-        rootMargin: "-18% 0px -55% 0px",
-        threshold: [0.1, 0.35, 0.6],
+        threshold: [0.45, 0.65, 0.85],
       },
     );
 
@@ -166,13 +170,33 @@ export default function App() {
 
   function scrollToSection(section: SectionId) {
     setActiveSection(section);
+    if (programmaticScrollTimer.current !== null) {
+      window.clearTimeout(programmaticScrollTimer.current);
+    }
+    programmaticScrollTimer.current = window.setTimeout(() => {
+      programmaticScrollTimer.current = null;
+    }, 620);
+
     const target =
       section === "dictation"
         ? dictationRef.current
         : section === "meetings"
           ? meetingsRef.current
           : settingsRef.current;
-    target?.scrollIntoView({ behavior: "smooth", block: "start" });
+
+    if (target && scrollRef.current) {
+      scrollRef.current.scrollTo({
+        top: target.offsetTop,
+        behavior: "smooth",
+      });
+    }
+  }
+
+  function stageStateClass(id: SectionId): string {
+    const activeIdx = SECTION_ORDER.indexOf(activeSection);
+    const idx = SECTION_ORDER.indexOf(id);
+    if (idx === activeIdx) return "is-active";
+    return idx < activeIdx ? "is-above" : "is-below";
   }
 
   async function handleToggleDictation() {
@@ -184,10 +208,6 @@ export default function App() {
   async function handleSaveSettings(next: AppSettings) {
     const saved = await invoke<AppSettings>("save_settings", { newSettings: next });
     setSettings(saved);
-  }
-
-  async function handleQuickModeChange(nextMode: TranscriptionMode) {
-    await handleSaveSettings({ ...settings, mode: nextMode });
   }
 
   async function handleSaveApiKey(apiKey: string) {
@@ -264,7 +284,7 @@ export default function App() {
           </span>
         </div>
 
-        <nav className="dock-center" aria-label="Sections">
+        <nav className="dock-center" aria-label="Stages">
           <div className="dock-pill-group">
             <button
               type="button"
@@ -332,57 +352,80 @@ export default function App() {
       </header>
 
       <main className="editorial-canvas" ref={scrollRef}>
-        <div className="canvas-inner">
-          {bootError && (
-            <InfoBar
-              severity="error"
-              message={`Tauri backend unavailable: ${bootError}`}
-              onDismiss={() => setBootError(null)}
-            />
-          )}
-
-          <div ref={dictationRef} data-section="dictation" className="canvas-section">
-            <DictationView
-              status={status}
-              audioLevel={audioLevel}
-              hotkey={settings.hotkey}
-              mode={settings.mode}
-              hasApiKey={hasApiKey}
-              interimText={interimText}
-              lastResult={lastResult}
-              error={dictationError}
-              onDismissError={() => setDictationError(null)}
-              onToggle={handleToggleDictation}
-              onModeChange={handleQuickModeChange}
-              onGoToSettings={() => scrollToSection("settings")}
-            />
+        <section
+          ref={dictationRef}
+          data-section="dictation"
+          className={`canvas-stage ${stageStateClass("dictation")}`}
+        >
+          <div className="stage-scroll-inner stage-centered">
+            <div className="stage-container">
+              {bootError && (
+                <InfoBar
+                  severity="error"
+                  message={`Tauri backend unavailable: ${bootError}`}
+                  onDismiss={() => setBootError(null)}
+                />
+              )}
+              <DictationView
+                status={status}
+                audioLevel={audioLevel}
+                hotkey={settings.hotkey}
+                mode={settings.mode}
+                hasApiKey={hasApiKey}
+                interimText={interimText}
+                lastResult={lastResult}
+                error={dictationError}
+                onDismissError={() => setDictationError(null)}
+                onToggle={handleToggleDictation}
+                onGoToSettings={() => scrollToSection("settings")}
+              />
+            </div>
           </div>
+        </section>
 
-          <div ref={meetingsRef} data-section="meetings" className="canvas-section">
-            <MeetingsView hasApiKey={hasApiKey} onGoToSettings={() => scrollToSection("settings")} />
+        <section
+          ref={meetingsRef}
+          data-section="meetings"
+          className={`canvas-stage ${stageStateClass("meetings")}`}
+        >
+          <div className="stage-scroll-inner stage-centered">
+            <div className="stage-container">
+              <MeetingsView
+                hasApiKey={hasApiKey}
+                onGoToSettings={() => scrollToSection("settings")}
+              />
+            </div>
           </div>
+        </section>
 
-          <div ref={settingsRef} data-section="settings" className="canvas-section">
-            <SettingsView
-              settings={settings}
-              hasApiKey={hasApiKey}
-              models={models}
-              downloadProgress={downloadProgress}
-              workerStatus={workerStatus}
-              onSaveSettings={handleSaveSettings}
-              onSaveApiKey={handleSaveApiKey}
-              onClearApiKey={handleClearApiKey}
-              onDownloadModel={handleDownloadModel}
-              onDeleteModel={handleDeleteModel}
-              onUnloadWorker={handleUnloadWorker}
-            />
+        <section
+          ref={settingsRef}
+          data-section="settings"
+          className={`canvas-stage ${stageStateClass("settings")}`}
+        >
+          <div className="stage-scroll-inner">
+            <div className="stage-container stage-settings-container">
+              <SettingsView
+                settings={settings}
+                hasApiKey={hasApiKey}
+                models={models}
+                downloadProgress={downloadProgress}
+                workerStatus={workerStatus}
+                onSaveSettings={handleSaveSettings}
+                onSaveApiKey={handleSaveApiKey}
+                onClearApiKey={handleClearApiKey}
+                onDownloadModel={handleDownloadModel}
+                onDeleteModel={handleDeleteModel}
+                onUnloadWorker={handleUnloadWorker}
+              />
+
+              <footer className="editorial-footer">
+                <span className="mono-caption">kotha v0.3.0 · কথা</span>
+                <span className="mono-caption">pure rust · 0 mb vram idle</span>
+              </footer>
+            </div>
           </div>
-
-          <footer className="editorial-footer">
-            <span className="mono-caption">kotha v0.3.0 · কথা</span>
-            <span className="mono-caption">pure rust · 0 mb vram idle</span>
-          </footer>
-        </div>
+        </section>
       </main>
     </div>
   );

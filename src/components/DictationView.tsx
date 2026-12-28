@@ -19,15 +19,14 @@ interface DictationViewProps {
   error: string | null;
   onDismissError: () => void;
   onToggle: () => void;
-  onModeChange: (mode: TranscriptionMode) => void;
   onGoToSettings: () => void;
 }
 
-const MODE_CHIPS: Array<{ value: TranscriptionMode; label: string; hint: string }> = [
-  { value: "auto", label: "Auto", hint: "Live cloud → Unary → Local Vulkan" },
-  { value: "cloud", label: "Cloud", hint: "gemini-transcribe-live-1 · 0 MB VRAM" },
-  { value: "local", label: "Local GPU", hint: "Offline whisper-rs · Vulkan" },
-];
+const MODE_TAG: Record<TranscriptionMode, string> = {
+  auto: "Auto · Live Cloud → Local",
+  cloud: "Cloud · 0 MB VRAM",
+  local: "Local · Vulkan GPU",
+};
 
 export function DictationView({
   status,
@@ -40,7 +39,6 @@ export function DictationView({
   error,
   onDismissError,
   onToggle,
-  onModeChange,
   onGoToSettings,
 }: DictationViewProps) {
   const [copied, setCopied] = useState(false);
@@ -65,7 +63,7 @@ export function DictationView({
   const softPart = interimWords.length > 2 ? interimWords.slice(-2).join(" ") : trimmedInterim;
 
   return (
-    <section className="editorial-section hero-section">
+    <div className="editorial-section hero-section">
       {error && <InfoBar severity="error" message={error} onDismiss={onDismissError} />}
 
       <div className="hero-grid">
@@ -107,26 +105,17 @@ export function DictationView({
             </span>
           </div>
 
-          <div className="flow-chip-row" aria-label="Engine mode">
-            {MODE_CHIPS.map((opt) => (
-              <button
-                key={opt.value}
-                type="button"
-                className={`tactile-chip ${mode === opt.value ? "is-active" : ""}`}
-                onClick={() => onModeChange(opt.value)}
-                title={opt.hint}
-              >
-                {opt.label}
-              </button>
-            ))}
-
+          <div className="hero-quiet-meta">
             <button
               type="button"
-              className={`tactile-chip ${hasApiKey ? "chip-lilac" : "chip-sun"}`}
+              className={`tactile-chip chip-sm ${!hasApiKey && mode !== "local" ? "chip-sun" : ""}`}
               onClick={onGoToSettings}
+              title="Open Settings to change engine mode or API key"
             >
-              <span>{hasApiKey ? "Gemini Key Ready" : "Add Gemini Key"}</span>
-              {!hasApiKey && <ArrowRightIcon size={12} />}
+              <span>
+                {!hasApiKey && mode !== "local" ? "Configure Gemini Key or Local Model" : MODE_TAG[mode]}
+              </span>
+              <ArrowRightIcon size={12} />
             </button>
           </div>
         </div>
@@ -181,11 +170,7 @@ export function DictationView({
                 {lastResult.backend} · {lastResult.latencyMs} ms
               </span>
             </div>
-            <button
-              type="button"
-              className="tactile-chip chip-sm"
-              onClick={handleCopyLast}
-            >
+            <button type="button" className="tactile-chip chip-sm" onClick={handleCopyLast}>
               {copied ? <CheckIcon size={13} /> : <CopyIcon size={13} />}
               <span>{copied ? "Copied" : "Copy"}</span>
             </button>
@@ -195,6 +180,6 @@ export function DictationView({
           </p>
         </div>
       )}
-    </section>
+    </div>
   );
 }

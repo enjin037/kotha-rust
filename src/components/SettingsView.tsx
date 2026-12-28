@@ -3,9 +3,16 @@ import type {
   AppSettings,
   ModelCatalogEntry,
   ModelDownloadProgress,
+  TranscriptionMode,
   WorkerStatusInfo,
 } from "../types";
 import { InfoBar } from "./FluentControls";
+
+const ENGINE_OPTIONS: Array<{ value: TranscriptionMode; label: string; hint: string }> = [
+  { value: "auto", label: "Auto", hint: "Gemini Live → Unary → Local Vulkan" },
+  { value: "cloud", label: "Cloud", hint: "gemini-transcribe-live-1 · 0 MB VRAM" },
+  { value: "local", label: "Local GPU", hint: "Offline whisper-rs · Vulkan" },
+];
 
 interface SettingsViewProps {
   settings: AppSettings;
@@ -149,6 +156,32 @@ export function SettingsView({
       {error && <InfoBar severity="error" message={error} onDismiss={() => setError(null)} />}
 
       <div className="editorial-rows">
+        {/* Row 0: Transcription Engine Mode */}
+        <div className="editorial-row">
+          <div className="editorial-row-main">
+            <div>
+              <div className="editorial-row-title">Transcription Engine</div>
+              <div className="editorial-row-desc">
+                Choose live cloud streaming (0 MB VRAM), offline Vulkan GPU, or automatic fallback.
+              </div>
+            </div>
+            <div className="editorial-row-actions">
+              {ENGINE_OPTIONS.map((opt) => (
+                <button
+                  key={opt.value}
+                  type="button"
+                  className={`tactile-chip chip-sm ${settings.mode === opt.value ? "is-active" : ""}`}
+                  onClick={() => patchSettings({ mode: opt.value })}
+                  disabled={saving}
+                  title={opt.hint}
+                >
+                  {opt.label}
+                </button>
+              ))}
+            </div>
+          </div>
+        </div>
+
         {/* Row 1: Gemini API Key */}
         <div className="editorial-row">
           <div className="editorial-row-main">
