@@ -4,7 +4,7 @@ use base64::engine::general_purpose::STANDARD as BASE64;
 use base64::Engine;
 use futures_util::StreamExt;
 use serde::Deserialize;
-use std::fs::{self, File};
+use std::fs::{self, File, OpenOptions};
 use std::io::{self, Write};
 use std::net::TcpListener;
 use std::path::{Path, PathBuf};
@@ -587,7 +587,33 @@ impl LlamaWorkerManager {
         false
     }
 
+    const WORKER_LOG_MAX_BYTES: u64 = 5 * 1024 * 1024;
+
+    fn open_rolling_worker_log(data_dir: &Path) -> Stdio {
+        let logs_dir = data_dir.join("logs");
+        if fs::create_dir_all(&logs_dir).is_err() {
+            return Stdio::inherit();
+        }
+        let log_path = logs_dir.join("llama-worker.log");
+        let truncate =
+            fs::metadata(&log_path).is_ok_and(|m| m.len() >= Self::WORKER_LOG_MAX_BYTES);
+        let file_res = if truncate {
+            OpenOptions::new()
+                .create(true)
+                .write(true)
+                .truncate(true)
+                .open(&log_path)
+        } else {
+            OpenOptions::new()
+                .create(true)
+                .append(true)
+                .open(&log_path)
+        };
+        file_res.map(Stdio::from).unwrap_or_else(|_| Stdio::inherit())
+    }
+
     async fn spawn_and_wait_ready(
+        data_dir: &Path,
         server_bin: &Path,
         config: &LlamaServerConfig,
         gpu_layers: u32,
@@ -616,7 +642,7 @@ impl LlamaWorkerManager {
             .arg(gpu_layers.to_string())
             .stdin(Stdio::null())
             .stdout(Stdio::null())
-            .stderr(Stdio::inherit());
+            .stderr(Self::open_rolling_worker_log(data_dir));
 
         if gpu_layers > 0 {
             if let Some(dev) = gpu_device {
@@ -721,25 +747,31 @@ impl LlamaWorkerManager {
         };
 
         // Try GPU offload first; fall back non-mutatingly to CPU if GPU init/VRAM fails.
-        let (child, port, device) =
-            match Self::spawn_and_wait_ready(&server_bin, &config, 99, detected_gpu.as_ref()).await
-            {
-                Ok((child, port)) => (child, port, backend_label.to_string()),
-                Err(gpu_err) => {
-                    eprintln!(
-                        "[kotha LLM Worker] {backend_label} startup failed ({gpu_err}); retrying on CPU..."
-                    );
-                    let (child, port) =
-                        Self::spawn_and_wait_ready(&server_bin, &config, 0, None)
-                            .await
-                            .map_err(|cpu_err| {
-                                format!(
-                                    "llama-server failed on {backend_label} ({gpu_err}) and CPU ({cpu_err})"
-                                )
-                            })?;
-                    (child, port, "cpu".to_string())
-                }
-            };
+        let (child, port, device) = match Self::spawn_and_wait_ready(
+            data_dir,
+            &server_bin,
+            &config,
+            99,
+            detected_gpu.as_ref(),
+        )
+        .await
+        {
+            Ok((child, port)) => (child, port, backend_label.to_string()),
+            Err(gpu_err) => {
+                eprintln!(
+                    "[kotha LLM Worker] {backend_label} startup failed ({gpu_err}); retrying on CPU..."
+                );
+                let (child, port) =
+                    Self::spawn_and_wait_ready(data_dir, &server_bin, &config, 0, None)
+                        .await
+                        .map_err(|cpu_err| {
+                            format!(
+                                "llama-server failed on {backend_label} ({gpu_err}) and CPU ({cpu_err})"
+                            )
+                        })?;
+                (child, port, "cpu".to_string())
+            }
+        };
 
         let mut guard = self.inner.lock().expect("llama worker mutex poisoned");
         if let Some(old) = guard.take() {

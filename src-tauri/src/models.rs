@@ -715,7 +715,7 @@ mod tests {
         assert!(mmproj_p.ends_with("mmproj-gemma-4-E2B-it-Q8_0.gguf"));
         assert!(resolve_meeting_model(&dir, "gemma-4-e2b-audio").is_err());
 
-        // Dual-Pass Banglish requires BN Whisper + Turbo Whisper + Qwen3 fuser + runtime
+        // Dual-Pass Mixed-Script requires BN Whisper + Turbo Whisper + Qwen3 fuser + runtime
         fs::write(mdir.join("bengaliai-whisper-medium.bin"), b"bn").unwrap();
         fs::write(mdir.join("ggml-large-v3-turbo-q5_0.bin"), b"en").unwrap();
         fs::write(mdir.join("Qwen3-1.7B-Q4_K_M.gguf"), b"q3").unwrap();

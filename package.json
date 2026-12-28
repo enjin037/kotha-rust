@@ -9,9 +9,13 @@
     "build": "tsc && vite build",
     "preview": "vite preview",
     "tauri": "node scripts/tauri-run.mjs",
+    "build:release": "node scripts/release-build.mjs",
+    "clean:target": "node scripts/clean-target.mjs",
     "check": "node scripts/check.mjs",
     "check:secrets": "node scripts/check-secrets.mjs",
-    "test:secrets": "node --test scripts/check-secrets.test.mjs"
+    "test:secrets": "node --test scripts/check-secrets.test.mjs",
+    "check:glossary": "node scripts/check-glossary.mjs",
+    "test:glossary": "node --test scripts/check-glossary.test.mjs"
   },
   "dependencies": {
     "@tauri-apps/api": "^2",

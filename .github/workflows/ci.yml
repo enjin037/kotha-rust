@@ -22,6 +22,8 @@ jobs:
       - run: npm run build
       - run: npm run test:secrets
       - run: npm run check:secrets
+      - run: npm run test:glossary
+      - run: npm run check:glossary
 
   rust-tests:
     name: Rust Tests (Vulkan + sherpa-onnx)
@@ -29,6 +31,7 @@ jobs:
     env:
       CARGO_TERM_COLOR: always
       CARGO_TARGET_DIR: D:/t/kotha
+      RUSTFLAGS: "-D warnings"
     steps:
       - uses: actions/checkout@v4
 
