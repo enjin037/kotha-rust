@@ -30,6 +30,20 @@ impl Default for GpuBackend {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum OutputStyle {
+    MixedScript,
+    CleanBangla,
+    Romanized,
+}
+
+impl Default for OutputStyle {
+    fn default() -> Self {
+        Self::MixedScript
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct AppSettings {
@@ -49,6 +63,18 @@ pub struct AppSettings {
     pub gpu_backend: GpuBackend,
     #[serde(default = "default_idle_unload_secs")]
     pub worker_idle_unload_secs: u64,
+    #[serde(default)]
+    pub output_style: OutputStyle,
+    #[serde(default)]
+    pub phonetic_keyboard_enabled: bool,
+    #[serde(default)]
+    pub meeting_cloud: bool,
+    #[serde(default = "default_true")]
+    pub meeting_diarize: bool,
+    #[serde(default)]
+    pub meeting_polish: bool,
+    #[serde(default)]
+    pub meeting_output_dir: Option<String>,
 }
 
 fn default_hotkey() -> String {
@@ -78,6 +104,12 @@ impl Default for AppSettings {
             local_model_id: default_local_model_id(),
             gpu_backend: GpuBackend::Vulkan,
             worker_idle_unload_secs: default_idle_unload_secs(),
+            output_style: OutputStyle::MixedScript,
+            phonetic_keyboard_enabled: false,
+            meeting_cloud: false,
+            meeting_diarize: true,
+            meeting_polish: false,
+            meeting_output_dir: None,
         }
     }
 }
@@ -101,6 +133,10 @@ impl AppSettings {
         if self.worker_idle_unload_secs < 30 {
             self.worker_idle_unload_secs = 30;
         }
+        self.meeting_output_dir = self
+            .meeting_output_dir
+            .map(|dir| dir.trim().to_string())
+            .filter(|dir| !dir.is_empty());
         self
     }
 }
@@ -163,6 +199,12 @@ mod tests {
             local_model_id: "large-v3-q5_0".to_string(),
             gpu_backend: GpuBackend::Cuda,
             worker_idle_unload_secs: 300,
+            output_style: OutputStyle::CleanBangla,
+            phonetic_keyboard_enabled: true,
+            meeting_cloud: true,
+            meeting_diarize: false,
+            meeting_polish: true,
+            meeting_output_dir: Some("  C:\\transcripts  ".to_string()),
         };
 
         let saved = save_settings(&dir, input).expect("save should succeed");
@@ -171,6 +213,12 @@ mod tests {
         assert!(!saved.restore_clipboard);
         assert_eq!(saved.local_model_id, "large-v3-q5_0");
         assert_eq!(saved.gpu_backend, GpuBackend::Cuda);
+        assert_eq!(saved.output_style, OutputStyle::CleanBangla);
+        assert!(saved.phonetic_keyboard_enabled);
+        assert!(saved.meeting_cloud);
+        assert!(!saved.meeting_diarize);
+        assert!(saved.meeting_polish);
+        assert_eq!(saved.meeting_output_dir.as_deref(), Some("C:\\transcripts"));
 
         let raw = fs::read_to_string(settings_path(&dir)).expect("file should exist");
         assert!(!raw.contains("apiKey"));
@@ -197,5 +245,59 @@ mod tests {
         }
         .sanitized();
         assert_eq!(settings.local_model_id, DEFAULT_LOCAL_MODEL_ID);
+    }
+
+    #[test]
+    fn persisted_dual_pass_model_id_sanitizes_to_default() {
+        let dir = unique_temp_dir("legacy_dual_pass");
+        fs::create_dir_all(&dir).unwrap();
+        let legacy_json = r#"{
+            "mode": "local",
+            "localModelId": "dual-pass-mixed-script",
+            "gpuBackend": "vulkan"
+        }"#;
+        fs::write(settings_path(&dir), legacy_json).unwrap();
+
+        let loaded = load_settings(&dir).expect("legacy dual-pass settings should load cleanly");
+        assert_eq!(loaded.local_model_id, DEFAULT_LOCAL_MODEL_ID);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn v042_settings_json_deserializes_with_v05_defaults() {
+        let dir = unique_temp_dir("v042_compat");
+        fs::create_dir_all(&dir).unwrap();
+        let v042_json = r#"{
+            "mode": "auto",
+            "customVocabulary": ["ঢাকা"],
+            "hotkey": "Ctrl+Alt+Space",
+            "autoPaste": true,
+            "restoreClipboard": true,
+            "localModelId": "large-v3-turbo-q5_0",
+            "gpuBackend": "vulkan",
+            "workerIdleUnloadSecs": 300
+        }"#;
+        fs::write(settings_path(&dir), v042_json).unwrap();
+
+        let loaded = load_settings(&dir).expect("v0.4.2 settings.json should deserialize cleanly");
+        assert_eq!(loaded.output_style, OutputStyle::MixedScript);
+        assert!(!loaded.phonetic_keyboard_enabled);
+        assert!(!loaded.meeting_cloud);
+        assert!(loaded.meeting_diarize);
+        assert!(!loaded.meeting_polish);
+        assert_eq!(loaded.meeting_output_dir, None);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn blank_meeting_output_dir_sanitizes_to_none() {
+        let cleaned = AppSettings {
+            meeting_output_dir: Some("   \t  ".to_string()),
+            ..AppSettings::default()
+        }
+        .sanitized();
+        assert_eq!(cleaned.meeting_output_dir, None);
     }
 }

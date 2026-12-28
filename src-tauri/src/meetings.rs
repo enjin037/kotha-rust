@@ -66,6 +66,32 @@ pub struct SpeakerTurn {
     pub texts: Vec<String>,
 }
 
+pub fn resolve_meeting_output_paths(
+    audio_path: &Path,
+    output_dir: Option<&str>,
+) -> (PathBuf, PathBuf) {
+    let stem = audio_path
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or("meeting");
+    let target_dir = output_dir
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(PathBuf::from)
+        .unwrap_or_else(|| {
+            audio_path
+                .parent()
+                .filter(|p| !p.as_os_str().is_empty())
+                .unwrap_or_else(|| Path::new("."))
+                .to_path_buf()
+        });
+    (
+        target_dir.join(format!("{stem}.md")),
+        target_dir.join(format!("{stem}.polished.md")),
+    )
+}
+
 pub fn format_timestamp(seconds: f64) -> String {
     let clamped = if seconds.is_finite() && seconds > 0.0 {
         seconds
@@ -621,7 +647,12 @@ pub async fn run_meeting_job(
         .map_err(|err| format!("Failed resolving data dir: {err}"))?;
     let app_settings = settings::load_settings(&config_dir)?;
 
-    let out_path = audio_path.with_extension("md");
+    if let Some(dir) = app_settings.meeting_output_dir.as_deref() {
+        fs::create_dir_all(dir)
+            .map_err(|err| format!("failed to prepare meeting output folder '{dir}': {err}"))?;
+    }
+    let (out_path, polished_out_path) =
+        resolve_meeting_output_paths(&audio_path, app_settings.meeting_output_dir.as_deref());
     let (markdown, speaker_count, segment_count, mode_label) = if req.cloud {
         let api_key = secrets::get_gemini_api_key()?.ok_or_else(|| {
             "Cloud Meeting Mode requires a Gemini API key. Save one in Settings first.".to_string()
@@ -760,17 +791,9 @@ pub async fn run_meeting_job(
     if req.polish {
         if let Some(api_key) = secrets::get_gemini_api_key()? {
             let polished = polish_markdown_with_gemini(&app, &markdown, &api_key).await?;
-            let stem = audio_path
-                .file_stem()
-                .and_then(|s| s.to_str())
-                .unwrap_or("meeting");
-            let p_path = audio_path
-                .parent()
-                .unwrap_or_else(|| Path::new("."))
-                .join(format!("{stem}.polished.md"));
-            fs::write(&p_path, &polished)
+            fs::write(&polished_out_path, &polished)
                 .map_err(|err| format!("Failed writing polished transcript: {err}"))?;
-            polished_path = Some(p_path.display().to_string());
+            polished_path = Some(polished_out_path.display().to_string());
             final_preview = polished;
         }
     }
@@ -849,5 +872,31 @@ mod tests {
         assert_eq!(chunks.len(), 2);
         assert_eq!(chunks[0], "Turn 1 text\n\nTurn 2 text");
         assert_eq!(chunks[1], "Turn 3 text");
+    }
+
+    #[test]
+    fn resolves_meeting_output_paths_beside_audio_when_output_dir_unset_or_blank() {
+        let audio = Path::new("C:\\recordings\\standup.m4a");
+        let (raw, polished) = resolve_meeting_output_paths(audio, None);
+        assert_eq!(raw, PathBuf::from("C:\\recordings\\standup.md"));
+        assert_eq!(polished, PathBuf::from("C:\\recordings\\standup.polished.md"));
+
+        let (raw_blank, polished_blank) = resolve_meeting_output_paths(audio, Some("   "));
+        assert_eq!(raw_blank, PathBuf::from("C:\\recordings\\standup.md"));
+        assert_eq!(
+            polished_blank,
+            PathBuf::from("C:\\recordings\\standup.polished.md")
+        );
+    }
+
+    #[test]
+    fn resolves_meeting_output_paths_inside_configured_output_dir() {
+        let audio = Path::new("C:\\recordings\\client_sync.wav");
+        let (raw, polished) = resolve_meeting_output_paths(audio, Some("  D:\\notes\\kotha  "));
+        assert_eq!(raw, PathBuf::from("D:\\notes\\kotha\\client_sync.md"));
+        assert_eq!(
+            polished,
+            PathBuf::from("D:\\notes\\kotha\\client_sync.polished.md")
+        );
     }
 }

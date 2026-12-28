@@ -1393,6 +1393,26 @@ body,
   flex-wrap: wrap;
 }
 
+.editorial-subrow {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  flex-wrap: wrap;
+}
+
+.editorial-subrow-copy {
+  min-width: 0;
+  flex: 1 1 200px;
+}
+
+.editorial-path-truncate {
+  display: block;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
 .inline-disclosure {
   display: flex;
   align-items: center;

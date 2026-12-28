@@ -1,13 +1,22 @@
 import { useEffect, useState } from "react";
+import { invoke } from "@tauri-apps/api/core";
+import { listen } from "@tauri-apps/api/event";
+import { open } from "@tauri-apps/plugin-dialog";
+import pkg from "../../package.json";
 import type {
   AppSettings,
+  DiarizationDownloadPayload,
+  DiarizationStatus,
   GpuBackend,
   ModelCatalogEntry,
   ModelDownloadProgress,
   TranscriptionMode,
+  UpdateCheckResult,
+  UpdateDownloadProgress,
   WorkerStatusInfo,
 } from "../types";
 import { STAGE_QUOTES, formatHotkeyLabel } from "../utils";
+import { FolderOpenIcon } from "./Icons";
 import { InfoBar } from "./InfoBar";
 
 const ENGINE_OPTIONS: Array<{ value: TranscriptionMode; label: string; hint: string }> = [
@@ -27,12 +36,15 @@ interface SettingsViewProps {
   models: ModelCatalogEntry[];
   downloadProgress: ModelDownloadProgress | null;
   workerStatus: WorkerStatusInfo;
+  diarStatus: DiarizationStatus | null;
+  diarDownloading: DiarizationDownloadPayload | null;
   onSaveSettings: (next: AppSettings) => Promise<void>;
   onSaveApiKey: (apiKey: string) => Promise<void>;
   onClearApiKey: () => Promise<void>;
   onDownloadModel: (modelId: string) => Promise<void>;
   onDeleteModel: (modelId: string) => Promise<void>;
   onUnloadWorker: () => Promise<void>;
+  onDownloadDiarization: () => Promise<void>;
 }
 
 function formatMb(bytes: number): string {
@@ -45,21 +57,41 @@ export function SettingsView({
   models,
   downloadProgress,
   workerStatus,
+  diarStatus,
+  diarDownloading,
   onSaveSettings,
   onSaveApiKey,
   onClearApiKey,
   onDownloadModel,
   onDeleteModel,
   onUnloadWorker,
+  onDownloadDiarization,
 }: SettingsViewProps) {
   const [editingKey, setEditingKey] = useState<boolean>(false);
   const [editingVocab, setEditingVocab] = useState<boolean>(false);
+  const [checkingUpdate, setCheckingUpdate] = useState<boolean>(false);
+  const [updateResult, setUpdateResult] = useState<UpdateCheckResult | null>(null);
+  const [updateDownloading, setUpdateDownloading] = useState<UpdateDownloadProgress | null>(null);
 
   useEffect(() => {
     if (hasApiKey) {
       setEditingKey(false);
     }
   }, [hasApiKey]);
+
+  useEffect(() => {
+    let unlisten: (() => void) | null = null;
+    listen<UpdateDownloadProgress>("update-download-progress", (event) => {
+      setUpdateDownloading(event.payload);
+    })
+      .then((fn) => {
+        unlisten = fn;
+      })
+      .catch(() => {});
+    return () => {
+      if (unlisten) unlisten();
+    };
+  }, []);
 
   const [apiKeyInput, setApiKeyInput] = useState<string>("");
   const [vocabText, setVocabText] = useState<string>(settings.customVocabulary.join("\n"));
@@ -147,6 +179,73 @@ export function SettingsView({
       setFeedback(`removed local model '${modelId}'.`);
     } catch (err) {
       setError(String(err).toLowerCase());
+    }
+  }
+
+  async function handleChooseMeetingFolder() {
+    setError(null);
+    try {
+      const picked = await open({
+        directory: true,
+        multiple: false,
+        title: "select transcript output folder",
+      });
+      if (typeof picked === "string" && picked.trim()) {
+        await patchSettings({ meetingOutputDir: picked.trim() }, "meeting output folder updated.");
+      }
+    } catch (err) {
+      setError(String(err).toLowerCase());
+    }
+  }
+
+  async function handleDownloadDiarizationPack() {
+    setError(null);
+    setFeedback(null);
+    try {
+      await onDownloadDiarization();
+      setFeedback("speaker diarization onnx pack installed.");
+    } catch (err) {
+      setError(String(err).toLowerCase());
+    }
+  }
+
+  async function handleCheckForUpdates() {
+    setCheckingUpdate(true);
+    setError(null);
+    setFeedback(null);
+    try {
+      const res = await invoke<UpdateCheckResult>("check_for_updates");
+      setUpdateResult(res);
+      if (!res.updateAvailable) {
+        setFeedback(`kotha v${res.currentVersion.toLowerCase()} is up to date.`);
+      }
+    } catch (err) {
+      setError(String(err).toLowerCase());
+    } finally {
+      setCheckingUpdate(false);
+    }
+  }
+
+  async function handleDownloadAndInstallUpdate() {
+    if (!updateResult?.downloadUrl || !updateResult.assetName) return;
+    setError(null);
+    setFeedback(null);
+    setUpdateDownloading({
+      filename: updateResult.assetName,
+      downloadedBytes: 0,
+      totalBytes: updateResult.assetSizeBytes,
+      percent: 0,
+    });
+    try {
+      await invoke<string>("download_and_launch_update", {
+        downloadUrl: updateResult.downloadUrl,
+        filename: updateResult.assetName,
+      });
+      setFeedback("installer launched — follow the windows setup prompt to finish updating.");
+    } catch (err) {
+      setError(String(err).toLowerCase());
+    } finally {
+      setUpdateDownloading(null);
     }
   }
 
@@ -437,9 +536,6 @@ export function SettingsView({
                       {m.engine === "gemma4Audio" && (
                         <span className="accent-tag tag-lilac">speech-llm</span>
                       )}
-                      {m.engine === "dualPassWhisperLlama" && (
-                        <span className="accent-tag tag-lilac">dual-pass + llm</span>
-                      )}
                       {!m.supportsTimestamps && (
                         <span className="accent-tag tag-muted">dictation only</span>
                       )}
@@ -489,6 +585,186 @@ export function SettingsView({
               );
             })}
           </div>
+        </div>
+
+        {/* Row 5: Meeting Sessions Defaults */}
+        <div className="editorial-row">
+          <div className="editorial-row-main">
+            <div>
+              <div className="editorial-row-title">meeting sessions</div>
+              <div className="editorial-row-desc">
+                default pipeline, speaker diarization pack, and markdown transcript output folder.
+              </div>
+            </div>
+            <div className="editorial-row-actions">
+              <button
+                type="button"
+                className={`tactile-chip chip-sm ${!settings.meetingCloud ? "is-active" : ""}`}
+                onClick={() => patchSettings({ meetingCloud: false })}
+                disabled={saving}
+              >
+                local vulkan
+              </button>
+              <button
+                type="button"
+                className={`tactile-chip chip-sm ${settings.meetingCloud ? "is-active" : ""}`}
+                onClick={() => patchSettings({ meetingCloud: true })}
+                disabled={saving}
+                title="uploads via gemini files api and deletes immediately after completion or error"
+              >
+                cloud · auto-delete
+              </button>
+              <span className="chip-divider" aria-hidden="true" />
+              <button
+                type="button"
+                className={`tactile-chip chip-sm ${settings.meetingDiarize ? "is-active" : ""}`}
+                onClick={() => patchSettings({ meetingDiarize: !settings.meetingDiarize })}
+                disabled={saving}
+              >
+                speakers · {settings.meetingDiarize ? "on" : "off"}
+              </button>
+              <button
+                type="button"
+                className={`tactile-chip chip-sm ${settings.meetingPolish ? "is-active" : ""}`}
+                onClick={() => patchSettings({ meetingPolish: !settings.meetingPolish })}
+                disabled={saving || (!hasApiKey && !settings.meetingPolish)}
+                title={
+                  hasApiKey
+                    ? "writes a cleaned .polished.md via gemini-helium"
+                    : "add a gemini api key above to enable markdown polish"
+                }
+              >
+                gemini polish · {settings.meetingPolish ? "on" : "off"}
+              </button>
+            </div>
+          </div>
+
+          <div className="editorial-subrow">
+            <div className="editorial-subrow-copy">
+              <span className="mono-caption editorial-path-truncate" title={settings.meetingOutputDir ?? "beside audio file"}>
+                output folder: {settings.meetingOutputDir ?? "beside audio file"}
+              </span>
+            </div>
+            <div className="editorial-row-actions">
+              {diarStatus && (
+                diarStatus.installed ? (
+                  <span className="accent-tag tag-sun">onnx pack installed</span>
+                ) : (
+                  <button
+                    type="button"
+                    className="tactile-chip chip-sm chip-lilac"
+                    onClick={handleDownloadDiarizationPack}
+                    disabled={Boolean(diarDownloading)}
+                  >
+                    {diarDownloading
+                      ? `${diarDownloading.label.toLowerCase()} (${diarDownloading.percent}%)`
+                      : `download onnx pack · ${diarStatus.sizeLabel.toLowerCase()}`}
+                  </button>
+                )
+              )}
+              <button
+                type="button"
+                className="tactile-chip chip-sm"
+                onClick={handleChooseMeetingFolder}
+                disabled={saving}
+              >
+                <FolderOpenIcon size={13} />
+                <span>choose folder</span>
+              </button>
+              {settings.meetingOutputDir && (
+                <button
+                  type="button"
+                  className="tactile-chip chip-sm"
+                  onClick={() => patchSettings({ meetingOutputDir: null }, "meeting output folder reset.")}
+                  disabled={saving}
+                >
+                  reset
+                </button>
+              )}
+            </div>
+          </div>
+
+          {diarDownloading && (
+            <div className="hairline-progress">
+              <div
+                className="hairline-progress-fill"
+                style={{ transform: `scaleX(${diarDownloading.percent / 100})` }}
+              />
+            </div>
+          )}
+        </div>
+
+        {/* Row 6: GitHub Releases Updates */}
+        <div className="editorial-row">
+          <div className="editorial-row-main">
+            <div>
+              <div className="editorial-row-title">updates</div>
+              <div className="editorial-row-desc">
+                check github releases for newer windows installers — 1-click download and launch.
+              </div>
+            </div>
+            <div className="editorial-row-actions">
+              <span className="mono-chip mono-chip-sm">v{pkg.version.toLowerCase()}</span>
+              {updateResult && (
+                <span
+                  className={`accent-tag ${updateResult.updateAvailable ? "tag-lilac" : "tag-muted"}`}
+                >
+                  {updateResult.updateAvailable
+                    ? `v${updateResult.latestVersion.toLowerCase()} available`
+                    : "up to date"}
+                </span>
+              )}
+              <button
+                type="button"
+                className="tactile-chip chip-sm"
+                onClick={handleCheckForUpdates}
+                disabled={checkingUpdate || Boolean(updateDownloading)}
+              >
+                {checkingUpdate ? "checking…" : "check for updates"}
+              </button>
+              {updateResult?.updateAvailable &&
+                updateResult.downloadUrl &&
+                updateResult.assetName && (
+                  <button
+                    type="button"
+                    className="cta-pill cta-pill-primary cta-pill-sm"
+                    onClick={handleDownloadAndInstallUpdate}
+                    disabled={Boolean(updateDownloading)}
+                  >
+                    {updateDownloading ? "downloading…" : "download & install"}
+                  </button>
+                )}
+            </div>
+          </div>
+
+          {updateDownloading && (
+            <div className="inline-disclosure-col">
+              <div className="editorial-subrow">
+                <span className="mono-caption">{updateDownloading.filename.toLowerCase()}</span>
+                <span className="mono-caption">
+                  {formatMb(updateDownloading.downloadedBytes)}
+                  {updateDownloading.totalBytes
+                    ? ` / ${formatMb(updateDownloading.totalBytes)}`
+                    : ""}
+                  {updateDownloading.percent !== null ? ` (${updateDownloading.percent}%)` : ""}
+                </span>
+              </div>
+              <div
+                className={`hairline-progress ${
+                  updateDownloading.percent === null ? "is-indeterminate" : ""
+                }`}
+              >
+                <div
+                  className="hairline-progress-fill"
+                  style={
+                    updateDownloading.percent !== null
+                      ? { transform: `scaleX(${updateDownloading.percent / 100})` }
+                      : undefined
+                  }
+                />
+              </div>
+            </div>
+          )}
         </div>
       </div>
     </section>

@@ -16,6 +16,8 @@ import {
 } from "./theme";
 import type {
   AppSettings,
+  DiarizationDownloadPayload,
+  DiarizationStatus,
   DictationCompletedPayload,
   DictationErrorPayload,
   DictationEventPayload,
@@ -46,6 +48,12 @@ const DEFAULT_SETTINGS: AppSettings = {
   localModelId: "large-v3-turbo-q5_0",
   gpuBackend: "vulkan",
   workerIdleUnloadSecs: 300,
+  outputStyle: "mixedScript",
+  phoneticKeyboardEnabled: false,
+  meetingCloud: false,
+  meetingDiarize: true,
+  meetingPolish: false,
+  meetingOutputDir: null,
 };
 
 export default function App() {
@@ -56,6 +64,8 @@ export default function App() {
   const [hasApiKey, setHasApiKey] = useState<boolean>(false);
   const [models, setModels] = useState<ModelCatalogEntry[]>([]);
   const [downloadProgress, setDownloadProgress] = useState<ModelDownloadProgress | null>(null);
+  const [diarStatus, setDiarStatus] = useState<DiarizationStatus | null>(null);
+  const [diarDownloading, setDiarDownloading] = useState<DiarizationDownloadPayload | null>(null);
   const [workerStatus, setWorkerStatus] = useState<WorkerStatusInfo>({
     running: false,
     device: null,
@@ -76,21 +86,35 @@ export default function App() {
 
     async function hydrate() {
       try {
-        const [initialStatus, loadedSettings, keyPresent, catalog, worker] = await Promise.all([
-          invoke<DictationStatus>("get_dictation_state"),
-          invoke<AppSettings>("get_settings"),
-          invoke<boolean>("has_api_key"),
-          invoke<ModelCatalogEntry[]>("list_models"),
-          invoke<WorkerStatusInfo>("get_worker_status"),
-        ]);
+        const [initialStatus, loadedSettings, keyPresent, catalog, worker, diar] =
+          await Promise.all([
+            invoke<DictationStatus>("get_dictation_state"),
+            invoke<AppSettings>("get_settings"),
+            invoke<boolean>("has_api_key"),
+            invoke<ModelCatalogEntry[]>("list_models"),
+            invoke<WorkerStatusInfo>("get_worker_status"),
+            invoke<DiarizationStatus>("get_diarization_status").catch(() => null),
+          ]);
 
         setStatus(initialStatus);
         setSettings(loadedSettings);
         setHasApiKey(keyPresent);
         setModels(catalog);
         setWorkerStatus(worker);
+        if (diar) setDiarStatus(diar);
 
         unlisteners.push(
+          await listen<AppSettings>("settings-changed", (event) => {
+            setSettings((prev) => {
+              if (
+                prev.mode !== event.payload.mode ||
+                prev.gpuBackend !== event.payload.gpuBackend
+              ) {
+                setLastEngineKind(null);
+              }
+              return event.payload;
+            });
+          }),
           await listen<DictationEventPayload>("dictation-state-changed", (event) => {
             setStatus(event.payload.status);
             if (event.payload.status === "listening") {
@@ -125,6 +149,9 @@ export default function App() {
           }),
           await listen<ModelDownloadProgress>("model-download-progress", (event) => {
             setDownloadProgress(event.payload);
+          }),
+          await listen<DiarizationDownloadPayload>("diarization-download-progress", (event) => {
+            setDiarDownloading(event.payload);
           }),
         );
       } catch (err) {
@@ -211,6 +238,16 @@ export default function App() {
   async function handleUnloadWorker() {
     const updated = await invoke<WorkerStatusInfo>("unload_local_worker");
     setWorkerStatus(updated);
+  }
+
+  async function handleDownloadDiarization() {
+    setDiarDownloading({ label: "starting download…", percent: 0 });
+    try {
+      const updated = await invoke<DiarizationStatus>("download_diarization_models");
+      setDiarStatus(updated);
+    } finally {
+      setDiarDownloading(null);
+    }
   }
 
   async function handleWindowAction(action: "minimize" | "maximize" | "hide") {
@@ -379,7 +416,11 @@ export default function App() {
           <div className="stage-scroll-inner stage-centered">
             <div className="stage-container">
               <MeetingsView
+                settings={settings}
                 hasApiKey={hasApiKey}
+                diarStatus={diarStatus}
+                diarDownloading={diarDownloading}
+                onDownloadDiarization={handleDownloadDiarization}
                 onGoToSettings={() => setActiveStage("settings")}
               />
             </div>
@@ -399,12 +440,15 @@ export default function App() {
                 models={models}
                 downloadProgress={downloadProgress}
                 workerStatus={workerStatus}
+                diarStatus={diarStatus}
+                diarDownloading={diarDownloading}
                 onSaveSettings={handleSaveSettings}
                 onSaveApiKey={handleSaveApiKey}
                 onClearApiKey={handleClearApiKey}
                 onDownloadModel={handleDownloadModel}
                 onDeleteModel={handleDeleteModel}
                 onUnloadWorker={handleUnloadWorker}
+                onDownloadDiarization={handleDownloadDiarization}
               />
 
               <footer className="editorial-footer">

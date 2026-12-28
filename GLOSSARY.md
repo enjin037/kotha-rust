@@ -29,12 +29,8 @@ A cataloged offline speech model together with its download source, intended lan
 _Avoid_: Checkpoint, weight file, model preset
 
 **Local LLM Worker**:
-An isolated, on-demand `llama-server` (Vulkan) child process used for offline Speech-LLM transcription (**Gemma 4 E2B-it**) and **Dual-Pass Fusion**, managed under the same inactivity unload timer as the **Local GPU Worker** so the discrete GPU returns to 0 MB VRAM idle sleep.
+An isolated, on-demand `llama-server` (Vulkan/CUDA) child process used for offline Speech-LLM transcription (**Gemma 4 E2B-it**), managed under the same inactivity unload timer as the **Local GPU Worker** so the discrete GPU returns to 0 MB VRAM idle sleep.
 _Avoid_: LLM daemon, inference server
-
-**Dual-Pass Fusion**:
-An offline **Dictation** pipeline that transcribes one clip with both a Bangladeshi Bengali specialist model and a multilingual English-capable Whisper model, then fuses both drafts with a small local LLM into punctuated **Mixed-Script Output**.
-_Avoid_: Ensemble, post-processing hack
 
 **Output Style**:
 The selectable script formatting mode applied to **Dictation** transcripts: `mixed script` (`বাংলা` + English), `clean bangla` (pure `বাংলা`), or `romanized` (Latin-script phonetic Bengali).

@@ -21,7 +21,6 @@ pub enum ModelRole {
 pub enum ModelEngine {
     Whisper,
     Gemma4Audio,
-    DualPassWhisperLlama,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -40,10 +39,7 @@ impl ModelInferenceProfile {
     }
 
     pub const fn requires_llama_runtime(&self) -> bool {
-        matches!(
-            self.engine,
-            ModelEngine::Gemma4Audio | ModelEngine::DualPassWhisperLlama
-        )
+        matches!(self.engine, ModelEngine::Gemma4Audio)
     }
 }
 
@@ -81,30 +77,6 @@ impl ResolvedLocalModel {
         let mmproj = self.aux_paths.first()?;
         Some((self.path.as_path(), mmproj.as_path()))
     }
-
-    /// Returns `(bangla_whisper, english_whisper, fuser_gguf_path)` for `DualPassWhisperLlama`.
-    pub fn dual_pass_components(&self) -> Option<(ResolvedLocalModel, ResolvedLocalModel, &Path)> {
-        if self.inference.engine != ModelEngine::DualPassWhisperLlama {
-            return None;
-        }
-        let en_path = self.aux_paths.first()?;
-        let fuser_path = self.aux_paths.get(1)?;
-        let bn_model = ResolvedLocalModel {
-            id: "bengaliai-whisper-medium".to_string(),
-            name: "bengali.ai whisper medium (q8_0)".to_string(),
-            path: self.path.clone(),
-            aux_paths: Vec::new(),
-            inference: BENGALIAI_INFERENCE,
-        };
-        let en_model = ResolvedLocalModel {
-            id: "large-v3-turbo-q5_0".to_string(),
-            name: "whisper large v3 turbo (q5_0)".to_string(),
-            path: en_path.clone(),
-            aux_paths: Vec::new(),
-            inference: CODE_SWITCH_INFERENCE,
-        };
-        Some((bn_model, en_model, fuser_path.as_path()))
-    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -136,8 +108,6 @@ pub struct ModelDownloadProgress {
 struct ArtifactSpec {
     filename: &'static str,
     url: &'static str,
-    /// Shared artifacts (e.g. Whisper weights reused by Dual-Pass) are preserved when deleting a composite profile.
-    shared: bool,
 }
 
 struct CatalogSpec {
@@ -186,79 +156,44 @@ const GEMMA4_AUDIO_INFERENCE: ModelInferenceProfile = ModelInferenceProfile {
     default_prompt: None,
 };
 
-const DUAL_PASS_MIXED_SCRIPT_INFERENCE: ModelInferenceProfile = ModelInferenceProfile {
-    role: ModelRole::CodeSwitch,
-    engine: ModelEngine::DualPassWhisperLlama,
-    language: None,
-    supports_timestamps: false,
-    normalize_nfc: true,
-    default_prompt: None,
-};
-
 const TURBO_Q5_ARTIFACTS: &[ArtifactSpec] = &[ArtifactSpec {
     filename: "ggml-large-v3-turbo-q5_0.bin",
     url: "https://huggingface.co/ggerganov/whisper.cpp/resolve/main/ggml-large-v3-turbo-q5_0.bin",
-    shared: false,
 }];
 
 const LARGE_V3_Q5_ARTIFACTS: &[ArtifactSpec] = &[ArtifactSpec {
     filename: "ggml-large-v3-q5_0.bin",
     url: "https://huggingface.co/ggerganov/whisper.cpp/resolve/main/ggml-large-v3-q5_0.bin",
-    shared: false,
 }];
 
 const BENGALIAI_Q8_ARTIFACTS: &[ArtifactSpec] = &[ArtifactSpec {
     filename: "bengaliai-whisper-medium.bin",
     url: "https://huggingface.co/SayedShaun/bengali-whisper-medium-ggml/resolve/main/ggml-model-q8_0.bin",
-    shared: false,
 }];
 
 const BENGALIAI_F16_ARTIFACTS: &[ArtifactSpec] = &[ArtifactSpec {
     filename: "bengaliai-whisper-medium-f16.bin",
     url: "https://huggingface.co/SayedShaun/bengali-whisper-medium-ggml/resolve/main/ggml-model-f16.bin",
-    shared: false,
 }];
 
 const DISTIL_V35_ARTIFACTS: &[ArtifactSpec] = &[ArtifactSpec {
     filename: "ggml-distil-large-v3.5.bin",
     url: "https://huggingface.co/distil-whisper/distil-large-v3.5-ggml/resolve/main/ggml-model.bin",
-    shared: false,
 }];
 
 const SMALL_EN_ARTIFACTS: &[ArtifactSpec] = &[ArtifactSpec {
     filename: "ggml-small.en-q5_1.bin",
     url: "https://huggingface.co/ggerganov/whisper.cpp/resolve/main/ggml-small.en-q5_1.bin",
-    shared: false,
 }];
 
 const GEMMA4_E2B_ARTIFACTS: &[ArtifactSpec] = &[
     ArtifactSpec {
         filename: "gemma-4-E2B-it-Q4_0.gguf",
         url: "https://huggingface.co/ggml-org/gemma-4-E2B-it-GGUF/resolve/main/gemma-4-E2B-it-Q4_0.gguf",
-        shared: false,
     },
     ArtifactSpec {
         filename: "mmproj-gemma-4-E2B-it-Q8_0.gguf",
         url: "https://huggingface.co/ggml-org/gemma-4-E2B-it-GGUF/resolve/main/mmproj-gemma-4-E2B-it-Q8_0.gguf",
-        shared: false,
-    },
-];
-
-const DUAL_PASS_MIXED_SCRIPT_ARTIFACTS: &[ArtifactSpec] = &[
-    ArtifactSpec {
-        filename: "bengaliai-whisper-medium.bin",
-        url: "https://huggingface.co/SayedShaun/bengali-whisper-medium-ggml/resolve/main/ggml-model-q8_0.bin",
-        shared: true,
-    },
-    ArtifactSpec {
-        filename: "ggml-large-v3-turbo-q5_0.bin",
-        url: "https://huggingface.co/ggerganov/whisper.cpp/resolve/main/ggml-large-v3-turbo-q5_0.bin",
-        shared: true,
-    },
-    ArtifactSpec {
-        filename: "Qwen3-1.7B-Q4_K_M.gguf",
-        url: "https://huggingface.co/ggml-org/Qwen3-1.7B-GGUF/resolve/main/Qwen3-1.7B-Q4_K_M.gguf",
-        shared: false,
     },
 ];
 
@@ -280,15 +215,6 @@ const CATALOG: &[CatalogSpec] = &[
         recommended: false,
         artifacts: GEMMA4_E2B_ARTIFACTS,
         inference: GEMMA4_AUDIO_INFERENCE,
-    },
-    CatalogSpec {
-        id: "dual-pass-mixed-script",
-        name: "dual-pass mixed-script (bengali.ai + turbo + qwen3)",
-        size_label: "~2.6 gb",
-        description: "combines bengali.ai (bangla) + whisper turbo (english) and fuses both drafts with qwen3-1.7b into punctuated mixed-script dictation.",
-        recommended: false,
-        artifacts: DUAL_PASS_MIXED_SCRIPT_ARTIFACTS,
-        inference: DUAL_PASS_MIXED_SCRIPT_INFERENCE,
     },
     CatalogSpec {
         id: "large-v3-q5_0",
@@ -459,9 +385,6 @@ pub fn delete_model(data_dir: &Path, model_id: &str) -> Result<(), String> {
         find_spec(model_id).ok_or_else(|| format!("Unknown model id '{model_id}'."))?;
     let dir = models_dir(data_dir);
     for artifact in spec.artifacts {
-        if artifact.shared {
-            continue;
-        }
         let path = dir.join(artifact.filename);
         if path.exists() {
             fs::remove_file(&path)
@@ -646,7 +569,7 @@ mod tests {
     fn every_catalog_model_is_directly_downloadable_with_explicit_role() {
         let dir = unique_temp_dir("catalog");
         let entries = list_models(&dir, GpuBackend::Vulkan);
-        assert_eq!(entries.len(), 8);
+        assert_eq!(entries.len(), 7);
         assert!(entries
             .iter()
             .all(|m| m.download_url.starts_with("https://huggingface.co/")));
@@ -671,7 +594,7 @@ mod tests {
         let ids: Vec<&str> = entries.iter().map(|m| m.id.as_str()).collect();
         assert!(ids.contains(&"large-v3-turbo-q5_0"));
         assert!(ids.contains(&"gemma-4-e2b-audio"));
-        assert!(ids.contains(&"dual-pass-mixed-script"));
+        assert!(!ids.contains(&"dual-pass-mixed-script"));
         assert!(ids.contains(&"large-v3-q5_0"));
         assert!(ids.contains(&"bengaliai-whisper-medium"));
         assert!(ids.contains(&"bengaliai-whisper-medium-f16"));
@@ -713,7 +636,7 @@ mod tests {
     }
 
     #[test]
-    fn gemma4_and_dual_pass_require_all_artifacts_and_llama_runtime() {
+    fn gemma4_requires_all_artifacts_and_llama_runtime() {
         let dir = unique_temp_dir("llama_profiles");
         let mdir = models_dir(&dir);
         fs::create_dir_all(&mdir).unwrap();
@@ -731,27 +654,6 @@ mod tests {
         assert!(model_p.ends_with("gemma-4-E2B-it-Q4_0.gguf"));
         assert!(mmproj_p.ends_with("mmproj-gemma-4-E2B-it-Q8_0.gguf"));
         assert!(resolve_meeting_model(&dir, "gemma-4-e2b-audio").is_err());
-
-        // Dual-Pass Mixed-Script requires BN Whisper + Turbo Whisper + Qwen3 fuser + runtime
-        fs::write(mdir.join("bengaliai-whisper-medium.bin"), b"bn").unwrap();
-        fs::write(mdir.join("ggml-large-v3-turbo-q5_0.bin"), b"en").unwrap();
-        fs::write(mdir.join("Qwen3-1.7B-Q4_K_M.gguf"), b"q3").unwrap();
-
-        let dp =
-            resolve_dictation_model(&dir, "dual-pass-mixed-script", GpuBackend::Vulkan).unwrap();
-        assert_eq!(dp.inference.engine, ModelEngine::DualPassWhisperLlama);
-        let (bn_m, en_m, fuser_p) = dp.dual_pass_components().expect("dual pass components");
-        assert_eq!(bn_m.inference.language, Some("bn"));
-        assert!(bn_m.inference.no_timestamps());
-        assert_eq!(en_m.inference.role, ModelRole::CodeSwitch);
-        assert!(fuser_p.ends_with("Qwen3-1.7B-Q4_K_M.gguf"));
-        assert!(resolve_meeting_model(&dir, "dual-pass-mixed-script").is_err());
-
-        // Deleting dual-pass preserves shared Whisper models
-        delete_model(&dir, "dual-pass-mixed-script").unwrap();
-        assert!(!mdir.join("Qwen3-1.7B-Q4_K_M.gguf").exists());
-        assert!(mdir.join("bengaliai-whisper-medium.bin").is_file());
-        assert!(mdir.join("ggml-large-v3-turbo-q5_0.bin").is_file());
 
         let _ = fs::remove_dir_all(&dir);
     }

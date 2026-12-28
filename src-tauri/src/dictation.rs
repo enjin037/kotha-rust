@@ -240,7 +240,7 @@ fn prewarm_local_worker(
                 llama_mgr.unload();
                 let path = model.path.clone();
                 let _ = tauri::async_runtime::spawn_blocking(move || {
-                    whisper_mgr.prewarm(&path, 1);
+                    whisper_mgr.prewarm(&path);
                 })
                 .await;
             }
@@ -250,23 +250,6 @@ fn prewarm_local_worker(
                     llama_mgr
                         .prewarm(&data_dir, gpu_backend, model_path, Some(mmproj_path))
                         .await;
-                }
-            }
-            ModelEngine::DualPassWhisperLlama => {
-                if let Some((bn_model, en_model, fuser_path)) = model.dual_pass_components() {
-                    llama_mgr.unload_if_model_differs(fuser_path);
-                    let fuser_owned = fuser_path.to_path_buf();
-                    let w1 = whisper_mgr.clone();
-                    let bn_path = bn_model.path.clone();
-                    let en_path = en_model.path.clone();
-                    let whisper_task = tauri::async_runtime::spawn_blocking(move || {
-                        w1.prewarm(&bn_path, 2);
-                        w1.prewarm(&en_path, 2);
-                    });
-                    llama_mgr
-                        .prewarm(&data_dir, gpu_backend, &fuser_owned, None)
-                        .await;
-                    let _ = whisper_task.await;
                 }
             }
         }
@@ -585,120 +568,6 @@ fn stop_dictation(app: &AppHandle) -> DictationStatus {
                             }
                             _ => errors.push(
                                 "gemma 4 e2b-it audio artifacts are incomplete.".to_string(),
-                            ),
-                        }
-                    }
-                    ModelEngine::DualPassWhisperLlama => {
-                        match (
-                            app_handle.path().app_data_dir(),
-                            local_model.dual_pass_components(),
-                        ) {
-                            (Ok(data_dir), Some((bn_model, en_model, fuser_path))) => {
-                                // Free VRAM if llama-server currently holds Gemma 4 (or any model other than the fuser).
-                                llama_mgr.unload_if_model_differs(fuser_path);
-                                let audio_for_dual = trimmed_audio.clone();
-                                let vocab = session.settings.custom_vocabulary.clone();
-                                let en_prompt = en_model.build_initial_prompt(&vocab);
-                                let bn_prompt = bn_model.build_initial_prompt(&vocab);
-                                let whisper_for_passes = whisper_mgr.clone();
-
-                                // Run Bengali.AI and Whisper Turbo in parallel on two warm workers (no reload thrashing).
-                                let dual_res = tauri::async_runtime::spawn_blocking(move || {
-                                    std::thread::scope(|s| {
-                                        let h_bn = s.spawn(|| {
-                                            whisper_for_passes.transcribe_with_pool(
-                                                &bn_model,
-                                                &audio_for_dual,
-                                                bn_prompt.as_deref(),
-                                                2,
-                                            )
-                                        });
-                                        let h_en = s.spawn(|| {
-                                            whisper_for_passes.transcribe_with_pool(
-                                                &en_model,
-                                                &audio_for_dual,
-                                                en_prompt.as_deref(),
-                                                2,
-                                            )
-                                        });
-                                        let (draft_bn, _) = h_bn
-                                            .join()
-                                            .map_err(|_| "bn whisper thread panicked".to_string())??;
-                                        let (draft_en, _) = h_en
-                                            .join()
-                                            .map_err(|_| "en whisper thread panicked".to_string())??;
-                                        Ok::<(String, String), String>((draft_bn, draft_en))
-                                    })
-                                })
-                                .await;
-
-                                match dual_res {
-                                    Ok(Ok((draft_bn, draft_en)))
-                                        if !draft_bn.trim().is_empty()
-                                            || !draft_en.trim().is_empty() =>
-                                    {
-                                        let fuse_attempt = llama_mgr
-                                            .fuse_dual_pass_transcript(
-                                                &data_dir,
-                                                gpu_backend,
-                                                fuser_path,
-                                                &draft_bn,
-                                                &draft_en,
-                                                &vocab,
-                                                local_model.inference.normalize_nfc,
-                                            )
-                                            .await;
-
-                                        // If 6 GB VRAM was tight while Whisper was resident, unload Whisper and retry fusion once.
-                                        let fuse_res = match fuse_attempt {
-                                            Ok(ok) => Ok(ok),
-                                            Err(_) => {
-                                                whisper_mgr.unload();
-                                                llama_mgr
-                                                    .fuse_dual_pass_transcript(
-                                                        &data_dir,
-                                                        gpu_backend,
-                                                        fuser_path,
-                                                        &draft_bn,
-                                                        &draft_en,
-                                                        &vocab,
-                                                        local_model.inference.normalize_nfc,
-                                                    )
-                                                    .await
-                                            }
-                                        };
-
-                                        match fuse_res {
-                                            Ok((fused, device)) if !fused.trim().is_empty() => {
-                                                final_text = fused.trim().to_string();
-                                                engine_kind =
-                                                    classify_local_engine(&device, gpu_backend);
-                                                backend_used =
-                                                    format!("dual-pass ({})", device.to_lowercase());
-                                            }
-                                            _ => {
-                                                let fallback = if !draft_en.trim().is_empty() {
-                                                    draft_en.trim().to_string()
-                                                } else {
-                                                    draft_bn.trim().to_string()
-                                                };
-                                                final_text = fallback;
-                                                engine_kind = EngineKind::Vulkan;
-                                                backend_used =
-                                                    "dual-pass (whisper fallback)".to_string();
-                                            }
-                                        }
-                                    }
-                                    Ok(Ok(_)) => {}
-                                    Ok(Err(err)) => {
-                                        errors.push(format!("dual-pass whisper: {err}"))
-                                    }
-                                    Err(join_err) => errors
-                                        .push(format!("dual-pass join error: {join_err}")),
-                                }
-                            }
-                            _ => errors.push(
-                                "dual-pass mixed-script artifacts are incomplete.".to_string(),
                             ),
                         }
                     }

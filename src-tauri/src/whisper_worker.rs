@@ -82,8 +82,8 @@ impl RunningWorker {
 
 #[derive(Clone, Default)]
 pub struct WhisperWorkerManager {
-    /// Holds up to 2 warm isolated child workers (1 for normal Whisper, 2 for parallel Dual-Pass).
-    inner: Arc<Mutex<Vec<Arc<Mutex<RunningWorker>>>>>,
+    /// Holds the single warm isolated `kotha-whisper-worker` child process.
+    inner: Arc<Mutex<Option<Arc<Mutex<RunningWorker>>>>>,
 }
 
 fn find_worker_binary() -> Result<PathBuf, String> {
@@ -176,16 +176,11 @@ impl WhisperWorkerManager {
 
     pub fn status(&self) -> WorkerStatusInfo {
         let guard = self.inner.lock().expect("worker mutex poisoned");
-        if let Some(first) = guard.first() {
-            if let Ok(w) = first.try_lock() {
-                let device = if guard.len() > 1 {
-                    format!("{} · {} workers", w.device, guard.len())
-                } else {
-                    w.device.clone()
-                };
+        if let Some(worker_arc) = guard.as_ref() {
+            if let Ok(w) = worker_arc.try_lock() {
                 return WorkerStatusInfo {
                     running: true,
-                    device: Some(device),
+                    device: Some(w.device.clone()),
                     model_path: Some(w.model_path.display().to_string()),
                 };
             }
@@ -203,101 +198,64 @@ impl WhisperWorkerManager {
     }
 
     pub fn unload(&self) {
-        let workers: Vec<Arc<Mutex<RunningWorker>>> = {
+        let worker = {
             let mut guard = self.inner.lock().expect("worker mutex poisoned");
-            std::mem::take(&mut *guard)
+            guard.take()
         };
-        if !workers.is_empty() {
-            for w_arc in workers {
-                if let Ok(mut w) = w_arc.lock() {
-                    w.shutdown_in_place();
-                }
-            }
-            eprintln!("[kotha Worker] Unloaded local GPU worker(s) (0 MB VRAM).");
-        }
-    }
-
-    /// Unload child workers that have been idle for at least `idle_timeout`.
-    pub fn unload_if_idle(&self, idle_timeout: Duration) -> bool {
-        let mut to_shutdown = Vec::new();
-        {
-            let mut guard = self.inner.lock().expect("worker mutex poisoned");
-            guard.retain(|w_arc| {
-                let is_idle = w_arc
-                    .try_lock()
-                    .is_ok_and(|w| w.last_used.elapsed() >= idle_timeout);
-                if is_idle {
-                    to_shutdown.push(w_arc.clone());
-                    false
-                } else {
-                    true
-                }
-            });
-        }
-        let unloaded = !to_shutdown.is_empty();
-        for w_arc in to_shutdown {
+        if let Some(w_arc) = worker {
             if let Ok(mut w) = w_arc.lock() {
                 w.shutdown_in_place();
             }
+            eprintln!("[kotha Worker] Unloaded local GPU worker (0 MB VRAM).");
         }
-        if unloaded {
-            eprintln!(
-                "[kotha Worker] Idle timeout ({}s) reached — terminated worker(s) for 0 MB VRAM D3cold sleep.",
-                idle_timeout.as_secs()
-            );
-        }
-        unloaded
     }
 
-    fn acquire_worker(
-        &self,
-        model_path: &Path,
-        max_resident: usize,
-    ) -> Result<Arc<Mutex<RunningWorker>>, String> {
-        let mut evicted = Vec::new();
-        {
+    /// Unload child worker if it has been idle for at least `idle_timeout`.
+    pub fn unload_if_idle(&self, idle_timeout: Duration) -> bool {
+        let to_shutdown = {
             let mut guard = self.inner.lock().expect("worker mutex poisoned");
-            // Drop any dead workers first.
-            guard.retain(|w_arc| {
+            let is_idle = guard.as_ref().is_some_and(|w_arc| {
                 w_arc
                     .try_lock()
-                    .map(|mut w| w.child.try_wait().ok().flatten().is_none())
-                    .unwrap_or(true)
+                    .is_ok_and(|w| w.last_used.elapsed() >= idle_timeout)
             });
-
-            // Reuse existing live worker for this exact model path.
-            if let Some(existing) = guard.iter().find(|w_arc| {
-                w_arc
-                    .try_lock()
-                    .is_ok_and(|w| w.model_path == model_path)
-            }) {
-                let hit = existing.clone();
-                // If max_resident == 1, evict any other resident models.
-                if max_resident == 1 && guard.len() > 1 {
-                    guard.retain(|w_arc| {
-                        let keep = Arc::ptr_eq(w_arc, &hit);
-                        if !keep {
-                            evicted.push(w_arc.clone());
-                        }
-                        keep
-                    });
-                }
-                drop(guard);
-                for old in evicted {
-                    if let Ok(mut w) = old.lock() {
-                        w.shutdown_in_place();
-                    }
-                }
-                return Ok(hit);
+            if is_idle {
+                guard.take()
+            } else {
+                None
             }
-
-            // Evict oldest workers to stay within max_resident before spawning.
-            while guard.len() >= max_resident.max(1) {
-                evicted.push(guard.remove(0));
+        };
+        if let Some(w_arc) = to_shutdown {
+            if let Ok(mut w) = w_arc.lock() {
+                w.shutdown_in_place();
             }
+            eprintln!(
+                "[kotha Worker] Idle timeout ({}s) reached — terminated worker for 0 MB VRAM D3cold sleep.",
+                idle_timeout.as_secs()
+            );
+            return true;
         }
+        false
+    }
 
-        for old in evicted {
+    fn acquire_worker(&self, model_path: &Path) -> Result<Arc<Mutex<RunningWorker>>, String> {
+        let evicted = {
+            let mut guard = self.inner.lock().expect("worker mutex poisoned");
+            if let Some(existing) = guard.as_ref() {
+                let alive_same_model = existing
+                    .try_lock()
+                    .map(|mut w| {
+                        w.child.try_wait().ok().flatten().is_none() && w.model_path == model_path
+                    })
+                    .unwrap_or(false);
+                if alive_same_model {
+                    return Ok(existing.clone());
+                }
+            }
+            guard.take()
+        };
+
+        if let Some(old) = evicted {
             if let Ok(mut w) = old.lock() {
                 w.shutdown_in_place();
             }
@@ -305,18 +263,26 @@ impl WhisperWorkerManager {
 
         let fresh = Arc::new(Mutex::new(Self::spawn_worker(model_path)?));
         let mut guard = self.inner.lock().expect("worker mutex poisoned");
-        guard.push(fresh.clone());
+        let replaced = guard.replace(fresh.clone());
+        drop(guard);
+        if let Some(old) = replaced {
+            if let Ok(mut w) = old.lock() {
+                w.shutdown_in_place();
+            }
+        }
         Ok(fresh)
     }
 
     fn remove_worker(&self, target: &Arc<Mutex<RunningWorker>>) {
         let mut guard = self.inner.lock().expect("worker mutex poisoned");
-        guard.retain(|w_arc| !Arc::ptr_eq(w_arc, target));
+        if guard.as_ref().is_some_and(|w| Arc::ptr_eq(w, target)) {
+            guard.take();
+        }
     }
 
     /// Pre-warm a Whisper worker in the background while the user speaks.
-    pub fn prewarm(&self, model_path: &Path, max_resident: usize) {
-        let _ = self.acquire_worker(model_path, max_resident);
+    pub fn prewarm(&self, model_path: &Path) {
+        let _ = self.acquire_worker(model_path);
     }
 
     fn open_whisper_log(model_path: &Path) -> Stdio {
@@ -421,7 +387,6 @@ impl WhisperWorkerManager {
     }
 
     /// Transcribe short 16 kHz mono f32 audio (dictation) using an isolated local Vulkan/CPU worker.
-    /// `max_resident` is 1 for standard Whisper and 2 for warm Dual-Pass.
     /// Returns `(text, active_device)`.
     pub fn transcribe(
         &self,
@@ -429,17 +394,7 @@ impl WhisperWorkerManager {
         samples_16k: &[f32],
         initial_prompt: Option<&str>,
     ) -> Result<(String, String), String> {
-        self.transcribe_with_pool(model, samples_16k, initial_prompt, 1)
-    }
-
-    pub fn transcribe_with_pool(
-        &self,
-        model: &ResolvedLocalModel,
-        samples_16k: &[f32],
-        initial_prompt: Option<&str>,
-        max_resident: usize,
-    ) -> Result<(String, String), String> {
-        let worker_arc = self.acquire_worker(&model.path, max_resident)?;
+        let worker_arc = self.acquire_worker(&model.path)?;
         let mut worker = worker_arc.lock().expect("worker instance mutex poisoned");
 
         let req = build_transcribe_request(samples_16k, &model.inference, initial_prompt);
@@ -507,7 +462,7 @@ impl WhisperWorkerManager {
     {
         let temp_path = write_temp_f32_file(samples_16k)?;
         let result = (|| {
-            let worker_arc = self.acquire_worker(&model.path, 1)?;
+            let worker_arc = self.acquire_worker(&model.path)?;
             let mut worker = worker_arc.lock().expect("worker instance mutex poisoned");
 
             let req =

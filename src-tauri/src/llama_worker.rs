@@ -406,52 +406,6 @@ fn build_gemma4_audio_payload(wav_bytes: &[u8], custom_vocabulary: &[String]) ->
     })
 }
 
-fn build_dual_pass_fusion_payload(
-    draft_bn: &str,
-    draft_en: &str,
-    custom_vocabulary: &[String],
-) -> serde_json::Value {
-    let vocab = custom_vocabulary
-        .iter()
-        .map(|s| s.trim())
-        .filter(|s| !s.is_empty())
-        .collect::<Vec<_>>()
-        .join(", ");
-
-    let mut system_prompt = String::from(
-        "You fuse two ASR transcripts of the SAME Bangladeshi Bengali + English utterance into one clean Mixed-Script transcript.\n\
-Rules:\n\
-1. Trust Draft_BN for Bengali words (native বাংলা script).\n\
-2. Trust Draft_EN for English words, technical terms, and numbers (Latin script).\n\
-3. Restore natural punctuation (।, ?, ,) without translating or paraphrasing.\n\
-4. Output ONLY the final fused transcript.\n\
-Example:\n\
-Draft_BN: আজকের ডিপ্লয়মেন্ট টা প্রোডাকশন এ পুশ করেছি\n\
-Draft_EN: ajker deployment ta production e push korechi\n\
-Output: আজকের deployment টা production এ push করেছি।",
-    );
-    if !vocab.is_empty() {
-        system_prompt.push_str(&format!("\nCustom vocabulary: {vocab}"));
-    }
-
-    let user_msg = format!("Draft_BN: {draft_bn}\nDraft_EN: {draft_en}\nOutput:");
-    let max_tokens =
-        ((draft_bn.chars().count().max(draft_en.chars().count()) * 2).clamp(128, 512)) as u32;
-
-    serde_json::json!({
-        "model": "qwen3-fuser",
-        "temperature": 0.0,
-        "max_tokens": max_tokens,
-        "chat_template_kwargs": {
-            "enable_thinking": false
-        },
-        "messages": [
-            { "role": "system", "content": system_prompt },
-            { "role": "user", "content": user_msg }
-        ]
-    })
-}
-
 fn trim_prefix_output(s: &str) -> &str {
     s.strip_prefix("Output:")
         .or_else(|| s.strip_prefix("Transcript:"))
@@ -478,24 +432,6 @@ fn clean_llm_output(raw: &str, normalize_nfc: bool) -> String {
     } else {
         cleaned.to_string()
     }
-}
-
-fn sanitize_fused_output(raw: &str, draft_bn: &str, draft_en: &str, normalize_nfc: bool) -> String {
-    let cleaned = clean_llm_output(raw, normalize_nfc);
-    let max_draft_len = draft_bn.chars().count().max(draft_en.chars().count()).max(16);
-    if cleaned.is_empty() || cleaned.chars().count() > (max_draft_len * 3) {
-        let fallback = if !draft_en.trim().is_empty() {
-            draft_en.trim()
-        } else {
-            draft_bn.trim()
-        };
-        return if normalize_nfc {
-            fallback.nfc().collect()
-        } else {
-            fallback.to_string()
-        };
-    }
-    cleaned
 }
 
 #[derive(Debug, Deserialize)]
@@ -542,25 +478,6 @@ impl LlamaWorkerManager {
         if let Some(s) = server {
             s.shutdown();
             eprintln!("[kotha LLM Worker] Unloaded llama-server (0 MB VRAM).");
-        }
-    }
-
-    /// Unload llama-server if it is currently holding a different model (e.g. Gemma 4 before Dual-Pass Whisper).
-    pub fn unload_if_model_differs(&self, expected_model_path: &Path) {
-        let server = {
-            let mut guard = self.inner.lock().expect("llama worker mutex poisoned");
-            let differs = guard.as_ref().is_some_and(|w| {
-                w.config.model_path != expected_model_path || w.config.mmproj_path.is_some()
-            });
-            if differs {
-                guard.take()
-            } else {
-                None
-            }
-        };
-        if let Some(s) = server {
-            s.shutdown();
-            eprintln!("[kotha LLM Worker] Unloaded prior llama-server model to free VRAM.");
         }
     }
 
@@ -878,33 +795,6 @@ impl LlamaWorkerManager {
             format!("{device} · gemma-4-e2b"),
         ))
     }
-
-    pub async fn fuse_dual_pass_transcript(
-        &self,
-        data_dir: &Path,
-        backend: GpuBackend,
-        fuser_model_path: &Path,
-        draft_bn: &str,
-        draft_en: &str,
-        custom_vocabulary: &[String],
-        normalize_nfc: bool,
-    ) -> Result<(String, String), String> {
-        let (port, device) = self
-            .ensure_server(
-                data_dir,
-                LlamaServerConfig {
-                    backend,
-                    model_path: fuser_model_path.to_path_buf(),
-                    mmproj_path: None,
-                },
-            )
-            .await?;
-
-        let payload = build_dual_pass_fusion_payload(draft_bn, draft_en, custom_vocabulary);
-        let raw = self.post_completion(port, &payload).await?;
-        let fused = sanitize_fused_output(&raw, draft_bn, draft_en, normalize_nfc);
-        Ok((fused, format!("{device} · dual-pass + qwen3")))
-    }
 }
 
 #[cfg(test)]
@@ -977,18 +867,12 @@ Available devices:
     }
 
     #[test]
-    fn sanitizes_fused_output_strips_think_tags_and_normalizes_nfc() {
-        let out = sanitize_fused_output(
+    fn clean_llm_output_strips_think_tags_and_normalizes_nfc() {
+        let out = clean_llm_output(
             "<think>reasoning</think>\nOutput: আজকের deployment টা production এ \u{09AF}\u{09BC} push করেছি।",
-            "আজকের ডিপ্লয়মেন্ট টা প্রোডাকশন এ পুশ করেছি",
-            "ajker deployment ta production e push korechi",
             true,
         );
         assert_eq!(out, "আজকের deployment টা production এ য় push করেছি।");
-
-        let runaway = "Explanation: ".repeat(40);
-        let fallback = sanitize_fused_output(&runaway, "বাংলা", "deployment push", true);
-        assert_eq!(fallback, "deployment push");
     }
 
     #[test]

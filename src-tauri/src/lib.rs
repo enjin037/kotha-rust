@@ -11,6 +11,7 @@ mod paste;
 mod secrets;
 mod settings;
 mod state;
+mod updater;
 mod whisper_worker;
 
 use diarization::DiarizationStatus;
@@ -19,19 +20,63 @@ use llama_worker::LlamaWorkerManager;
 use meetings::{MeetingJobRequest, MeetingJobResult};
 use models::ModelCatalogEntry;
 use serde::Serialize;
-use settings::AppSettings;
+use settings::{AppSettings, OutputStyle, TranscriptionMode};
 use state::{DictationState, DictationStatus};
 use std::time::Duration;
 use tauri::{
-    menu::{Menu, MenuItem, PredefinedMenuItem},
+    menu::{CheckMenuItem, Menu, MenuItem, PredefinedMenuItem},
     tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent},
-    AppHandle, Emitter, Manager, State, WindowEvent,
+    AppHandle, Emitter, Manager, State, WindowEvent, Wry,
 };
 use tauri_plugin_global_shortcut::{Code, GlobalShortcutExt, Modifiers, Shortcut, ShortcutState};
+use updater::{UpdateCheckResult, EVENT_UPDATE_DOWNLOAD_PROGRESS};
 use whisper_worker::{WhisperWorkerManager, WorkerStatusInfo};
 
 const EVENT_MODEL_DOWNLOAD_PROGRESS: &str = "model-download-progress";
 const EVENT_DIARIZATION_DOWNLOAD_PROGRESS: &str = "diarization-download-progress";
+const EVENT_SETTINGS_CHANGED: &str = "settings-changed";
+
+struct TrayMenuHandles {
+    mode_auto: CheckMenuItem<Wry>,
+    mode_cloud: CheckMenuItem<Wry>,
+    mode_local: CheckMenuItem<Wry>,
+    style_mixed: CheckMenuItem<Wry>,
+    style_clean_bangla: CheckMenuItem<Wry>,
+    style_romanized: CheckMenuItem<Wry>,
+    phonetic_keyboard: CheckMenuItem<Wry>,
+}
+
+fn sync_tray_menu(app: &AppHandle, s: &AppSettings) {
+    if let Some(handles) = app.try_state::<TrayMenuHandles>() {
+        let _ = handles.mode_auto.set_checked(s.mode == TranscriptionMode::Auto);
+        let _ = handles.mode_cloud.set_checked(s.mode == TranscriptionMode::Cloud);
+        let _ = handles.mode_local.set_checked(s.mode == TranscriptionMode::Local);
+        let _ = handles
+            .style_mixed
+            .set_checked(s.output_style == OutputStyle::MixedScript);
+        let _ = handles
+            .style_clean_bangla
+            .set_checked(s.output_style == OutputStyle::CleanBangla);
+        let _ = handles
+            .style_romanized
+            .set_checked(s.output_style == OutputStyle::Romanized);
+        let _ = handles
+            .phonetic_keyboard
+            .set_checked(s.phonetic_keyboard_enabled);
+    }
+}
+
+fn update_settings_from_tray(app: &AppHandle, mutate: impl FnOnce(&mut AppSettings)) {
+    let Ok(config_dir) = app.path().app_config_dir() else {
+        return;
+    };
+    let mut current = settings::load_settings(&config_dir).unwrap_or_default();
+    mutate(&mut current);
+    if let Ok(saved) = settings::save_settings(&config_dir, current) {
+        sync_tray_menu(app, &saved);
+        let _ = app.emit(EVENT_SETTINGS_CHANGED, &saved);
+    }
+}
 
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -91,6 +136,8 @@ fn save_settings(app: AppHandle, new_settings: AppSettings) -> Result<AppSetting
     if prev.is_some_and(|p| p.gpu_backend != saved.gpu_backend) {
         app.state::<LlamaWorkerManager>().unload();
     }
+    sync_tray_menu(&app, &saved);
+    let _ = app.emit(EVENT_SETTINGS_CHANGED, &saved);
     Ok(saved)
 }
 
@@ -226,6 +273,32 @@ async fn transcribe_meeting(
     meetings::run_meeting_job(app, request).await
 }
 
+#[tauri::command]
+async fn check_for_updates(app: AppHandle) -> Result<UpdateCheckResult, String> {
+    let current_version = app.package_info().version.to_string();
+    updater::check_for_updates(&current_version).await
+}
+
+#[tauri::command]
+async fn download_and_launch_update(
+    app: AppHandle,
+    download_url: String,
+    filename: String,
+) -> Result<String, String> {
+    let current_version = app.package_info().version.to_string();
+    let app_for_progress = app.clone();
+    let launched = updater::download_and_launch_update(
+        &current_version,
+        &download_url,
+        &filename,
+        move |progress| {
+            let _ = app_for_progress.emit(EVENT_UPDATE_DOWNLOAD_PROGRESS, progress);
+        },
+    )
+    .await?;
+    Ok(launched.display().to_string())
+}
+
 fn spawn_worker_idle_watchdog(app: AppHandle) {
     tauri::async_runtime::spawn(async move {
         let mut interval = tokio::time::interval(Duration::from_secs(15));
@@ -257,12 +330,81 @@ fn spawn_worker_idle_watchdog(app: AppHandle) {
 }
 
 fn setup_tray(app: &tauri::App) -> tauri::Result<()> {
+    let initial = app
+        .path()
+        .app_config_dir()
+        .ok()
+        .and_then(|dir| settings::load_settings(&dir).ok())
+        .unwrap_or_default();
+
     let show_item = MenuItem::with_id(app, "show_hide", "show / hide kotha", true, None::<&str>)?;
     let toggle_item = MenuItem::with_id(
         app,
         "toggle_dictation",
         "toggle dictation (ctrl+alt+space)",
         true,
+        None::<&str>,
+    )?;
+    let sep_actions = PredefinedMenuItem::separator(app)?;
+
+    let mode_auto = CheckMenuItem::with_id(
+        app,
+        "mode_auto",
+        "mode: auto",
+        true,
+        initial.mode == TranscriptionMode::Auto,
+        None::<&str>,
+    )?;
+    let mode_cloud = CheckMenuItem::with_id(
+        app,
+        "mode_cloud",
+        "mode: cloud",
+        true,
+        initial.mode == TranscriptionMode::Cloud,
+        None::<&str>,
+    )?;
+    let mode_local = CheckMenuItem::with_id(
+        app,
+        "mode_local",
+        "mode: local gpu",
+        true,
+        initial.mode == TranscriptionMode::Local,
+        None::<&str>,
+    )?;
+    let sep_modes = PredefinedMenuItem::separator(app)?;
+
+    let style_mixed = CheckMenuItem::with_id(
+        app,
+        "style_mixed",
+        "style: mixed script",
+        true,
+        initial.output_style == OutputStyle::MixedScript,
+        None::<&str>,
+    )?;
+    let style_clean_bangla = CheckMenuItem::with_id(
+        app,
+        "style_clean_bangla",
+        "style: clean bangla",
+        true,
+        initial.output_style == OutputStyle::CleanBangla,
+        None::<&str>,
+    )?;
+    let style_romanized = CheckMenuItem::with_id(
+        app,
+        "style_romanized",
+        "style: romanized",
+        true,
+        initial.output_style == OutputStyle::Romanized,
+        None::<&str>,
+    )?;
+    let sep_styles = PredefinedMenuItem::separator(app)?;
+
+    let phonetic_keyboard = CheckMenuItem::with_id(
+        app,
+        "phonetic_keyboard",
+        "phonetic keyboard",
+        true,
+        initial.phonetic_keyboard_enabled,
         None::<&str>,
     )?;
     let unload_item = MenuItem::with_id(
@@ -272,13 +414,39 @@ fn setup_tray(app: &tauri::App) -> tauri::Result<()> {
         true,
         None::<&str>,
     )?;
-    let separator = PredefinedMenuItem::separator(app)?;
+    let sep_quit = PredefinedMenuItem::separator(app)?;
     let quit_item = MenuItem::with_id(app, "quit", "quit kotha", true, None::<&str>)?;
 
     let menu = Menu::with_items(
         app,
-        &[&show_item, &toggle_item, &unload_item, &separator, &quit_item],
+        &[
+            &show_item,
+            &toggle_item,
+            &sep_actions,
+            &mode_auto,
+            &mode_cloud,
+            &mode_local,
+            &sep_modes,
+            &style_mixed,
+            &style_clean_bangla,
+            &style_romanized,
+            &sep_styles,
+            &phonetic_keyboard,
+            &unload_item,
+            &sep_quit,
+            &quit_item,
+        ],
     )?;
+
+    app.manage(TrayMenuHandles {
+        mode_auto,
+        mode_cloud,
+        mode_local,
+        style_mixed,
+        style_clean_bangla,
+        style_romanized,
+        phonetic_keyboard,
+    });
 
     let mut builder = TrayIconBuilder::with_id(TRAY_ID)
         .menu(&menu)
@@ -288,6 +456,29 @@ fn setup_tray(app: &tauri::App) -> tauri::Result<()> {
             "show_hide" => toggle_main_window(app),
             "toggle_dictation" => {
                 dictation::toggle_dictation(app);
+            }
+            "mode_auto" => {
+                update_settings_from_tray(app, |s| s.mode = TranscriptionMode::Auto);
+            }
+            "mode_cloud" => {
+                update_settings_from_tray(app, |s| s.mode = TranscriptionMode::Cloud);
+            }
+            "mode_local" => {
+                update_settings_from_tray(app, |s| s.mode = TranscriptionMode::Local);
+            }
+            "style_mixed" => {
+                update_settings_from_tray(app, |s| s.output_style = OutputStyle::MixedScript);
+            }
+            "style_clean_bangla" => {
+                update_settings_from_tray(app, |s| s.output_style = OutputStyle::CleanBangla);
+            }
+            "style_romanized" => {
+                update_settings_from_tray(app, |s| s.output_style = OutputStyle::Romanized);
+            }
+            "phonetic_keyboard" => {
+                update_settings_from_tray(app, |s| {
+                    s.phonetic_keyboard_enabled = !s.phonetic_keyboard_enabled;
+                });
             }
             "unload_worker" => {
                 app.state::<WhisperWorkerManager>().unload();
@@ -372,6 +563,8 @@ pub fn run() {
             get_diarization_status,
             download_diarization_models,
             transcribe_meeting,
+            check_for_updates,
+            download_and_launch_update,
         ])
         .run(tauri::generate_context!())
         .expect("error while running Kotha");

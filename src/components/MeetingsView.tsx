@@ -4,6 +4,7 @@ import { listen } from "@tauri-apps/api/event";
 import { getCurrentWebview } from "@tauri-apps/api/webview";
 import { open } from "@tauri-apps/plugin-dialog";
 import type {
+  AppSettings,
   DiarizationDownloadPayload,
   DiarizationStatus,
   MeetingJobResult,
@@ -20,19 +21,27 @@ import {
 import { InfoBar } from "./InfoBar";
 
 interface MeetingsViewProps {
+  settings: AppSettings;
   hasApiKey: boolean;
+  diarStatus: DiarizationStatus | null;
+  diarDownloading: DiarizationDownloadPayload | null;
+  onDownloadDiarization: () => Promise<void>;
   onGoToSettings: () => void;
 }
 
-export function MeetingsView({ hasApiKey, onGoToSettings }: MeetingsViewProps) {
+export function MeetingsView({
+  settings,
+  hasApiKey,
+  diarStatus,
+  diarDownloading,
+  onDownloadDiarization,
+  onGoToSettings,
+}: MeetingsViewProps) {
   const [selectedPath, setSelectedPath] = useState<string | null>(null);
   const [isDragging, setIsDragging] = useState<boolean>(false);
-  const [cloud, setCloud] = useState<boolean>(false);
-  const [diarize, setDiarize] = useState<boolean>(true);
-  const [polish, setPolish] = useState<boolean>(false);
-
-  const [diarStatus, setDiarStatus] = useState<DiarizationStatus | null>(null);
-  const [diarDownloading, setDiarDownloading] = useState<DiarizationDownloadPayload | null>(null);
+  const [cloud, setCloud] = useState<boolean>(settings.meetingCloud);
+  const [diarize, setDiarize] = useState<boolean>(settings.meetingDiarize);
+  const [polish, setPolish] = useState<boolean>(settings.meetingPolish);
 
   const [running, setRunning] = useState<boolean>(false);
   const [progress, setProgress] = useState<MeetingProgressEvent | null>(null);
@@ -41,18 +50,24 @@ export function MeetingsView({ hasApiKey, onGoToSettings }: MeetingsViewProps) {
   const [copied, setCopied] = useState<boolean>(false);
 
   useEffect(() => {
+    setCloud(settings.meetingCloud);
+  }, [settings.meetingCloud]);
+
+  useEffect(() => {
+    setDiarize(settings.meetingDiarize);
+  }, [settings.meetingDiarize]);
+
+  useEffect(() => {
+    setPolish(settings.meetingPolish);
+  }, [settings.meetingPolish]);
+
+  useEffect(() => {
     const unlisteners: Array<() => void> = [];
 
     async function setup() {
-      const status = await invoke<DiarizationStatus>("get_diarization_status").catch(() => null);
-      if (status) setDiarStatus(status);
-
       unlisteners.push(
         await listen<MeetingProgressEvent>("meeting-progress", (event) => {
           setProgress(event.payload);
-        }),
-        await listen<DiarizationDownloadPayload>("diarization-download-progress", (event) => {
-          setDiarDownloading(event.payload);
         }),
       );
 
@@ -102,14 +117,10 @@ export function MeetingsView({ hasApiKey, onGoToSettings }: MeetingsViewProps) {
 
   async function handleDownloadDiarization() {
     setError(null);
-    setDiarDownloading({ label: "starting download…", percent: 0 });
     try {
-      const updated = await invoke<DiarizationStatus>("download_diarization_models");
-      setDiarStatus(updated);
+      await onDownloadDiarization();
     } catch (err) {
       setError(String(err).toLowerCase());
-    } finally {
-      setDiarDownloading(null);
     }
   }
 
@@ -268,6 +279,12 @@ export function MeetingsView({ hasApiKey, onGoToSettings }: MeetingsViewProps) {
             className="hairline-progress-fill"
             style={{ transform: `scaleX(${diarDownloading.percent / 100})` }}
           />
+        </div>
+      )}
+
+      {settings.meetingOutputDir && (
+        <div className="mono-caption">
+          output folder: {settings.meetingOutputDir}
         </div>
       )}
 
