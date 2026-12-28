@@ -67,6 +67,8 @@ pub struct AppSettings {
     pub output_style: OutputStyle,
     #[serde(default)]
     pub phonetic_keyboard_enabled: bool,
+    #[serde(default = "default_phonetic_hotkey")]
+    pub phonetic_hotkey: String,
     #[serde(default)]
     pub meeting_cloud: bool,
     #[serde(default = "default_true")]
@@ -79,6 +81,20 @@ pub struct AppSettings {
 
 fn default_hotkey() -> String {
     "Ctrl+Alt+Space".to_string()
+}
+
+pub const DEFAULT_PHONETIC_HOTKEY: &str = "Ctrl+Alt+B";
+
+fn default_phonetic_hotkey() -> String {
+    DEFAULT_PHONETIC_HOTKEY.to_string()
+}
+
+fn normalized_hotkey(raw: &str) -> String {
+    raw.split('+')
+        .map(|part| part.trim().to_ascii_lowercase())
+        .filter(|part| !part.is_empty())
+        .collect::<Vec<_>>()
+        .join("+")
 }
 
 fn default_true() -> bool {
@@ -106,6 +122,7 @@ impl Default for AppSettings {
             worker_idle_unload_secs: default_idle_unload_secs(),
             output_style: OutputStyle::MixedScript,
             phonetic_keyboard_enabled: false,
+            phonetic_hotkey: default_phonetic_hotkey(),
             meeting_cloud: false,
             meeting_diarize: true,
             meeting_polish: false,
@@ -122,8 +139,21 @@ impl AppSettings {
             .map(|term| term.trim().to_string())
             .filter(|term| !term.is_empty())
             .collect();
-        if self.hotkey.trim().is_empty() {
+        self.hotkey = self.hotkey.trim().to_string();
+        if self.hotkey.is_empty() {
             self.hotkey = default_hotkey();
+        }
+        self.phonetic_hotkey = self.phonetic_hotkey.trim().to_string();
+        if self.phonetic_hotkey.is_empty()
+            || normalized_hotkey(&self.phonetic_hotkey) == normalized_hotkey(&self.hotkey)
+        {
+            self.phonetic_hotkey = if normalized_hotkey(DEFAULT_PHONETIC_HOTKEY)
+                == normalized_hotkey(&self.hotkey)
+            {
+                "Ctrl+Shift+B".to_string()
+            } else {
+                default_phonetic_hotkey()
+            };
         }
         if !crate::models::is_known_model_id(self.local_model_id.trim()) {
             self.local_model_id = default_local_model_id();
@@ -201,6 +231,7 @@ mod tests {
             worker_idle_unload_secs: 300,
             output_style: OutputStyle::CleanBangla,
             phonetic_keyboard_enabled: true,
+            phonetic_hotkey: "Ctrl+Shift+B".to_string(),
             meeting_cloud: true,
             meeting_diarize: false,
             meeting_polish: true,
@@ -283,6 +314,7 @@ mod tests {
         let loaded = load_settings(&dir).expect("v0.4.2 settings.json should deserialize cleanly");
         assert_eq!(loaded.output_style, OutputStyle::MixedScript);
         assert!(!loaded.phonetic_keyboard_enabled);
+        assert_eq!(loaded.phonetic_hotkey, DEFAULT_PHONETIC_HOTKEY);
         assert!(!loaded.meeting_cloud);
         assert!(loaded.meeting_diarize);
         assert!(!loaded.meeting_polish);
@@ -299,5 +331,34 @@ mod tests {
         }
         .sanitized();
         assert_eq!(cleaned.meeting_output_dir, None);
+    }
+
+    #[test]
+    fn blank_or_colliding_phonetic_hotkey_sanitizes_safely() {
+        let blank = AppSettings {
+            phonetic_hotkey: "   ".to_string(),
+            ..AppSettings::default()
+        }
+        .sanitized();
+        assert_eq!(blank.phonetic_hotkey, DEFAULT_PHONETIC_HOTKEY);
+
+        let colliding = AppSettings {
+            hotkey: "Ctrl+Alt+Space".to_string(),
+            phonetic_hotkey: "ctrl + alt + space".to_string(),
+            ..AppSettings::default()
+        }
+        .sanitized();
+        assert_eq!(colliding.phonetic_hotkey, DEFAULT_PHONETIC_HOTKEY);
+
+        let colliding_with_default = AppSettings {
+            hotkey: "Ctrl+Alt+B".to_string(),
+            phonetic_hotkey: "ctrl+alt+b".to_string(),
+            ..AppSettings::default()
+        }
+        .sanitized();
+        assert_ne!(
+            colliding_with_default.phonetic_hotkey.to_ascii_lowercase(),
+            colliding_with_default.hotkey.to_ascii_lowercase()
+        );
     }
 }

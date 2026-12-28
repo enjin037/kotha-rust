@@ -16,6 +16,7 @@ export interface AppSettings {
   workerIdleUnloadSecs: number;
   outputStyle: OutputStyle;
   phoneticKeyboardEnabled: boolean;
+  phoneticHotkey: string;
   meetingCloud: boolean;
   meetingDiarize: boolean;
   meetingPolish: boolean;
