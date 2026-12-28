@@ -1,3 +1,4 @@
+use crate::settings::GpuBackend;
 use crate::whisper_worker::WorkerStatusInfo;
 use base64::engine::general_purpose::STANDARD as BASE64;
 use base64::Engine;
@@ -18,18 +19,33 @@ use std::os::windows::process::CommandExt;
 #[cfg(windows)]
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 
-/// Pinned official `ggml-org/llama.cpp` Windows Vulkan x64 release with Gemma 4 audio (`gemma4a`) support.
+/// Pinned official `ggml-org/llama.cpp` Windows releases with Gemma 4 audio (`gemma4a`) support.
 pub const LLAMA_CPP_RELEASE_TAG: &str = "b13740";
 pub const LLAMA_CPP_WIN_VULKAN_URL: &str =
     "https://github.com/ggml-org/llama.cpp/releases/download/b13740/llama-b13740-bin-win-vulkan-x64.zip";
+pub const LLAMA_CPP_WIN_CUDA_URL: &str =
+    "https://github.com/ggml-org/llama.cpp/releases/download/b13740/llama-b13740-bin-win-cuda-12.4-x64.zip";
+pub const LLAMA_CPP_WIN_CUDART_URL: &str =
+    "https://github.com/ggml-org/llama.cpp/releases/download/b13740/cudart-llama-bin-win-cuda-12.4-x64.zip";
 
 const HEALTH_POLL_TIMEOUT: Duration = Duration::from_secs(90);
 const INFERENCE_TIMEOUT: Duration = Duration::from_secs(45);
+/// Offload mmproj to CPU on <=6.5 GiB free VRAM GPUs (e.g. RTX 3060 Laptop 6 GB) to prevent Vulkan/CUDA VRAM spillover.
+const MMPROJ_OFFLOAD_MIN_FREE_MIB: u64 = 6656;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct LlamaServerConfig {
+    backend: GpuBackend,
     model_path: PathBuf,
     mmproj_path: Option<PathBuf>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct DetectedGpuDevice {
+    id: String,
+    name: String,
+    free_mib: u64,
+    is_discrete: bool,
 }
 
 struct RunningLlamaServer {
@@ -52,8 +68,12 @@ pub struct LlamaWorkerManager {
     inner: Arc<Mutex<Option<RunningLlamaServer>>>,
 }
 
-pub fn llama_runtime_dir(data_dir: &Path) -> PathBuf {
-    data_dir.join("runtime").join("llama-vulkan")
+pub fn llama_runtime_dir(data_dir: &Path, backend: GpuBackend) -> PathBuf {
+    let sub = match backend {
+        GpuBackend::Vulkan => "llama-vulkan",
+        GpuBackend::Cuda => "llama-cuda",
+    };
+    data_dir.join("runtime").join(sub)
 }
 
 fn llama_server_filename() -> &'static str {
@@ -64,8 +84,8 @@ fn llama_server_filename() -> &'static str {
     }
 }
 
-pub fn llama_server_binary(data_dir: &Path) -> Option<PathBuf> {
-    let candidate = llama_runtime_dir(data_dir).join(llama_server_filename());
+pub fn llama_server_binary(data_dir: &Path, backend: GpuBackend) -> Option<PathBuf> {
+    let candidate = llama_runtime_dir(data_dir, backend).join(llama_server_filename());
     if fs::metadata(&candidate).is_ok_and(|m| m.is_file() && m.len() > 0) {
         Some(candidate)
     } else {
@@ -82,54 +102,64 @@ fn should_extract_runtime_entry(file_name: &str) -> bool {
         || lower.ends_with(".so")
 }
 
-fn extract_llama_server_zip(zip_path: &Path, dest_dir: &Path) -> Result<PathBuf, String> {
-    fs::create_dir_all(dest_dir)
-        .map_err(|err| format!("Failed creating llama runtime dir {}: {err}", dest_dir.display()))?;
+fn extract_runtime_zips(zip_paths: &[&Path], dest_dir: &Path) -> Result<PathBuf, String> {
+    fs::create_dir_all(dest_dir).map_err(|err| {
+        format!(
+            "Failed creating llama runtime dir {}: {err}",
+            dest_dir.display()
+        )
+    })?;
 
     let staging_dir = dest_dir.join(".staging");
     let _ = fs::remove_dir_all(&staging_dir);
     fs::create_dir_all(&staging_dir)
         .map_err(|err| format!("Failed creating staging dir {}: {err}", staging_dir.display()))?;
 
-    let file = File::open(zip_path)
-        .map_err(|err| format!("Failed opening llama runtime archive {}: {err}", zip_path.display()))?;
-    let mut archive = zip::ZipArchive::new(file)
-        .map_err(|err| format!("Invalid llama runtime zip archive: {err}"))?;
-
     let mut staged_dlls: Vec<String> = Vec::new();
     let mut staged_server_name: Option<String> = None;
 
-    for i in 0..archive.len() {
-        let mut entry = archive
-            .by_index(i)
-            .map_err(|err| format!("Failed reading zip entry #{i}: {err}"))?;
-        if entry.is_dir() {
-            continue;
-        }
-        let Some(enclosed) = entry.enclosed_name() else {
-            continue;
-        };
-        let Some(file_name) = enclosed.file_name().and_then(|n| n.to_str()) else {
-            continue;
-        };
-        if !should_extract_runtime_entry(file_name) {
-            continue;
-        }
+    for zip_path in zip_paths {
+        let file = File::open(zip_path).map_err(|err| {
+            format!(
+                "Failed opening llama runtime archive {}: {err}",
+                zip_path.display()
+            )
+        })?;
+        let mut archive = zip::ZipArchive::new(file)
+            .map_err(|err| format!("Invalid llama runtime zip archive: {err}"))?;
 
-        let staged_path = staging_dir.join(file_name);
-        let mut out_file = File::create(&staged_path)
-            .map_err(|err| format!("Failed creating {}: {err}", staged_path.display()))?;
-        io::copy(&mut entry, &mut out_file)
-            .map_err(|err| format!("Failed extracting {}: {err}", staged_path.display()))?;
-        out_file
-            .flush()
-            .map_err(|err| format!("Failed flushing {}: {err}", staged_path.display()))?;
+        for i in 0..archive.len() {
+            let mut entry = archive
+                .by_index(i)
+                .map_err(|err| format!("Failed reading zip entry #{i}: {err}"))?;
+            if entry.is_dir() {
+                continue;
+            }
+            let Some(enclosed) = entry.enclosed_name() else {
+                continue;
+            };
+            let Some(file_name) = enclosed.file_name().and_then(|n| n.to_str()) else {
+                continue;
+            };
+            if !should_extract_runtime_entry(file_name) {
+                continue;
+            }
 
-        let lower = file_name.to_ascii_lowercase();
-        if lower == "llama-server.exe" || lower == "llama-server" {
-            staged_server_name = Some(file_name.to_string());
-        } else {
-            staged_dlls.push(file_name.to_string());
+            let staged_path = staging_dir.join(file_name);
+            let mut out_file = File::create(&staged_path)
+                .map_err(|err| format!("Failed creating {}: {err}", staged_path.display()))?;
+            io::copy(&mut entry, &mut out_file)
+                .map_err(|err| format!("Failed extracting {}: {err}", staged_path.display()))?;
+            out_file
+                .flush()
+                .map_err(|err| format!("Failed flushing {}: {err}", staged_path.display()))?;
+
+            let lower = file_name.to_ascii_lowercase();
+            if lower == "llama-server.exe" || lower == "llama-server" {
+                staged_server_name = Some(file_name.to_string());
+            } else if !staged_dlls.iter().any(|d| d.eq_ignore_ascii_case(file_name)) {
+                staged_dlls.push(file_name.to_string());
+            }
         }
     }
 
@@ -163,31 +193,17 @@ fn extract_llama_server_zip(zip_path: &Path, dest_dir: &Path) -> Result<PathBuf,
     Ok(server_to)
 }
 
-/// Download and extract the pinned Windows Vulkan `llama-server` runtime on demand.
-pub async fn ensure_llama_runtime<F>(
-    data_dir: &Path,
-    on_progress: F,
-) -> Result<PathBuf, String>
+async fn download_zip_to<F>(
+    client: &reqwest::Client,
+    url: &str,
+    dest_path: &Path,
+    on_progress: &F,
+) -> Result<(), String>
 where
-    F: Fn(u64, Option<u64>) + Send + Sync + 'static,
+    F: Fn(u64, Option<u64>) + Send + Sync,
 {
-    if let Some(existing) = llama_server_binary(data_dir) {
-        return Ok(existing);
-    }
-
-    let runtime_dir = llama_runtime_dir(data_dir);
-    fs::create_dir_all(&runtime_dir)
-        .map_err(|err| format!("Failed creating runtime dir {}: {err}", runtime_dir.display()))?;
-
-    let zip_path = runtime_dir.join(format!("llama-{LLAMA_CPP_RELEASE_TAG}-win-vulkan-x64.zip.part"));
-
-    let client = reqwest::Client::builder()
-        .user_agent("kotha/0.4")
-        .build()
-        .map_err(|err| format!("Failed to build llama runtime download client: {err}"))?;
-
     let response = client
-        .get(LLAMA_CPP_WIN_VULKAN_URL)
+        .get(url)
         .send()
         .await
         .map_err(|err| format!("llama-server runtime download failed: {err}"))?;
@@ -200,8 +216,8 @@ where
     }
 
     let total_bytes = response.content_length();
-    let mut file = File::create(&zip_path)
-        .map_err(|err| format!("Failed creating {}: {err}", zip_path.display()))?;
+    let mut file = File::create(dest_path)
+        .map_err(|err| format!("Failed creating {}: {err}", dest_path.display()))?;
 
     let mut stream = response.bytes_stream();
     let mut downloaded: u64 = 0;
@@ -221,11 +237,120 @@ where
     }
     file.flush()
         .map_err(|err| format!("Failed flushing llama-server zip: {err}"))?;
-    drop(file);
+    Ok(())
+}
 
-    let extract_res = extract_llama_server_zip(&zip_path, &runtime_dir);
-    let _ = fs::remove_file(&zip_path);
-    extract_res
+/// Download and extract the pinned Windows Vulkan or CUDA 12.4 `llama-server` runtime on demand.
+pub async fn ensure_llama_runtime<F>(
+    data_dir: &Path,
+    backend: GpuBackend,
+    on_progress: F,
+) -> Result<PathBuf, String>
+where
+    F: Fn(u64, Option<u64>) + Send + Sync + 'static,
+{
+    if let Some(existing) = llama_server_binary(data_dir, backend) {
+        return Ok(existing);
+    }
+
+    let runtime_dir = llama_runtime_dir(data_dir, backend);
+    fs::create_dir_all(&runtime_dir)
+        .map_err(|err| format!("Failed creating runtime dir {}: {err}", runtime_dir.display()))?;
+
+    let client = reqwest::Client::builder()
+        .user_agent("kotha/0.4")
+        .build()
+        .map_err(|err| format!("Failed to build llama runtime download client: {err}"))?;
+
+    match backend {
+        GpuBackend::Vulkan => {
+            let zip_path =
+                runtime_dir.join(format!("llama-{LLAMA_CPP_RELEASE_TAG}-win-vulkan-x64.zip.part"));
+            download_zip_to(&client, LLAMA_CPP_WIN_VULKAN_URL, &zip_path, &on_progress).await?;
+            let extract_res = extract_runtime_zips(&[zip_path.as_path()], &runtime_dir);
+            let _ = fs::remove_file(&zip_path);
+            extract_res
+        }
+        GpuBackend::Cuda => {
+            let cudart_zip =
+                runtime_dir.join(format!("cudart-{LLAMA_CPP_RELEASE_TAG}-win-cuda-12.4.zip.part"));
+            let server_zip =
+                runtime_dir.join(format!("llama-{LLAMA_CPP_RELEASE_TAG}-win-cuda-12.4.zip.part"));
+            download_zip_to(&client, LLAMA_CPP_WIN_CUDART_URL, &cudart_zip, &on_progress).await?;
+            download_zip_to(&client, LLAMA_CPP_WIN_CUDA_URL, &server_zip, &on_progress).await?;
+            let extract_res =
+                extract_runtime_zips(&[cudart_zip.as_path(), server_zip.as_path()], &runtime_dir);
+            let _ = fs::remove_file(&cudart_zip);
+            let _ = fs::remove_file(&server_zip);
+            extract_res
+        }
+    }
+}
+
+fn parse_list_devices_output(stdout: &str) -> Option<DetectedGpuDevice> {
+    let mut candidates = Vec::new();
+    for line in stdout.lines() {
+        let trimmed = line.trim();
+        let Some((id, rest)) = trimmed.split_once(':') else {
+            continue;
+        };
+        let id = id.trim();
+        if !id.starts_with("Vulkan") && !id.starts_with("CUDA") && !id.starts_with("ROCm") {
+            continue;
+        }
+        let name = rest
+            .split('(')
+            .next()
+            .unwrap_or(rest)
+            .trim()
+            .to_string();
+        let free_mib = rest
+            .rsplit_once(',')
+            .and_then(|(_, tail)| {
+                tail.split_whitespace()
+                    .find_map(|tok| tok.parse::<u64>().ok())
+            })
+            .unwrap_or(0);
+
+        let lower = name.to_ascii_lowercase();
+        let is_integrated = lower.contains("radeon(tm) graphics")
+            || lower.contains("intel(r) uhd")
+            || lower.contains("intel(r) iris")
+            || lower.contains("microsoft basic");
+        let is_discrete = !is_integrated
+            && (lower.contains("nvidia")
+                || lower.contains("geforce")
+                || lower.contains("rtx")
+                || lower.contains("gtx")
+                || lower.contains("quadro")
+                || lower.contains("rx ")
+                || lower.contains("arc "));
+
+        candidates.push(DetectedGpuDevice {
+            id: id.to_string(),
+            name,
+            free_mib,
+            is_discrete,
+        });
+    }
+
+    candidates
+        .into_iter()
+        .max_by_key(|d| (d.is_discrete, d.free_mib))
+}
+
+fn detect_best_gpu_device(server_bin: &Path) -> Option<DetectedGpuDevice> {
+    let mut cmd = Command::new(server_bin);
+    cmd.arg("--list-devices")
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null());
+    #[cfg(windows)]
+    cmd.creation_flags(CREATE_NO_WINDOW);
+
+    let output = cmd.output().ok()?;
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    parse_list_devices_output(&stdout)
 }
 
 fn allocate_ephemeral_port() -> Result<u16, String> {
@@ -310,7 +435,8 @@ Output: আজকের deployment টা production এ push করেছি।
     }
 
     let user_msg = format!("Draft_BN: {draft_bn}\nDraft_EN: {draft_en}\nOutput:");
-    let max_tokens = ((draft_bn.chars().count().max(draft_en.chars().count()) * 2).clamp(128, 512)) as u32;
+    let max_tokens =
+        ((draft_bn.chars().count().max(draft_en.chars().count()) * 2).clamp(128, 512)) as u32;
 
     serde_json::json!({
         "model": "qwen3-fuser",
@@ -408,13 +534,24 @@ impl LlamaWorkerManager {
         }
     }
 
+    pub fn unload(&self) {
+        let server = {
+            let mut guard = self.inner.lock().expect("llama worker mutex poisoned");
+            guard.take()
+        };
+        if let Some(s) = server {
+            s.shutdown();
+            eprintln!("[kotha LLM Worker] Unloaded llama-server (0 MB VRAM).");
+        }
+    }
+
     /// Unload llama-server if it is currently holding a different model (e.g. Gemma 4 before Dual-Pass Whisper).
     pub fn unload_if_model_differs(&self, expected_model_path: &Path) {
         let server = {
             let mut guard = self.inner.lock().expect("llama worker mutex poisoned");
-            let differs = guard
-                .as_ref()
-                .is_some_and(|w| w.config.model_path != expected_model_path || w.config.mmproj_path.is_some());
+            let differs = guard.as_ref().is_some_and(|w| {
+                w.config.model_path != expected_model_path || w.config.mmproj_path.is_some()
+            });
             if differs {
                 guard.take()
             } else {
@@ -424,17 +561,6 @@ impl LlamaWorkerManager {
         if let Some(s) = server {
             s.shutdown();
             eprintln!("[kotha LLM Worker] Unloaded prior llama-server model to free VRAM.");
-        }
-    }
-
-    pub fn unload(&self) {
-        let server = {
-            let mut guard = self.inner.lock().expect("llama worker mutex poisoned");
-            guard.take()
-        };
-        if let Some(s) = server {
-            s.shutdown();
-            eprintln!("[kotha LLM Worker] Unloaded llama-server (0 MB VRAM).");
         }
     }
 
@@ -465,6 +591,7 @@ impl LlamaWorkerManager {
         server_bin: &Path,
         config: &LlamaServerConfig,
         gpu_layers: u32,
+        gpu_device: Option<&DetectedGpuDevice>,
     ) -> Result<(Child, u16), String> {
         let port = allocate_ephemeral_port()?;
 
@@ -475,20 +602,36 @@ impl LlamaWorkerManager {
             .arg("127.0.0.1")
             .arg("--port")
             .arg(port.to_string())
+            .arg("--parallel")
+            .arg("1")
             .arg("--ctx-size")
-            .arg("2048")
+            .arg("1024")
             .arg("--cache-type-k")
             .arg("q8_0")
             .arg("--cache-type-v")
             .arg("q8_0")
+            .arg("--flash-attn")
+            .arg("on")
             .arg("--n-gpu-layers")
             .arg(gpu_layers.to_string())
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::inherit());
 
+        if gpu_layers > 0 {
+            if let Some(dev) = gpu_device {
+                cmd.arg("--device").arg(&dev.id);
+            }
+        }
+
         if let Some(mmproj) = &config.mmproj_path {
             cmd.arg("--mmproj").arg(mmproj);
+            // Keep mmproj on CPU on <=6.5 GiB free VRAM GPUs (e.g. RTX 3060 6 GB) to prevent slow Vulkan/CUDA spillover.
+            let should_skip_mmproj_gpu = gpu_layers == 0
+                || gpu_device.is_some_and(|d| d.free_mib > 0 && d.free_mib <= MMPROJ_OFFLOAD_MIN_FREE_MIB);
+            if should_skip_mmproj_gpu {
+                cmd.arg("--no-mmproj-offload");
+            }
         }
 
         #[cfg(windows)]
@@ -522,7 +665,7 @@ impl LlamaWorkerManager {
                 let _ = child.wait();
                 return Err("Timed out waiting for llama-server to become ready.".to_string());
             }
-            tokio::time::sleep(Duration::from_millis(200)).await;
+            tokio::time::sleep(Duration::from_millis(150)).await;
         }
     }
 
@@ -545,24 +688,58 @@ impl LlamaWorkerManager {
             }
         }
 
-        let server_bin = llama_server_binary(data_dir).ok_or_else(|| {
-            "llama-server Vulkan runtime is not installed yet. Download this Model Profile in Settings first."
-                .to_string()
-        })?;
+        let (server_bin, active_backend) =
+            if let Some(bin) = llama_server_binary(data_dir, config.backend) {
+                (bin, config.backend)
+            } else if config.backend == GpuBackend::Cuda {
+                if let Some(vk_bin) = llama_server_binary(data_dir, GpuBackend::Vulkan) {
+                    (vk_bin, GpuBackend::Vulkan)
+                } else {
+                    return Err(
+                        "llama-server CUDA runtime is not installed yet. Re-download this Model Profile in Settings to install CUDA."
+                            .to_string(),
+                    );
+                }
+            } else {
+                return Err(
+                    "llama-server Vulkan runtime is not installed yet. Download this Model Profile in Settings first."
+                        .to_string(),
+                );
+            };
 
-        // Try Vulkan GPU offload first; fall back non-mutatingly to CPU if Vulkan init/VRAM fails.
-        let (child, port, device) = match Self::spawn_and_wait_ready(&server_bin, &config, 99).await {
-            Ok((child, port)) => (child, port, "vulkan".to_string()),
-            Err(gpu_err) => {
-                eprintln!("[kotha LLM Worker] Vulkan startup failed ({gpu_err}); retrying on CPU...");
-                let (child, port) = Self::spawn_and_wait_ready(&server_bin, &config, 0)
-                    .await
-                    .map_err(|cpu_err| {
-                        format!("llama-server failed on Vulkan ({gpu_err}) and CPU ({cpu_err})")
-                    })?;
-                (child, port, "cpu".to_string())
-            }
+        let detected_gpu = detect_best_gpu_device(&server_bin);
+        if let Some(ref gpu) = detected_gpu {
+            eprintln!(
+                "[kotha LLM Worker] Selected {} ({}, {} MiB free).",
+                gpu.id, gpu.name, gpu.free_mib
+            );
+        }
+
+        let backend_label = match active_backend {
+            GpuBackend::Vulkan => "vulkan",
+            GpuBackend::Cuda => "cuda",
         };
+
+        // Try GPU offload first; fall back non-mutatingly to CPU if GPU init/VRAM fails.
+        let (child, port, device) =
+            match Self::spawn_and_wait_ready(&server_bin, &config, 99, detected_gpu.as_ref()).await
+            {
+                Ok((child, port)) => (child, port, backend_label.to_string()),
+                Err(gpu_err) => {
+                    eprintln!(
+                        "[kotha LLM Worker] {backend_label} startup failed ({gpu_err}); retrying on CPU..."
+                    );
+                    let (child, port) =
+                        Self::spawn_and_wait_ready(&server_bin, &config, 0, None)
+                            .await
+                            .map_err(|cpu_err| {
+                                format!(
+                                    "llama-server failed on {backend_label} ({gpu_err}) and CPU ({cpu_err})"
+                                )
+                            })?;
+                    (child, port, "cpu".to_string())
+                }
+            };
 
         let mut guard = self.inner.lock().expect("llama worker mutex poisoned");
         if let Some(old) = guard.take() {
@@ -576,6 +753,26 @@ impl LlamaWorkerManager {
             last_used: Instant::now(),
         });
         Ok((port, device))
+    }
+
+    /// Pre-warm `llama-server` asynchronously while the user speaks so stop latency is minimal.
+    pub async fn prewarm(
+        &self,
+        data_dir: &Path,
+        backend: GpuBackend,
+        model_path: &Path,
+        mmproj_path: Option<&Path>,
+    ) {
+        let _ = self
+            .ensure_server(
+                data_dir,
+                LlamaServerConfig {
+                    backend,
+                    model_path: model_path.to_path_buf(),
+                    mmproj_path: mmproj_path.map(Path::to_path_buf),
+                },
+            )
+            .await;
     }
 
     async fn post_completion(
@@ -624,6 +821,7 @@ impl LlamaWorkerManager {
     pub async fn transcribe_gemma4_audio(
         &self,
         data_dir: &Path,
+        backend: GpuBackend,
         model_path: &Path,
         mmproj_path: &Path,
         wav_bytes: &[u8],
@@ -634,6 +832,7 @@ impl LlamaWorkerManager {
             .ensure_server(
                 data_dir,
                 LlamaServerConfig {
+                    backend,
                     model_path: model_path.to_path_buf(),
                     mmproj_path: Some(mmproj_path.to_path_buf()),
                 },
@@ -651,6 +850,7 @@ impl LlamaWorkerManager {
     pub async fn fuse_dual_pass_transcript(
         &self,
         data_dir: &Path,
+        backend: GpuBackend,
         fuser_model_path: &Path,
         draft_bn: &str,
         draft_en: &str,
@@ -661,6 +861,7 @@ impl LlamaWorkerManager {
             .ensure_server(
                 data_dir,
                 LlamaServerConfig {
+                    backend,
                     model_path: fuser_model_path.to_path_buf(),
                     mmproj_path: None,
                 },
@@ -689,6 +890,19 @@ mod tests {
     }
 
     #[test]
+    fn prefers_discrete_nvidia_gpu_over_integrated_radeon_in_list_devices() {
+        let sample = "\
+Available devices:
+  Vulkan0: NVIDIA GeForce RTX 3060 Laptop GPU (5994 MiB, 5226 MiB free)
+  Vulkan1: AMD Radeon(TM) Graphics (8143 MiB, 7735 MiB free)
+";
+        let picked = parse_list_devices_output(sample).expect("device parsed");
+        assert_eq!(picked.id, "Vulkan0");
+        assert!(picked.is_discrete);
+        assert_eq!(picked.free_mib, 5226);
+    }
+
+    #[test]
     fn extracts_only_llama_server_and_dlls_from_zip() {
         let dir = unique_temp_dir("zip");
         fs::create_dir_all(&dir).unwrap();
@@ -708,7 +922,7 @@ mod tests {
         }
 
         let out_dir = dir.join("extracted");
-        let server_path = extract_llama_server_zip(&zip_path, &out_dir).unwrap();
+        let server_path = extract_runtime_zips(&[zip_path.as_path()], &out_dir).unwrap();
         assert_eq!(server_path, out_dir.join("llama-server.exe"));
         assert!(out_dir.join("llama-server.exe").is_file());
         assert!(out_dir.join("ggml-vulkan.dll").is_file());
@@ -740,7 +954,6 @@ mod tests {
         );
         assert_eq!(out, "আজকের deployment টা production এ য় push করেছি।");
 
-        // Runaway commentary falls back cleanly to English draft
         let runaway = "Explanation: ".repeat(40);
         let fallback = sanitize_fused_output(&runaway, "বাংলা", "deployment push", true);
         assert_eq!(fallback, "deployment push");

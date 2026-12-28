@@ -1,4 +1,5 @@
 use crate::llama_worker;
+use crate::settings::GpuBackend;
 use futures_util::StreamExt;
 use serde::{Deserialize, Serialize};
 use std::fs::{self, File};
@@ -348,7 +349,11 @@ pub fn is_known_model_id(model_id: &str) -> bool {
     find_spec(model_id).is_some()
 }
 
-fn check_spec_installed(data_dir: &Path, spec: &CatalogSpec) -> (bool, Option<u64>) {
+fn check_spec_installed(
+    data_dir: &Path,
+    spec: &CatalogSpec,
+    gpu_backend: GpuBackend,
+) -> (bool, Option<u64>) {
     let dir = models_dir(data_dir);
     let mut total_bytes = 0u64;
     let mut all_files_present = true;
@@ -366,7 +371,7 @@ fn check_spec_installed(data_dir: &Path, spec: &CatalogSpec) -> (bool, Option<u6
     }
 
     let runtime_ok = !spec.inference.requires_llama_runtime()
-        || llama_worker::llama_server_binary(data_dir).is_some();
+        || llama_worker::llama_server_binary(data_dir, gpu_backend).is_some();
 
     let installed = all_files_present && runtime_ok;
     let size = if total_bytes > 0 { Some(total_bytes) } else { None };
@@ -376,6 +381,7 @@ fn check_spec_installed(data_dir: &Path, spec: &CatalogSpec) -> (bool, Option<u6
 pub fn resolve_dictation_model(
     data_dir: &Path,
     model_id: &str,
+    gpu_backend: GpuBackend,
 ) -> Result<ResolvedLocalModel, String> {
     let spec = find_spec(model_id).ok_or_else(|| {
         format!(
@@ -383,10 +389,10 @@ pub fn resolve_dictation_model(
         )
     })?;
 
-    let (installed, _) = check_spec_installed(data_dir, spec);
+    let (installed, _) = check_spec_installed(data_dir, spec, gpu_backend);
     if !installed {
         return Err(format!(
-            "Local model '{}' is not downloaded yet. Open Settings → Local Offline Models to download it.",
+            "Local model '{}' is not downloaded yet for the selected GPU backend. Open Settings → Local Offline Models to download it.",
             spec.name
         ));
     }
@@ -422,14 +428,14 @@ pub fn resolve_meeting_model(
             spec.name
         ));
     }
-    resolve_dictation_model(data_dir, model_id)
+    resolve_dictation_model(data_dir, model_id, GpuBackend::Vulkan)
 }
 
-pub fn list_models(data_dir: &Path) -> Vec<ModelCatalogEntry> {
+pub fn list_models(data_dir: &Path, gpu_backend: GpuBackend) -> Vec<ModelCatalogEntry> {
     CATALOG
         .iter()
         .map(|spec| {
-            let (installed, file_size_bytes) = check_spec_installed(data_dir, spec);
+            let (installed, file_size_bytes) = check_spec_installed(data_dir, spec, gpu_backend);
             ModelCatalogEntry {
                 id: spec.id.to_string(),
                 name: spec.name.to_string(),
@@ -544,6 +550,7 @@ where
 pub async fn download_model<F>(
     data_dir: &Path,
     model_id: &str,
+    gpu_backend: GpuBackend,
     on_progress: F,
 ) -> Result<PathBuf, String>
 where
@@ -556,8 +563,8 @@ where
     fs::create_dir_all(&dir)
         .map_err(|err| format!("Failed to create models dir {}: {err}", dir.display()))?;
 
-    let needs_runtime =
-        spec.inference.requires_llama_runtime() && llama_worker::llama_server_binary(data_dir).is_none();
+    let needs_runtime = spec.inference.requires_llama_runtime()
+        && llama_worker::llama_server_binary(data_dir, gpu_backend).is_none();
     let missing_artifacts: Vec<&ArtifactSpec> = spec
         .artifacts
         .iter()
@@ -572,7 +579,7 @@ where
         let model_id_owned = model_id.to_string();
         let cb = on_progress.clone();
         let step_base = completed_steps;
-        llama_worker::ensure_llama_runtime(data_dir, move |downloaded, total| {
+        llama_worker::ensure_llama_runtime(data_dir, gpu_backend, move |downloaded, total| {
             let step_pct = total
                 .filter(|&t| t > 0)
                 .map(|t| ((downloaded.saturating_mul(100)) / t).min(100) as usize)
@@ -625,7 +632,7 @@ mod tests {
     }
 
     fn write_fake_llama_runtime(dir: &Path) {
-        let rdir = llama_worker::llama_runtime_dir(dir);
+        let rdir = llama_worker::llama_runtime_dir(dir, GpuBackend::Vulkan);
         fs::create_dir_all(&rdir).unwrap();
         let name = if cfg!(windows) {
             "llama-server.exe"
@@ -638,7 +645,7 @@ mod tests {
     #[test]
     fn every_catalog_model_is_directly_downloadable_with_explicit_role() {
         let dir = unique_temp_dir("catalog");
-        let entries = list_models(&dir);
+        let entries = list_models(&dir, GpuBackend::Vulkan);
         assert_eq!(entries.len(), 8);
         assert!(entries
             .iter()
@@ -661,13 +668,13 @@ mod tests {
         let mdir = models_dir(&dir);
         fs::create_dir_all(&mdir).unwrap();
 
-        let initial = list_models(&dir);
+        let initial = list_models(&dir, GpuBackend::Vulkan);
         assert!(initial.iter().all(|m| !m.installed));
 
         let fake_model = mdir.join("ggml-large-v3-turbo-q5_0.bin");
         fs::write(&fake_model, b"ggml-fake").unwrap();
 
-        let after = list_models(&dir);
+        let after = list_models(&dir, GpuBackend::Vulkan);
         let turbo = after
             .iter()
             .find(|m| m.id == "large-v3-turbo-q5_0")
@@ -675,14 +682,15 @@ mod tests {
         assert!(turbo.installed);
         assert_eq!(turbo.file_size_bytes, Some(9));
 
-        let resolved = resolve_dictation_model(&dir, "large-v3-turbo-q5_0").unwrap();
+        let resolved =
+            resolve_dictation_model(&dir, "large-v3-turbo-q5_0", GpuBackend::Vulkan).unwrap();
         assert_eq!(resolved.path, fake_model);
         assert_eq!(resolved.inference.role, ModelRole::CodeSwitch);
         assert!(!resolved.inference.no_timestamps());
         assert!(resolved.inference.supports_timestamps);
 
         delete_model(&dir, "large-v3-turbo-q5_0").unwrap();
-        assert!(resolve_dictation_model(&dir, "large-v3-turbo-q5_0").is_err());
+        assert!(resolve_dictation_model(&dir, "large-v3-turbo-q5_0", GpuBackend::Vulkan).is_err());
 
         let _ = fs::remove_dir_all(&dir);
     }
@@ -696,11 +704,11 @@ mod tests {
         // Gemma 4 artifacts without llama-server runtime -> not installed
         fs::write(mdir.join("gemma-4-E2B-it-Q4_0.gguf"), b"g4").unwrap();
         fs::write(mdir.join("mmproj-gemma-4-E2B-it-Q8_0.gguf"), b"mm").unwrap();
-        assert!(resolve_dictation_model(&dir, "gemma-4-e2b-audio").is_err());
+        assert!(resolve_dictation_model(&dir, "gemma-4-e2b-audio", GpuBackend::Vulkan).is_err());
 
         // Add llama-server runtime -> Gemma 4 resolves cleanly
         write_fake_llama_runtime(&dir);
-        let g4 = resolve_dictation_model(&dir, "gemma-4-e2b-audio").unwrap();
+        let g4 = resolve_dictation_model(&dir, "gemma-4-e2b-audio", GpuBackend::Vulkan).unwrap();
         assert_eq!(g4.inference.engine, ModelEngine::Gemma4Audio);
         let (model_p, mmproj_p) = g4.gemma4_paths().expect("gemma4 paths");
         assert!(model_p.ends_with("gemma-4-E2B-it-Q4_0.gguf"));
@@ -712,7 +720,8 @@ mod tests {
         fs::write(mdir.join("ggml-large-v3-turbo-q5_0.bin"), b"en").unwrap();
         fs::write(mdir.join("Qwen3-1.7B-Q4_K_M.gguf"), b"q3").unwrap();
 
-        let dp = resolve_dictation_model(&dir, "dual-pass-mixed-script").unwrap();
+        let dp =
+            resolve_dictation_model(&dir, "dual-pass-mixed-script", GpuBackend::Vulkan).unwrap();
         assert_eq!(dp.inference.engine, ModelEngine::DualPassWhisperLlama);
         let (bn_m, en_m, fuser_p) = dp.dual_pass_components().expect("dual pass components");
         assert_eq!(bn_m.inference.language, Some("bn"));
@@ -750,7 +759,8 @@ mod tests {
 
             fs::write(mdir.join(filename), b"ggml-bn").unwrap();
 
-            let dictation_model = resolve_dictation_model(&dir, id).unwrap();
+            let dictation_model =
+                resolve_dictation_model(&dir, id, GpuBackend::Vulkan).unwrap();
             assert_eq!(dictation_model.inference.role, ModelRole::BanglaOnly);
             assert_eq!(dictation_model.inference.language, Some("bn"));
             assert!(dictation_model.inference.no_timestamps());
@@ -774,7 +784,8 @@ mod tests {
         fs::write(mdir.join("ggml-large-v3-turbo-q5_0.bin"), b"x").unwrap();
         fs::write(mdir.join("ggml-distil-large-v3.5.bin"), b"x").unwrap();
 
-        let code_switch = resolve_dictation_model(&dir, "large-v3-turbo-q5_0").unwrap();
+        let code_switch =
+            resolve_dictation_model(&dir, "large-v3-turbo-q5_0", GpuBackend::Vulkan).unwrap();
         assert_eq!(
             code_switch.build_initial_prompt(&[]),
             Some("English and বাংলা mixed speech.".to_string())
@@ -784,7 +795,8 @@ mod tests {
             Some("English and বাংলা mixed speech. kotha, বিএনপি".to_string())
         );
 
-        let english = resolve_dictation_model(&dir, "distil-large-v3.5").unwrap();
+        let english =
+            resolve_dictation_model(&dir, "distil-large-v3.5", GpuBackend::Vulkan).unwrap();
         assert_eq!(english.inference.language, Some("en"));
         assert_eq!(english.build_initial_prompt(&[]), None);
         assert_eq!(

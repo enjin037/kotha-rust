@@ -335,17 +335,41 @@ export function SettingsView({
           )}
         </div>
 
-        {/* Row 4: Local Offline Vulkan Models */}
+        {/* Row 4: Local Offline GPU Models */}
         <div className="editorial-row">
           <div className="editorial-row-main">
             <div>
-              <div className="editorial-row-title">Local Offline Models · Vulkan GPU</div>
+              <div className="editorial-row-title">
+                Local Offline Models · {settings.gpuBackend === "cuda" ? "CUDA (NVIDIA)" : "Vulkan GPU"}
+              </div>
               <div className="editorial-row-desc">
-                Isolated worker terminates after 5 minutes idle so Optimus dGPUs return to D3cold
-                sleep.
+                Pre-warms on dictation start for instant responses and terminates after 5 minutes
+                idle so Optimus dGPUs return to D3cold sleep.
               </div>
             </div>
             <div className="editorial-row-actions">
+              <div className="segmented-control" role="radiogroup" aria-label="GPU Backend">
+                <button
+                  type="button"
+                  role="radio"
+                  aria-checked={settings.gpuBackend !== "cuda"}
+                  className={`segmented-option ${settings.gpuBackend !== "cuda" ? "is-active" : ""}`}
+                  onClick={() => patchSettings({ gpuBackend: "vulkan" })}
+                  disabled={Boolean(downloadProgress)}
+                >
+                  Vulkan
+                </button>
+                <button
+                  type="button"
+                  role="radio"
+                  aria-checked={settings.gpuBackend === "cuda"}
+                  className={`segmented-option ${settings.gpuBackend === "cuda" ? "is-active" : ""}`}
+                  onClick={() => patchSettings({ gpuBackend: "cuda" })}
+                  disabled={Boolean(downloadProgress)}
+                >
+                  CUDA (NVIDIA)
+                </button>
+              </div>
               <span className={`accent-tag ${workerStatus.running ? "tag-lilac" : "tag-muted"}`}>
                 {workerStatus.running
                   ? `Active (${workerStatus.device ?? "gpu"})`

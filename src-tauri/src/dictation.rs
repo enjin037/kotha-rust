@@ -150,12 +150,87 @@ fn load_current_settings(app: &AppHandle) -> Result<AppSettings, String> {
     settings::load_settings(&config_dir)
 }
 
-fn resolve_local_model(app: &AppHandle, model_id: &str) -> Result<ResolvedLocalModel, String> {
+fn resolve_local_model(
+    app: &AppHandle,
+    model_id: &str,
+    gpu_backend: crate::settings::GpuBackend,
+) -> Result<ResolvedLocalModel, String> {
     let data_dir = app
         .path()
         .app_data_dir()
         .map_err(|err| format!("Failed to resolve app data dir: {err}"))?;
-    models::resolve_dictation_model(&data_dir, model_id)
+    models::resolve_dictation_model(&data_dir, model_id, gpu_backend)
+}
+
+/// Trim leading/trailing near-silence from 16 kHz mono audio (keeping 150 ms padding)
+/// so local Whisper and Gemma 4 don't waste compute encoding dead air.
+fn trim_silence_16k(samples: &[f32]) -> Vec<f32> {
+    const THRESHOLD: f32 = 0.012;
+    const PAD_SAMPLES: usize = 2_400; // 150 ms at 16 kHz
+
+    let first = samples.iter().position(|&s| s.abs() >= THRESHOLD);
+    let last = samples.iter().rposition(|&s| s.abs() >= THRESHOLD);
+    match (first, last) {
+        (Some(start), Some(end)) if end >= start => {
+            let from = start.saturating_sub(PAD_SAMPLES);
+            let to = (end + 1 + PAD_SAMPLES).min(samples.len());
+            samples[from..to].to_vec()
+        }
+        _ => samples.to_vec(),
+    }
+}
+
+/// Pre-warm the selected local worker asynchronously while the user speaks so stop latency feels instant.
+fn prewarm_local_worker(
+    app: &AppHandle,
+    local_model: &ResolvedLocalModel,
+    gpu_backend: crate::settings::GpuBackend,
+) {
+    let model = local_model.clone();
+    let whisper_mgr = app.state::<WhisperWorkerManager>().inner().clone();
+    let llama_mgr = app.state::<LlamaWorkerManager>().inner().clone();
+    let data_dir = match app.path().app_data_dir() {
+        Ok(d) => d,
+        Err(_) => return,
+    };
+
+    tauri::async_runtime::spawn(async move {
+        match model.inference.engine {
+            ModelEngine::Whisper => {
+                llama_mgr.unload();
+                let path = model.path.clone();
+                let _ = tauri::async_runtime::spawn_blocking(move || {
+                    whisper_mgr.prewarm(&path, 1);
+                })
+                .await;
+            }
+            ModelEngine::Gemma4Audio => {
+                whisper_mgr.unload();
+                if let Some((model_path, mmproj_path)) = model.gemma4_paths() {
+                    llama_mgr
+                        .prewarm(&data_dir, gpu_backend, model_path, Some(mmproj_path))
+                        .await;
+                }
+            }
+            ModelEngine::DualPassWhisperLlama => {
+                if let Some((bn_model, en_model, fuser_path)) = model.dual_pass_components() {
+                    llama_mgr.unload_if_model_differs(fuser_path);
+                    let fuser_owned = fuser_path.to_path_buf();
+                    let w1 = whisper_mgr.clone();
+                    let bn_path = bn_model.path.clone();
+                    let en_path = en_model.path.clone();
+                    let whisper_task = tauri::async_runtime::spawn_blocking(move || {
+                        w1.prewarm(&bn_path, 2);
+                        w1.prewarm(&en_path, 2);
+                    });
+                    llama_mgr
+                        .prewarm(&data_dir, gpu_backend, &fuser_owned, None)
+                        .await;
+                    let _ = whisper_task.await;
+                }
+            }
+        }
+    });
 }
 
 pub fn toggle_dictation(app: &AppHandle) -> DictationStatus {
@@ -176,7 +251,8 @@ fn start_dictation(app: &AppHandle) -> DictationStatus {
         }
     };
 
-    let local_model_res = resolve_local_model(app, &app_settings.local_model_id);
+    let local_model_res =
+        resolve_local_model(app, &app_settings.local_model_id, app_settings.gpu_backend);
     let api_key = match secrets::get_gemini_api_key() {
         Ok(k) => k,
         Err(err) => {
@@ -215,6 +291,12 @@ fn start_dictation(app: &AppHandle) -> DictationStatus {
     let local_model = local_model_res.ok();
 
     let use_cloud = app_settings.mode != TranscriptionMode::Local && api_key.is_some();
+
+    if !use_cloud {
+        if let Some(ref model) = local_model {
+            prewarm_local_worker(app, model, app_settings.gpu_backend);
+        }
+    }
 
     let (pcm_tx, live_task) = if use_cloud {
         let (tx, rx) = mpsc::unbounded_channel::<Vec<u8>>();
@@ -384,14 +466,16 @@ fn stop_dictation(app: &AppHandle) -> DictationStatus {
 
         if final_text.is_empty() && allow_local {
             if let Some(local_model) = session.local_model.clone() {
+                let trimmed_audio = trim_silence_16k(&recorded);
                 let whisper_mgr = app_handle.state::<WhisperWorkerManager>().inner().clone();
                 let llama_mgr = app_handle.state::<LlamaWorkerManager>().inner().clone();
+                let gpu_backend = session.settings.gpu_backend;
 
                 match local_model.inference.engine {
                     ModelEngine::Whisper => {
                         // Mutual exclusion on 6 GB VRAM: unload llama-server before running Whisper.
                         llama_mgr.unload();
-                        let audio_for_local = recorded.clone();
+                        let audio_for_local = trimmed_audio.clone();
                         let prompt =
                             local_model.build_initial_prompt(&session.settings.custom_vocabulary);
 
@@ -425,10 +509,11 @@ fn stop_dictation(app: &AppHandle) -> DictationStatus {
                         ) {
                             (Ok(data_dir), Some((model_path, mmproj_path))) => {
                                 let wav_bytes =
-                                    encode_wav_pcm16_mono(&recorded, TARGET_SAMPLE_RATE);
+                                    encode_wav_pcm16_mono(&trimmed_audio, TARGET_SAMPLE_RATE);
                                 match llama_mgr
                                     .transcribe_gemma4_audio(
                                         &data_dir,
+                                        gpu_backend,
                                         model_path,
                                         mmproj_path,
                                         &wav_bytes,
@@ -458,24 +543,39 @@ fn stop_dictation(app: &AppHandle) -> DictationStatus {
                             (Ok(data_dir), Some((bn_model, en_model, fuser_path))) => {
                                 // Free VRAM if llama-server currently holds Gemma 4 (or any model other than the fuser).
                                 llama_mgr.unload_if_model_differs(fuser_path);
-                                let audio_for_dual = recorded.clone();
+                                let audio_for_dual = trimmed_audio.clone();
                                 let vocab = session.settings.custom_vocabulary.clone();
                                 let en_prompt = en_model.build_initial_prompt(&vocab);
                                 let bn_prompt = bn_model.build_initial_prompt(&vocab);
                                 let whisper_for_passes = whisper_mgr.clone();
 
+                                // Run Bengali.AI and Whisper Turbo in parallel on two warm workers (no reload thrashing).
                                 let dual_res = tauri::async_runtime::spawn_blocking(move || {
-                                    let (draft_bn, _) = whisper_for_passes.transcribe(
-                                        &bn_model,
-                                        &audio_for_dual,
-                                        bn_prompt.as_deref(),
-                                    )?;
-                                    let (draft_en, _) = whisper_for_passes.transcribe(
-                                        &en_model,
-                                        &audio_for_dual,
-                                        en_prompt.as_deref(),
-                                    )?;
-                                    Ok::<(String, String), String>((draft_bn, draft_en))
+                                    std::thread::scope(|s| {
+                                        let h_bn = s.spawn(|| {
+                                            whisper_for_passes.transcribe_with_pool(
+                                                &bn_model,
+                                                &audio_for_dual,
+                                                bn_prompt.as_deref(),
+                                                2,
+                                            )
+                                        });
+                                        let h_en = s.spawn(|| {
+                                            whisper_for_passes.transcribe_with_pool(
+                                                &en_model,
+                                                &audio_for_dual,
+                                                en_prompt.as_deref(),
+                                                2,
+                                            )
+                                        });
+                                        let (draft_bn, _) = h_bn
+                                            .join()
+                                            .map_err(|_| "BN Whisper thread panicked".to_string())??;
+                                        let (draft_en, _) = h_en
+                                            .join()
+                                            .map_err(|_| "EN Whisper thread panicked".to_string())??;
+                                        Ok::<(String, String), String>((draft_bn, draft_en))
+                                    })
                                 })
                                 .await;
 
@@ -487,6 +587,7 @@ fn stop_dictation(app: &AppHandle) -> DictationStatus {
                                         let fuse_attempt = llama_mgr
                                             .fuse_dual_pass_transcript(
                                                 &data_dir,
+                                                gpu_backend,
                                                 fuser_path,
                                                 &draft_bn,
                                                 &draft_en,
@@ -503,6 +604,7 @@ fn stop_dictation(app: &AppHandle) -> DictationStatus {
                                                 llama_mgr
                                                     .fuse_dual_pass_transcript(
                                                         &data_dir,
+                                                        gpu_backend,
                                                         fuser_path,
                                                         &draft_bn,
                                                         &draft_en,
@@ -581,4 +683,21 @@ fn stop_dictation(app: &AppHandle) -> DictationStatus {
     });
 
     DictationStatus::Transcribing
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn trims_leading_and_trailing_silence_while_preserving_padding() {
+        let mut audio = vec![0.0f32; 16_000]; // 1s leading silence
+        audio.extend(vec![0.25f32; 3_200]); // 200ms speech
+        audio.extend(vec![0.0f32; 16_000]); // 1s trailing silence
+
+        let trimmed = trim_silence_16k(&audio);
+        // 150ms lead pad + 200ms speech + 150ms tail pad = 8,000 samples (0.5s)
+        assert_eq!(trimmed.len(), 8_000);
+        assert!(trimmed.iter().any(|&s| s > 0.2));
+    }
 }

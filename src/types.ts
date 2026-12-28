@@ -1,6 +1,7 @@
 export type DictationStatus = "idle" | "listening" | "transcribing";
 
 export type TranscriptionMode = "auto" | "cloud" | "local";
+export type GpuBackend = "vulkan" | "cuda";
 
 export interface AppSettings {
   mode: TranscriptionMode;
@@ -9,6 +10,7 @@ export interface AppSettings {
   autoPaste: boolean;
   restoreClipboard: boolean;
   localModelId: string;
+  gpuBackend: GpuBackend;
   workerIdleUnloadSecs: number;
 }
 

@@ -86,7 +86,12 @@ fn save_settings(app: AppHandle, new_settings: AppSettings) -> Result<AppSetting
         .path()
         .app_config_dir()
         .map_err(|err| format!("Failed to resolve app config dir: {err}"))?;
-    settings::save_settings(&config_dir, new_settings)
+    let prev = settings::load_settings(&config_dir).ok();
+    let saved = settings::save_settings(&config_dir, new_settings)?;
+    if prev.is_some_and(|p| p.gpu_backend != saved.gpu_backend) {
+        app.state::<LlamaWorkerManager>().unload();
+    }
+    Ok(saved)
 }
 
 #[tauri::command]
@@ -104,13 +109,22 @@ fn clear_api_key() -> Result<(), String> {
     secrets::clear_gemini_api_key()
 }
 
+fn current_gpu_backend(app: &AppHandle) -> settings::GpuBackend {
+    app.path()
+        .app_config_dir()
+        .ok()
+        .and_then(|dir| settings::load_settings(&dir).ok())
+        .map(|s| s.gpu_backend)
+        .unwrap_or_default()
+}
+
 #[tauri::command]
 fn list_models(app: AppHandle) -> Result<Vec<ModelCatalogEntry>, String> {
     let data_dir = app
         .path()
         .app_data_dir()
         .map_err(|err| format!("Failed to resolve app data dir: {err}"))?;
-    Ok(models::list_models(&data_dir))
+    Ok(models::list_models(&data_dir, current_gpu_backend(&app)))
 }
 
 #[tauri::command]
@@ -119,12 +133,13 @@ async fn download_model(app: AppHandle, model_id: String) -> Result<Vec<ModelCat
         .path()
         .app_data_dir()
         .map_err(|err| format!("Failed to resolve app data dir: {err}"))?;
+    let backend = current_gpu_backend(&app);
     let app_for_progress = app.clone();
-    models::download_model(&data_dir, &model_id, move |progress| {
+    models::download_model(&data_dir, &model_id, backend, move |progress| {
         let _ = app_for_progress.emit(EVENT_MODEL_DOWNLOAD_PROGRESS, progress);
     })
     .await?;
-    Ok(models::list_models(&data_dir))
+    Ok(models::list_models(&data_dir, backend))
 }
 
 #[tauri::command]
@@ -134,7 +149,7 @@ fn delete_model(app: AppHandle, model_id: String) -> Result<Vec<ModelCatalogEntr
         .app_data_dir()
         .map_err(|err| format!("Failed to resolve app data dir: {err}"))?;
     models::delete_model(&data_dir, &model_id)?;
-    Ok(models::list_models(&data_dir))
+    Ok(models::list_models(&data_dir, current_gpu_backend(&app)))
 }
 
 #[tauri::command]

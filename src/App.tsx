@@ -2,6 +2,7 @@ import { useEffect, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
 import { getCurrentWindow } from "@tauri-apps/api/window";
+import pkg from "../package.json";
 import { DictationView } from "./components/DictationView";
 import { DismissIcon, MaximizeIcon, MinimizeIcon, MoonIcon, SunIcon } from "./components/Icons";
 import { InfoBar } from "./components/InfoBar";
@@ -36,6 +37,7 @@ const DEFAULT_SETTINGS: AppSettings = {
   autoPaste: true,
   restoreClipboard: true,
   localModelId: "large-v3-turbo-q5_0",
+  gpuBackend: "vulkan",
   workerIdleUnloadSecs: 300,
 };
 
@@ -137,8 +139,17 @@ export default function App() {
   }
 
   async function handleSaveSettings(next: AppSettings) {
+    const prevBackend = settings.gpuBackend;
     const saved = await invoke<AppSettings>("save_settings", { newSettings: next });
     setSettings(saved);
+    if (saved.gpuBackend !== prevBackend) {
+      const [refreshedModels, refreshedWorker] = await Promise.all([
+        invoke<ModelCatalogEntry[]>("list_models"),
+        invoke<WorkerStatusInfo>("get_worker_status"),
+      ]);
+      setModels(refreshedModels);
+      setWorkerStatus(refreshedWorker);
+    }
   }
 
   async function handleSaveApiKey(apiKey: string) {
@@ -351,7 +362,7 @@ export default function App() {
               />
 
               <footer className="editorial-footer">
-                <span className="mono-caption">kotha v0.3.1 · কথা</span>
+                <span className="mono-caption">kotha v{pkg.version} · কথা</span>
                 <span className="mono-caption">pure rust · 0 mb vram idle</span>
               </footer>
             </div>

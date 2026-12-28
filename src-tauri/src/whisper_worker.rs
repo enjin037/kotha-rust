@@ -71,7 +71,7 @@ struct RunningWorker {
 }
 
 impl RunningWorker {
-    fn shutdown(mut self) {
+    fn shutdown_in_place(&mut self) {
         let _ = writeln!(self.stdin, r#"{{"cmd":"shutdown"}}"#);
         let _ = self.stdin.flush();
         let _ = self.child.kill();
@@ -81,7 +81,8 @@ impl RunningWorker {
 
 #[derive(Clone, Default)]
 pub struct WhisperWorkerManager {
-    inner: Arc<Mutex<Option<RunningWorker>>>,
+    /// Holds up to 2 warm isolated child workers (1 for normal Whisper, 2 for parallel Dual-Pass).
+    inner: Arc<Mutex<Vec<Arc<Mutex<RunningWorker>>>>>,
 }
 
 fn find_worker_binary() -> Result<PathBuf, String> {
@@ -147,6 +148,7 @@ fn build_transcribe_request(
         "initialPrompt": initial_prompt,
         "noTimestamps": inference.no_timestamps(),
         "normalizeNfc": inference.normalize_nfc,
+        "singleSegment": true,
     })
 }
 
@@ -162,6 +164,7 @@ fn build_meeting_segments_request(
         "initialPrompt": initial_prompt,
         "noTimestamps": inference.no_timestamps(),
         "normalizeNfc": inference.normalize_nfc,
+        "singleSegment": false,
     })
 }
 
@@ -172,53 +175,147 @@ impl WhisperWorkerManager {
 
     pub fn status(&self) -> WorkerStatusInfo {
         let guard = self.inner.lock().expect("worker mutex poisoned");
-        match guard.as_ref() {
-            Some(w) => WorkerStatusInfo {
+        if let Some(first) = guard.first() {
+            if let Ok(w) = first.try_lock() {
+                let device = if guard.len() > 1 {
+                    format!("{} · {} workers", w.device, guard.len())
+                } else {
+                    w.device.clone()
+                };
+                return WorkerStatusInfo {
+                    running: true,
+                    device: Some(device),
+                    model_path: Some(w.model_path.display().to_string()),
+                };
+            }
+            return WorkerStatusInfo {
                 running: true,
-                device: Some(w.device.clone()),
-                model_path: Some(w.model_path.display().to_string()),
-            },
-            None => WorkerStatusInfo {
-                running: false,
-                device: None,
+                device: Some("vulkan (busy)".to_string()),
                 model_path: None,
-            },
+            };
+        }
+        WorkerStatusInfo {
+            running: false,
+            device: None,
+            model_path: None,
         }
     }
 
     pub fn unload(&self) {
-        let worker = {
+        let workers: Vec<Arc<Mutex<RunningWorker>>> = {
             let mut guard = self.inner.lock().expect("worker mutex poisoned");
-            guard.take()
+            std::mem::take(&mut *guard)
         };
-        if let Some(w) = worker {
-            w.shutdown();
-            eprintln!("[Kotha Worker] Unloaded local GPU worker (0 MB VRAM).");
+        if !workers.is_empty() {
+            for w_arc in workers {
+                if let Ok(mut w) = w_arc.lock() {
+                    w.shutdown_in_place();
+                }
+            }
+            eprintln!("[kotha Worker] Unloaded local GPU worker(s) (0 MB VRAM).");
         }
     }
 
-    /// Unload the child worker if it has been idle for at least `idle_timeout`.
+    /// Unload child workers that have been idle for at least `idle_timeout`.
     pub fn unload_if_idle(&self, idle_timeout: Duration) -> bool {
-        let worker = {
+        let mut to_shutdown = Vec::new();
+        {
             let mut guard = self.inner.lock().expect("worker mutex poisoned");
-            let should_unload = guard
-                .as_ref()
-                .is_some_and(|w| w.last_used.elapsed() >= idle_timeout);
-            if should_unload {
-                guard.take()
-            } else {
-                None
+            guard.retain(|w_arc| {
+                let is_idle = w_arc
+                    .try_lock()
+                    .is_ok_and(|w| w.last_used.elapsed() >= idle_timeout);
+                if is_idle {
+                    to_shutdown.push(w_arc.clone());
+                    false
+                } else {
+                    true
+                }
+            });
+        }
+        let unloaded = !to_shutdown.is_empty();
+        for w_arc in to_shutdown {
+            if let Ok(mut w) = w_arc.lock() {
+                w.shutdown_in_place();
             }
-        };
-        if let Some(w) = worker {
-            w.shutdown();
+        }
+        if unloaded {
             eprintln!(
-                "[Kotha Worker] Idle timeout ({}s) reached — terminated worker for 0 MB VRAM D3cold sleep.",
+                "[kotha Worker] Idle timeout ({}s) reached — terminated worker(s) for 0 MB VRAM D3cold sleep.",
                 idle_timeout.as_secs()
             );
-            return true;
         }
-        false
+        unloaded
+    }
+
+    fn acquire_worker(
+        &self,
+        model_path: &Path,
+        max_resident: usize,
+    ) -> Result<Arc<Mutex<RunningWorker>>, String> {
+        let mut evicted = Vec::new();
+        {
+            let mut guard = self.inner.lock().expect("worker mutex poisoned");
+            // Drop any dead workers first.
+            guard.retain(|w_arc| {
+                w_arc
+                    .try_lock()
+                    .map(|mut w| w.child.try_wait().ok().flatten().is_none())
+                    .unwrap_or(true)
+            });
+
+            // Reuse existing live worker for this exact model path.
+            if let Some(existing) = guard.iter().find(|w_arc| {
+                w_arc
+                    .try_lock()
+                    .is_ok_and(|w| w.model_path == model_path)
+            }) {
+                let hit = existing.clone();
+                // If max_resident == 1, evict any other resident models.
+                if max_resident == 1 && guard.len() > 1 {
+                    guard.retain(|w_arc| {
+                        let keep = Arc::ptr_eq(w_arc, &hit);
+                        if !keep {
+                            evicted.push(w_arc.clone());
+                        }
+                        keep
+                    });
+                }
+                drop(guard);
+                for old in evicted {
+                    if let Ok(mut w) = old.lock() {
+                        w.shutdown_in_place();
+                    }
+                }
+                return Ok(hit);
+            }
+
+            // Evict oldest workers to stay within max_resident before spawning.
+            while guard.len() >= max_resident.max(1) {
+                evicted.push(guard.remove(0));
+            }
+        }
+
+        for old in evicted {
+            if let Ok(mut w) = old.lock() {
+                w.shutdown_in_place();
+            }
+        }
+
+        let fresh = Arc::new(Mutex::new(Self::spawn_worker(model_path)?));
+        let mut guard = self.inner.lock().expect("worker mutex poisoned");
+        guard.push(fresh.clone());
+        Ok(fresh)
+    }
+
+    fn remove_worker(&self, target: &Arc<Mutex<RunningWorker>>) {
+        let mut guard = self.inner.lock().expect("worker mutex poisoned");
+        guard.retain(|w_arc| !Arc::ptr_eq(w_arc, target));
+    }
+
+    /// Pre-warm a Whisper worker in the background while the user speaks.
+    pub fn prewarm(&self, model_path: &Path, max_resident: usize) {
+        let _ = self.acquire_worker(model_path, max_resident);
     }
 
     fn spawn_worker(model_path: &Path) -> Result<RunningWorker, String> {
@@ -296,29 +393,8 @@ impl WhisperWorkerManager {
         }
     }
 
-    fn ensure_worker<'a>(
-        guard: &'a mut Option<RunningWorker>,
-        model_path: &Path,
-    ) -> Result<&'a mut RunningWorker, String> {
-        let needs_restart = match guard.as_mut() {
-            Some(w) => {
-                w.model_path != model_path || w.child.try_wait().ok().flatten().is_some()
-            }
-            None => true,
-        };
-
-        if needs_restart {
-            if let Some(old) = guard.take() {
-                old.shutdown();
-            }
-            let fresh = Self::spawn_worker(model_path)?;
-            *guard = Some(fresh);
-        }
-
-        Ok(guard.as_mut().expect("worker initialized"))
-    }
-
-    /// Transcribe short 16 kHz mono f32 audio (dictation) using the isolated local Vulkan/CPU worker.
+    /// Transcribe short 16 kHz mono f32 audio (dictation) using an isolated local Vulkan/CPU worker.
+    /// `max_resident` is 1 for standard Whisper and 2 for warm Dual-Pass.
     /// Returns `(text, active_device)`.
     pub fn transcribe(
         &self,
@@ -326,15 +402,26 @@ impl WhisperWorkerManager {
         samples_16k: &[f32],
         initial_prompt: Option<&str>,
     ) -> Result<(String, String), String> {
-        let mut guard = self.inner.lock().expect("worker mutex poisoned");
-        let worker = Self::ensure_worker(&mut guard, &model.path)?;
+        self.transcribe_with_pool(model, samples_16k, initial_prompt, 1)
+    }
+
+    pub fn transcribe_with_pool(
+        &self,
+        model: &ResolvedLocalModel,
+        samples_16k: &[f32],
+        initial_prompt: Option<&str>,
+        max_resident: usize,
+    ) -> Result<(String, String), String> {
+        let worker_arc = self.acquire_worker(&model.path, max_resident)?;
+        let mut worker = worker_arc.lock().expect("worker instance mutex poisoned");
 
         let req = build_transcribe_request(samples_16k, &model.inference, initial_prompt);
 
         if let Err(err) = writeln!(worker.stdin, "{req}").and_then(|_| worker.stdin.flush()) {
-            if let Some(dead) = guard.take() {
-                dead.shutdown();
-            }
+            let _ = worker.child.kill();
+            let _ = worker.child.wait();
+            drop(worker);
+            self.remove_worker(&worker_arc);
             return Err(format!("Failed sending audio to local worker: {err}"));
         }
 
@@ -346,9 +433,10 @@ impl WhisperWorkerManager {
                 .read_line(&mut line)
                 .map_err(|err| format!("Failed reading worker output: {err}"))?;
             if read == 0 {
-                if let Some(dead) = guard.take() {
-                    dead.shutdown();
-                }
+                let _ = worker.child.kill();
+                let _ = worker.child.wait();
+                drop(worker);
+                self.remove_worker(&worker_arc);
                 return Err("Whisper worker terminated unexpectedly during transcription.".to_string());
             }
             let trimmed = line.trim();
@@ -359,7 +447,7 @@ impl WhisperWorkerManager {
                 Ok(WorkerEvent::Result { text, elapsed_ms }) => {
                     worker.last_used = Instant::now();
                     let device = worker.device.clone();
-                    eprintln!("[Kotha Worker] Transcribed on {device} in {elapsed_ms}ms.");
+                    eprintln!("[kotha Worker] Transcribed on {device} in {elapsed_ms}ms.");
                     return Ok((text, device));
                 }
                 Ok(WorkerEvent::Error { error }) => {
@@ -367,9 +455,10 @@ impl WhisperWorkerManager {
                     return Err(error);
                 }
                 Ok(WorkerEvent::Bye) => {
-                    if let Some(dead) = guard.take() {
-                        dead.shutdown();
-                    }
+                    let _ = worker.child.kill();
+                    let _ = worker.child.wait();
+                    drop(worker);
+                    self.remove_worker(&worker_arc);
                     return Err("Whisper worker shut down before returning result.".to_string());
                 }
                 _ => continue,
@@ -391,16 +480,17 @@ impl WhisperWorkerManager {
     {
         let temp_path = write_temp_f32_file(samples_16k)?;
         let result = (|| {
-            let mut guard = self.inner.lock().expect("worker mutex poisoned");
-            let worker = Self::ensure_worker(&mut guard, &model.path)?;
+            let worker_arc = self.acquire_worker(&model.path, 1)?;
+            let mut worker = worker_arc.lock().expect("worker instance mutex poisoned");
 
             let req =
                 build_meeting_segments_request(&temp_path, &model.inference, initial_prompt);
 
             if let Err(err) = writeln!(worker.stdin, "{req}").and_then(|_| worker.stdin.flush()) {
-                if let Some(dead) = guard.take() {
-                    dead.shutdown();
-                }
+                let _ = worker.child.kill();
+                let _ = worker.child.wait();
+                drop(worker);
+                self.remove_worker(&worker_arc);
                 return Err(format!("Failed sending meeting job to local worker: {err}"));
             }
 
@@ -412,9 +502,10 @@ impl WhisperWorkerManager {
                     .read_line(&mut line)
                     .map_err(|err| format!("Failed reading worker output: {err}"))?;
                 if read == 0 {
-                    if let Some(dead) = guard.take() {
-                        dead.shutdown();
-                    }
+                    let _ = worker.child.kill();
+                    let _ = worker.child.wait();
+                    drop(worker);
+                    self.remove_worker(&worker_arc);
                     return Err("Whisper worker terminated unexpectedly during meeting transcription.".to_string());
                 }
                 let trimmed = line.trim();
@@ -432,7 +523,7 @@ impl WhisperWorkerManager {
                         worker.last_used = Instant::now();
                         let device = worker.device.clone();
                         eprintln!(
-                            "[Kotha Worker] Transcribed {} meeting segments on {device} in {elapsed_ms}ms.",
+                            "[kotha Worker] Transcribed {} meeting segments on {device} in {elapsed_ms}ms.",
                             segments.len()
                         );
                         return Ok((segments, device));
@@ -442,9 +533,10 @@ impl WhisperWorkerManager {
                         return Err(error);
                     }
                     Ok(WorkerEvent::Bye) => {
-                        if let Some(dead) = guard.take() {
-                            dead.shutdown();
-                        }
+                        let _ = worker.child.kill();
+                        let _ = worker.child.wait();
+                        drop(worker);
+                        self.remove_worker(&worker_arc);
                         return Err("Whisper worker shut down before returning segments.".to_string());
                     }
                     _ => continue,

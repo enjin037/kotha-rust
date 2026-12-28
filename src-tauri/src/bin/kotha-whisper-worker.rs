@@ -23,6 +23,8 @@ struct TranscribeOptions {
     no_timestamps: bool,
     #[serde(default, rename = "normalizeNfc")]
     normalize_nfc: bool,
+    #[serde(default, rename = "singleSegment")]
+    single_segment: bool,
 }
 
 #[derive(Debug, Deserialize)]
@@ -165,11 +167,16 @@ fn transcribe_segments(
         .map_err(|err| format!("Failed to create whisper state: {err}"))?;
 
     let mut params = FullParams::new(SamplingStrategy::Greedy { best_of: 1 });
+    let threads = std::thread::available_parallelism()
+        .map(|n| n.get().clamp(2, 8) as i32)
+        .unwrap_or(4);
+    params.set_n_threads(threads);
     // Explicitly transcribe (never translate) so code-switched Bengali + English is preserved.
     params.set_translate(false);
     params.set_language(options.language.as_deref());
     params.set_no_context(true);
     params.set_no_timestamps(options.no_timestamps);
+    params.set_single_segment(options.single_segment);
     params.set_print_special(false);
     params.set_print_progress(false);
     params.set_print_realtime(false);

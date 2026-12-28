@@ -17,6 +17,19 @@ impl Default for TranscriptionMode {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum GpuBackend {
+    Vulkan,
+    Cuda,
+}
+
+impl Default for GpuBackend {
+    fn default() -> Self {
+        Self::Vulkan
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct AppSettings {
@@ -32,6 +45,8 @@ pub struct AppSettings {
     pub restore_clipboard: bool,
     #[serde(default = "default_local_model_id")]
     pub local_model_id: String,
+    #[serde(default)]
+    pub gpu_backend: GpuBackend,
     #[serde(default = "default_idle_unload_secs")]
     pub worker_idle_unload_secs: u64,
 }
@@ -61,6 +76,7 @@ impl Default for AppSettings {
             auto_paste: true,
             restore_clipboard: true,
             local_model_id: default_local_model_id(),
+            gpu_backend: GpuBackend::Vulkan,
             worker_idle_unload_secs: default_idle_unload_secs(),
         }
     }
@@ -145,6 +161,7 @@ mod tests {
             auto_paste: true,
             restore_clipboard: false,
             local_model_id: "large-v3-q5_0".to_string(),
+            gpu_backend: GpuBackend::Cuda,
             worker_idle_unload_secs: 300,
         };
 
@@ -153,6 +170,7 @@ mod tests {
         assert!(saved.auto_paste);
         assert!(!saved.restore_clipboard);
         assert_eq!(saved.local_model_id, "large-v3-q5_0");
+        assert_eq!(saved.gpu_backend, GpuBackend::Cuda);
 
         let raw = fs::read_to_string(settings_path(&dir)).expect("file should exist");
         assert!(!raw.contains("apiKey"));
