@@ -77,8 +77,10 @@ impl AppSettings {
         if self.hotkey.trim().is_empty() {
             self.hotkey = default_hotkey();
         }
-        if self.local_model_id.trim().is_empty() {
+        if !crate::models::is_known_model_id(self.local_model_id.trim()) {
             self.local_model_id = default_local_model_id();
+        } else {
+            self.local_model_id = self.local_model_id.trim().to_string();
         }
         if self.worker_idle_unload_secs < 30 {
             self.worker_idle_unload_secs = 30;
@@ -167,5 +169,15 @@ mod tests {
         let dir = unique_temp_dir("missing");
         let loaded = load_settings(&dir).expect("missing file should yield defaults");
         assert_eq!(loaded, AppSettings::default());
+    }
+
+    #[test]
+    fn unknown_removed_model_id_falls_back_to_default() {
+        let settings = AppSettings {
+            local_model_id: "medium-q5_0".to_string(),
+            ..AppSettings::default()
+        }
+        .sanitized();
+        assert_eq!(settings.local_model_id, DEFAULT_LOCAL_MODEL_ID);
     }
 }

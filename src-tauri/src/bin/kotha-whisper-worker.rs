@@ -10,7 +10,20 @@ use serde::{Deserialize, Serialize};
 use std::fs;
 use std::io::{self, BufRead, Write};
 use std::time::Instant;
+use unicode_normalization::UnicodeNormalization;
 use whisper_rs::{FullParams, SamplingStrategy, WhisperContext, WhisperContextParameters};
+
+#[derive(Debug, Default, Deserialize)]
+struct TranscribeOptions {
+    #[serde(default)]
+    language: Option<String>,
+    #[serde(default, rename = "initialPrompt")]
+    initial_prompt: Option<String>,
+    #[serde(default, rename = "noTimestamps")]
+    no_timestamps: bool,
+    #[serde(default, rename = "normalizeNfc")]
+    normalize_nfc: bool,
+}
 
 #[derive(Debug, Deserialize)]
 #[serde(tag = "cmd", rename_all = "snake_case")]
@@ -18,18 +31,14 @@ enum WorkerCommand {
     Transcribe {
         #[serde(rename = "audioB64")]
         audio_b64: String,
-        #[serde(default)]
-        language: Option<String>,
-        #[serde(default, rename = "initialPrompt")]
-        initial_prompt: Option<String>,
+        #[serde(flatten)]
+        options: TranscribeOptions,
     },
     TranscribeSegments {
         #[serde(rename = "audioPath")]
         audio_path: String,
-        #[serde(default)]
-        language: Option<String>,
-        #[serde(default, rename = "initialPrompt")]
-        initial_prompt: Option<String>,
+        #[serde(flatten)]
+        options: TranscribeOptions,
     },
     Shutdown,
 }
@@ -136,11 +145,19 @@ fn load_context(
     Ok((ctx, "cpu".to_string(), None))
 }
 
+fn normalize_transcript_text(text: &str, normalize_nfc: bool) -> String {
+    let trimmed = text.trim();
+    if normalize_nfc {
+        trimmed.nfc().collect()
+    } else {
+        trimmed.to_string()
+    }
+}
+
 fn transcribe_segments(
     ctx: &WhisperContext,
     samples: &[f32],
-    language: Option<&str>,
-    initial_prompt: Option<&str>,
+    options: &TranscribeOptions,
     report_progress: bool,
 ) -> Result<Vec<SegmentOut>, String> {
     let mut state = ctx
@@ -150,14 +167,15 @@ fn transcribe_segments(
     let mut params = FullParams::new(SamplingStrategy::Greedy { best_of: 1 });
     // Explicitly transcribe (never translate) so code-switched Bengali + English is preserved.
     params.set_translate(false);
-    params.set_language(language);
+    params.set_language(options.language.as_deref());
     params.set_no_context(true);
+    params.set_no_timestamps(options.no_timestamps);
     params.set_print_special(false);
     params.set_print_progress(false);
     params.set_print_realtime(false);
     params.set_print_timestamps(false);
 
-    if let Some(prompt) = initial_prompt {
+    if let Some(prompt) = options.initial_prompt.as_deref() {
         if !prompt.trim().is_empty() {
             params.set_initial_prompt(prompt);
         }
@@ -178,12 +196,12 @@ fn transcribe_segments(
     for i in 0..num_segments {
         if let Some(seg) = state.get_segment(i) {
             if let Ok(text) = seg.to_str_lossy() {
-                let trimmed = text.trim();
-                if !trimmed.is_empty() {
+                let normalized = normalize_transcript_text(&text, options.normalize_nfc);
+                if !normalized.is_empty() {
                     segments.push(SegmentOut {
                         start_sec: (seg.start_timestamp() as f64) * 0.01,
                         end_sec: (seg.end_timestamp() as f64) * 0.01,
-                        text: trimmed.to_string(),
+                        text: normalized,
                     });
                 }
             }
@@ -256,21 +274,11 @@ fn main() {
                 emit(&WorkerEvent::Bye);
                 break;
             }
-            WorkerCommand::Transcribe {
-                audio_b64,
-                language,
-                initial_prompt,
-            } => {
+            WorkerCommand::Transcribe { audio_b64, options } => {
                 let t1 = Instant::now();
-                match decode_f32_le(&audio_b64).and_then(|samples| {
-                    transcribe_segments(
-                        &ctx,
-                        &samples,
-                        language.as_deref(),
-                        initial_prompt.as_deref(),
-                        false,
-                    )
-                }) {
+                match decode_f32_le(&audio_b64)
+                    .and_then(|samples| transcribe_segments(&ctx, &samples, &options, false))
+                {
                     Ok(segs) => {
                         let text = segs
                             .into_iter()
@@ -287,19 +295,12 @@ fn main() {
             }
             WorkerCommand::TranscribeSegments {
                 audio_path,
-                language,
-                initial_prompt,
+                options,
             } => {
                 let t1 = Instant::now();
-                match load_f32_file(&audio_path).and_then(|samples| {
-                    transcribe_segments(
-                        &ctx,
-                        &samples,
-                        language.as_deref(),
-                        initial_prompt.as_deref(),
-                        true,
-                    )
-                }) {
+                match load_f32_file(&audio_path)
+                    .and_then(|samples| transcribe_segments(&ctx, &samples, &options, true))
+                {
                     Ok(segments) => emit(&WorkerEvent::Segments {
                         segments,
                         elapsed_ms: t1.elapsed().as_millis() as u64,
@@ -308,5 +309,20 @@ fn main() {
                 }
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn normalizes_decomposed_bengali_nukta_sequences_to_nfc() {
+        let decomposed = "  \u{09AF}\u{09BC} \u{09A1}\u{09BC} \u{09A2}\u{09BC}  ";
+        assert_eq!(normalize_transcript_text(decomposed, true), "য় ড় ঢ়");
+        assert_eq!(
+            normalize_transcript_text(decomposed, false),
+            "\u{09AF}\u{09BC} \u{09A1}\u{09BC} \u{09A2}\u{09BC}"
+        );
     }
 }

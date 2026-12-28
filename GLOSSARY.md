@@ -24,6 +24,10 @@ _Avoid_: Dictionary, wordlist
 An isolated background transcription process that runs offline inference on the user's GPU and terminates automatically after inactivity so the discrete GPU returns to 0 MB VRAM idle sleep.
 _Avoid_: Engine, daemon
 
+**Model Profile**:
+A cataloged offline speech model together with its download source, intended language role (Bangla+English code-switching, Bangla-only, or English-only), and inference constraints (such as whether segment timestamps are supported).
+_Avoid_: Checkpoint, weight file, model preset
+
 ## Interface
 
 **Editorial Canvas**:

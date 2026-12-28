@@ -641,13 +641,8 @@ pub async fn run_meeting_job(
         );
         (md, 0, 1, format!("Cloud ({DEFAULT_UNARY_MODEL})"))
     } else {
-        let model_path = models::resolve_model_path(&data_dir, &app_settings.local_model_id)
-            .ok_or_else(|| {
-                format!(
-                    "Local Whisper model '{}' is not installed. Download it in Settings → Local Offline Models first.",
-                    app_settings.local_model_id
-                )
-            })?;
+        let local_model =
+            models::resolve_meeting_model(&data_dir, &app_settings.local_model_id)?;
 
         emit_progress(
             &app,
@@ -678,18 +673,11 @@ pub async fn run_meeting_job(
 
         let worker_mgr = app.state::<WhisperWorkerManager>().inner().clone();
         let samples_for_whisper = samples_16k.clone();
-        let prompt = if app_settings.custom_vocabulary.is_empty() {
-            Some("English and বাংলা mixed speech.".to_string())
-        } else {
-            Some(format!(
-                "English and বাংলা mixed speech. {}",
-                app_settings.custom_vocabulary.join(", ")
-            ))
-        };
+        let prompt = local_model.build_initial_prompt(&app_settings.custom_vocabulary);
         let app_for_progress = app.clone();
         let (mut segments, device) = tauri::async_runtime::spawn_blocking(move || {
             worker_mgr.transcribe_meeting_segments(
-                &model_path,
+                &local_model,
                 &samples_for_whisper,
                 prompt.as_deref(),
                 move |pct| {

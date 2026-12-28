@@ -415,6 +415,16 @@ export function SettingsView({
 
                   <div className="model-card-footer" onClick={(e) => e.stopPropagation()}>
                     <div className="model-card-tags">
+                      <span className="accent-tag tag-muted">
+                        {m.role === "codeSwitch"
+                          ? "Bangla + English"
+                          : m.role === "banglaOnly"
+                            ? "Bangla Only"
+                            : "English Only"}
+                      </span>
+                      {!m.supportsTimestamps && (
+                        <span className="accent-tag tag-muted">Dictation Only</span>
+                      )}
                       {m.recommended && <span className="accent-tag tag-lilac">Recommended</span>}
                       {m.installed && <span className="accent-tag tag-sun">Installed</span>}
                     </div>
@@ -428,7 +438,7 @@ export function SettingsView({
                       >
                         Delete
                       </button>
-                    ) : m.downloadUrl ? (
+                    ) : (
                       <button
                         type="button"
                         className="tactile-chip chip-sm is-active"
@@ -437,8 +447,6 @@ export function SettingsView({
                       >
                         {isDownloading ? "Downloading…" : "Download"}
                       </button>
-                    ) : (
-                      <span className="mono-caption">Manual .bin</span>
                     )}
                   </div>
                 </div>

@@ -1,14 +1,13 @@
 use crate::audio::{encode_wav_pcm16_mono, AudioRecorder, TARGET_SAMPLE_RATE};
 use crate::gemini_live::{self, DEFAULT_LIVE_MODEL};
 use crate::gemini_unary::{self, DEFAULT_UNARY_MODEL};
-use crate::models;
+use crate::models::{self, ResolvedLocalModel};
 use crate::paste;
 use crate::secrets;
 use crate::settings::{self, AppSettings, TranscriptionMode};
 use crate::state::{DictationState, DictationStatus};
 use crate::whisper_worker::WhisperWorkerManager;
 use serde::Serialize;
-use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use tauri::{AppHandle, Emitter, Manager, PhysicalPosition};
@@ -63,7 +62,7 @@ struct ActiveSession {
     live_task: Option<tauri::async_runtime::JoinHandle<Result<String, String>>>,
     settings: AppSettings,
     api_key: Option<String>,
-    local_model_path: Option<PathBuf>,
+    local_model: Option<ResolvedLocalModel>,
 }
 
 #[derive(Default)]
@@ -150,9 +149,12 @@ fn load_current_settings(app: &AppHandle) -> Result<AppSettings, String> {
     settings::load_settings(&config_dir)
 }
 
-fn resolve_local_model(app: &AppHandle, model_id: &str) -> Option<PathBuf> {
-    let data_dir = app.path().app_data_dir().ok()?;
-    models::resolve_model_path(&data_dir, model_id)
+fn resolve_local_model(app: &AppHandle, model_id: &str) -> Result<ResolvedLocalModel, String> {
+    let data_dir = app
+        .path()
+        .app_data_dir()
+        .map_err(|err| format!("Failed to resolve app data dir: {err}"))?;
+    models::resolve_dictation_model(&data_dir, model_id)
 }
 
 pub fn toggle_dictation(app: &AppHandle) -> DictationStatus {
@@ -173,7 +175,7 @@ fn start_dictation(app: &AppHandle) -> DictationStatus {
         }
     };
 
-    let local_model_path = resolve_local_model(app, &app_settings.local_model_id);
+    let local_model_res = resolve_local_model(app, &app_settings.local_model_id);
     let api_key = match secrets::get_gemini_api_key() {
         Ok(k) => k,
         Err(err) => {
@@ -190,17 +192,16 @@ fn start_dictation(app: &AppHandle) -> DictationStatus {
             );
             return DictationStatus::Idle;
         }
-        TranscriptionMode::Local if local_model_path.is_none() => {
+        TranscriptionMode::Local if local_model_res.is_err() => {
             emit_error(
                 app,
-                format!(
-                    "Local model '{}' is not downloaded yet. Open Settings → Local Models to download it.",
-                    app_settings.local_model_id
-                ),
+                local_model_res
+                    .err()
+                    .unwrap_or_else(|| "Selected local Whisper model is not downloaded.".to_string()),
             );
             return DictationStatus::Idle;
         }
-        TranscriptionMode::Auto if api_key.is_none() && local_model_path.is_none() => {
+        TranscriptionMode::Auto if api_key.is_none() && local_model_res.is_err() => {
             emit_error(
                 app,
                 "Configure a Gemini API key or download a local Whisper model in Settings to start dictating.",
@@ -209,6 +210,8 @@ fn start_dictation(app: &AppHandle) -> DictationStatus {
         }
         _ => {}
     }
+
+    let local_model = local_model_res.ok();
 
     let use_cloud = app_settings.mode != TranscriptionMode::Local && api_key.is_some();
 
@@ -257,7 +260,7 @@ fn start_dictation(app: &AppHandle) -> DictationStatus {
         live_task,
         settings: app_settings,
         api_key,
-        local_model_path,
+        local_model,
     };
 
     {
@@ -379,17 +382,13 @@ fn stop_dictation(app: &AppHandle) -> DictationStatus {
                 && (session.api_key.is_none() || !errors.is_empty()));
 
         if final_text.is_empty() && allow_local {
-            if let Some(model_path) = session.local_model_path.clone() {
+            if let Some(local_model) = session.local_model.clone() {
                 let worker_mgr = app_handle.state::<WhisperWorkerManager>().inner().clone();
                 let audio_for_local = recorded.clone();
-                let prompt = if session.settings.custom_vocabulary.is_empty() {
-                    None
-                } else {
-                    Some(session.settings.custom_vocabulary.join(", "))
-                };
+                let prompt = local_model.build_initial_prompt(&session.settings.custom_vocabulary);
 
                 let local_res = tauri::async_runtime::spawn_blocking(move || {
-                    worker_mgr.transcribe(&model_path, &audio_for_local, prompt.as_deref())
+                    worker_mgr.transcribe(&local_model, &audio_for_local, prompt.as_deref())
                 })
                 .await;
 

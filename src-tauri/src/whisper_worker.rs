@@ -1,3 +1,4 @@
+use crate::models::{ModelInferenceProfile, ResolvedLocalModel};
 use base64::engine::general_purpose::STANDARD as BASE64;
 use base64::Engine;
 use serde::{Deserialize, Serialize};
@@ -132,6 +133,36 @@ fn write_temp_f32_file(samples: &[f32]) -> Result<PathBuf, String> {
     file.flush()
         .map_err(|err| format!("Failed flushing temp audio file: {err}"))?;
     Ok(path)
+}
+
+fn build_transcribe_request(
+    samples_16k: &[f32],
+    inference: &ModelInferenceProfile,
+    initial_prompt: Option<&str>,
+) -> serde_json::Value {
+    serde_json::json!({
+        "cmd": "transcribe",
+        "audioB64": encode_f32_le_b64(samples_16k),
+        "language": inference.language,
+        "initialPrompt": initial_prompt,
+        "noTimestamps": inference.no_timestamps(),
+        "normalizeNfc": inference.normalize_nfc,
+    })
+}
+
+fn build_meeting_segments_request(
+    audio_path: &Path,
+    inference: &ModelInferenceProfile,
+    initial_prompt: Option<&str>,
+) -> serde_json::Value {
+    serde_json::json!({
+        "cmd": "transcribe_segments",
+        "audioPath": audio_path.display().to_string(),
+        "language": inference.language,
+        "initialPrompt": initial_prompt,
+        "noTimestamps": inference.no_timestamps(),
+        "normalizeNfc": inference.normalize_nfc,
+    })
 }
 
 impl WhisperWorkerManager {
@@ -291,19 +322,14 @@ impl WhisperWorkerManager {
     /// Returns `(text, active_device)`.
     pub fn transcribe(
         &self,
-        model_path: &Path,
+        model: &ResolvedLocalModel,
         samples_16k: &[f32],
         initial_prompt: Option<&str>,
     ) -> Result<(String, String), String> {
         let mut guard = self.inner.lock().expect("worker mutex poisoned");
-        let worker = Self::ensure_worker(&mut guard, model_path)?;
+        let worker = Self::ensure_worker(&mut guard, &model.path)?;
 
-        let req = serde_json::json!({
-            "cmd": "transcribe",
-            "audioB64": encode_f32_le_b64(samples_16k),
-            "language": serde_json::Value::Null,
-            "initialPrompt": initial_prompt,
-        });
+        let req = build_transcribe_request(samples_16k, &model.inference, initial_prompt);
 
         if let Err(err) = writeln!(worker.stdin, "{req}").and_then(|_| worker.stdin.flush()) {
             if let Some(dead) = guard.take() {
@@ -355,7 +381,7 @@ impl WhisperWorkerManager {
     /// streaming progress percentages via `on_progress`.
     pub fn transcribe_meeting_segments<F>(
         &self,
-        model_path: &Path,
+        model: &ResolvedLocalModel,
         samples_16k: &[f32],
         initial_prompt: Option<&str>,
         on_progress: F,
@@ -366,14 +392,10 @@ impl WhisperWorkerManager {
         let temp_path = write_temp_f32_file(samples_16k)?;
         let result = (|| {
             let mut guard = self.inner.lock().expect("worker mutex poisoned");
-            let worker = Self::ensure_worker(&mut guard, model_path)?;
+            let worker = Self::ensure_worker(&mut guard, &model.path)?;
 
-            let req = serde_json::json!({
-                "cmd": "transcribe_segments",
-                "audioPath": temp_path.display().to_string(),
-                "language": serde_json::Value::Null,
-                "initialPrompt": initial_prompt,
-            });
+            let req =
+                build_meeting_segments_request(&temp_path, &model.inference, initial_prompt);
 
             if let Err(err) = writeln!(worker.stdin, "{req}").and_then(|_| worker.stdin.flush()) {
                 if let Some(dead) = guard.take() {
@@ -459,5 +481,22 @@ mod tests {
         assert!(!st.running);
         assert!(st.device.is_none());
         assert!(!mgr.unload_if_idle(Duration::from_secs(300)));
+    }
+
+    #[test]
+    fn transcribe_request_serializes_model_inference_profile() {
+        let profile = ModelInferenceProfile {
+            role: crate::models::ModelRole::BanglaOnly,
+            language: Some("bn"),
+            supports_timestamps: false,
+            normalize_nfc: true,
+            default_prompt: None,
+        };
+        let req = build_transcribe_request(&[0.0f32], &profile, Some("কথা"));
+        assert_eq!(req["cmd"], "transcribe");
+        assert_eq!(req["language"], "bn");
+        assert_eq!(req["noTimestamps"], true);
+        assert_eq!(req["normalizeNfc"], true);
+        assert_eq!(req["initialPrompt"], "কথা");
     }
 }

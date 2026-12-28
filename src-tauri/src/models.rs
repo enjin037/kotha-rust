@@ -6,6 +6,55 @@ use std::path::{Path, PathBuf};
 
 pub const DEFAULT_LOCAL_MODEL_ID: &str = "large-v3-turbo-q5_0";
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum ModelRole {
+    CodeSwitch,
+    BanglaOnly,
+    EnglishOnly,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ModelInferenceProfile {
+    pub role: ModelRole,
+    pub language: Option<&'static str>,
+    pub supports_timestamps: bool,
+    pub normalize_nfc: bool,
+    pub default_prompt: Option<&'static str>,
+}
+
+impl ModelInferenceProfile {
+    pub const fn no_timestamps(&self) -> bool {
+        !self.supports_timestamps
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ResolvedLocalModel {
+    pub id: String,
+    pub name: String,
+    pub path: PathBuf,
+    pub inference: ModelInferenceProfile,
+}
+
+impl ResolvedLocalModel {
+    pub fn build_initial_prompt(&self, custom_vocabulary: &[String]) -> Option<String> {
+        let vocab = custom_vocabulary
+            .iter()
+            .map(|term| term.trim())
+            .filter(|term| !term.is_empty())
+            .collect::<Vec<_>>()
+            .join(", ");
+
+        match (self.inference.default_prompt, vocab.is_empty()) {
+            (Some(base), true) => Some(base.to_string()),
+            (Some(base), false) => Some(format!("{base} {vocab}")),
+            (None, true) => None,
+            (None, false) => Some(vocab),
+        }
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ModelCatalogEntry {
@@ -14,7 +63,9 @@ pub struct ModelCatalogEntry {
     pub filename: String,
     pub size_label: String,
     pub description: String,
-    pub download_url: Option<String>,
+    pub download_url: String,
+    pub role: ModelRole,
+    pub supports_timestamps: bool,
     pub recommended: bool,
     pub installed: bool,
     pub file_size_bytes: Option<u64>,
@@ -35,9 +86,34 @@ struct CatalogSpec {
     filename: &'static str,
     size_label: &'static str,
     description: &'static str,
-    download_url: Option<&'static str>,
+    download_url: &'static str,
     recommended: bool,
+    inference: ModelInferenceProfile,
 }
+
+const CODE_SWITCH_INFERENCE: ModelInferenceProfile = ModelInferenceProfile {
+    role: ModelRole::CodeSwitch,
+    language: None,
+    supports_timestamps: true,
+    normalize_nfc: false,
+    default_prompt: Some("English and বাংলা mixed speech."),
+};
+
+const BENGALIAI_INFERENCE: ModelInferenceProfile = ModelInferenceProfile {
+    role: ModelRole::BanglaOnly,
+    language: Some("bn"),
+    supports_timestamps: false,
+    normalize_nfc: true,
+    default_prompt: None,
+};
+
+const ENGLISH_INFERENCE: ModelInferenceProfile = ModelInferenceProfile {
+    role: ModelRole::EnglishOnly,
+    language: Some("en"),
+    supports_timestamps: true,
+    normalize_nfc: false,
+    default_prompt: None,
+};
 
 const CATALOG: &[CatalogSpec] = &[
     CatalogSpec {
@@ -45,22 +121,11 @@ const CATALOG: &[CatalogSpec] = &[
         name: "Whisper Large v3 Turbo (Q5_0)",
         filename: "ggml-large-v3-turbo-q5_0.bin",
         size_label: "~574 MB",
-        description: "Fastest Vulkan GPU speed with strong Bangladeshi বাংলা + English code-switching.",
-        download_url: Some(
+        description: "Fastest Vulkan GPU speed with Bangladeshi বাংলা + English code-switching.",
+        download_url:
             "https://huggingface.co/ggerganov/whisper.cpp/resolve/main/ggml-large-v3-turbo-q5_0.bin",
-        ),
         recommended: true,
-    },
-    CatalogSpec {
-        id: "large-v3-turbo",
-        name: "Whisper Large v3 Turbo (FP16)",
-        filename: "ggml-large-v3-turbo.bin",
-        size_label: "~1.62 GB",
-        description: "Full-precision turbo model for maximum local quality on 6 GB+ GPUs.",
-        download_url: Some(
-            "https://huggingface.co/ggerganov/whisper.cpp/resolve/main/ggml-large-v3-turbo.bin",
-        ),
-        recommended: false,
+        inference: CODE_SWITCH_INFERENCE,
     },
     CatalogSpec {
         id: "large-v3-q5_0",
@@ -68,30 +133,54 @@ const CATALOG: &[CatalogSpec] = &[
         filename: "ggml-large-v3-q5_0.bin",
         size_label: "~1.08 GB",
         description: "Highest multilingual accuracy for complex Bengali + English meetings.",
-        download_url: Some(
+        download_url:
             "https://huggingface.co/ggerganov/whisper.cpp/resolve/main/ggml-large-v3-q5_0.bin",
-        ),
         recommended: false,
-    },
-    CatalogSpec {
-        id: "medium-q5_0",
-        name: "Whisper Medium (Q5_0)",
-        filename: "ggml-medium-q5_0.bin",
-        size_label: "~539 MB",
-        description: "Lighter multilingual fallback for CPU or low-VRAM machines.",
-        download_url: Some(
-            "https://huggingface.co/ggerganov/whisper.cpp/resolve/main/ggml-medium-q5_0.bin",
-        ),
-        recommended: false,
+        inference: CODE_SWITCH_INFERENCE,
     },
     CatalogSpec {
         id: "bengaliai-whisper-medium",
-        name: "Bengali.AI Whisper Medium (Custom GGML)",
+        name: "Bengali.AI Whisper Medium (Q8_0)",
         filename: "bengaliai-whisper-medium.bin",
-        size_label: "Custom",
-        description: "Drop a GGML-converted tugstugi_bengaliai-asr_whisper-medium .bin file into Kotha's models folder.",
-        download_url: None,
+        size_label: "~823 MB",
+        description: "Near-lossless conversational Bangladeshi বাংলা fine-tune (dictation only; Bangla script).",
+        download_url:
+            "https://huggingface.co/SayedShaun/bengali-whisper-medium-ggml/resolve/main/ggml-model-q8_0.bin",
         recommended: false,
+        inference: BENGALIAI_INFERENCE,
+    },
+    CatalogSpec {
+        id: "bengaliai-whisper-medium-f16",
+        name: "Bengali.AI Whisper Medium (FP16)",
+        filename: "bengaliai-whisper-medium-f16.bin",
+        size_label: "~1.53 GB",
+        description: "Unquantized FP16 conversational Bangladeshi বাংলা fine-tune (dictation only; Bangla script).",
+        download_url:
+            "https://huggingface.co/SayedShaun/bengali-whisper-medium-ggml/resolve/main/ggml-model-f16.bin",
+        recommended: false,
+        inference: BENGALIAI_INFERENCE,
+    },
+    CatalogSpec {
+        id: "distil-large-v3.5",
+        name: "Distil-Whisper Large v3.5 (FP16)",
+        filename: "ggml-distil-large-v3.5.bin",
+        size_label: "~1.52 GB",
+        description: "Fastest high-accuracy conversational English on Vulkan GPU (2 decoder layers).",
+        download_url:
+            "https://huggingface.co/distil-whisper/distil-large-v3.5-ggml/resolve/main/ggml-model.bin",
+        recommended: false,
+        inference: ENGLISH_INFERENCE,
+    },
+    CatalogSpec {
+        id: "small-en-q5_1",
+        name: "Whisper Small.en (Q5_1)",
+        filename: "ggml-small.en-q5_1.bin",
+        size_label: "~190 MB",
+        description: "Lightweight fast English model for CPU or low-VRAM machines.",
+        download_url:
+            "https://huggingface.co/ggerganov/whisper.cpp/resolve/main/ggml-small.en-q5_1.bin",
+        recommended: false,
+        inference: ENGLISH_INFERENCE,
     },
 ];
 
@@ -103,14 +192,50 @@ fn find_spec(model_id: &str) -> Option<&'static CatalogSpec> {
     CATALOG.iter().find(|spec| spec.id == model_id)
 }
 
-pub fn resolve_model_path(data_dir: &Path, model_id: &str) -> Option<PathBuf> {
-    let spec = find_spec(model_id)?;
+pub fn is_known_model_id(model_id: &str) -> bool {
+    find_spec(model_id).is_some()
+}
+
+pub fn resolve_dictation_model(
+    data_dir: &Path,
+    model_id: &str,
+) -> Result<ResolvedLocalModel, String> {
+    let spec = find_spec(model_id).ok_or_else(|| {
+        format!(
+            "Local Whisper model '{model_id}' is not in the catalog. Select a model in Settings → Local Offline Models."
+        )
+    })?;
     let path = models_dir(data_dir).join(spec.filename);
-    if path.is_file() {
-        Some(path)
-    } else {
-        None
+    if !path.is_file() {
+        return Err(format!(
+            "Local model '{}' is not downloaded yet. Open Settings → Local Offline Models to download it.",
+            spec.name
+        ));
     }
+    Ok(ResolvedLocalModel {
+        id: spec.id.to_string(),
+        name: spec.name.to_string(),
+        path,
+        inference: spec.inference,
+    })
+}
+
+pub fn resolve_meeting_model(
+    data_dir: &Path,
+    model_id: &str,
+) -> Result<ResolvedLocalModel, String> {
+    let spec = find_spec(model_id).ok_or_else(|| {
+        format!(
+            "Local Whisper model '{model_id}' is not in the catalog. Select a model in Settings → Local Offline Models."
+        )
+    })?;
+    if !spec.inference.supports_timestamps {
+        return Err(format!(
+            "{} does not support segment timestamps required for Meeting Sessions. Switch to Whisper Large v3 Turbo (Q5_0) or Whisper Large v3 (Q5_0) in Settings.",
+            spec.name
+        ));
+    }
+    resolve_dictation_model(data_dir, model_id)
 }
 
 pub fn list_models(data_dir: &Path) -> Vec<ModelCatalogEntry> {
@@ -127,7 +252,9 @@ pub fn list_models(data_dir: &Path) -> Vec<ModelCatalogEntry> {
                 filename: spec.filename.to_string(),
                 size_label: spec.size_label.to_string(),
                 description: spec.description.to_string(),
-                download_url: spec.download_url.map(str::to_string),
+                download_url: spec.download_url.to_string(),
+                role: spec.inference.role,
+                supports_timestamps: spec.inference.supports_timestamps,
                 recommended: spec.recommended,
                 installed,
                 file_size_bytes: meta.map(|m| m.len()),
@@ -137,8 +264,8 @@ pub fn list_models(data_dir: &Path) -> Vec<ModelCatalogEntry> {
 }
 
 pub fn delete_model(data_dir: &Path, model_id: &str) -> Result<(), String> {
-    let spec = find_spec(model_id)
-        .ok_or_else(|| format!("Unknown model id '{model_id}'."))?;
+    let spec =
+        find_spec(model_id).ok_or_else(|| format!("Unknown model id '{model_id}'."))?;
     let path = models_dir(data_dir).join(spec.filename);
     if path.exists() {
         fs::remove_file(&path)
@@ -155,16 +282,8 @@ pub async fn download_model<F>(
 where
     F: Fn(ModelDownloadProgress) + Send + Sync + 'static,
 {
-    let spec = find_spec(model_id)
-        .ok_or_else(|| format!("Unknown model id '{model_id}'."))?;
-    let url = spec.download_url.ok_or_else(|| {
-        format!(
-            "{} is a custom local model — copy {} into {} manually.",
-            spec.name,
-            spec.filename,
-            models_dir(data_dir).display()
-        )
-    })?;
+    let spec =
+        find_spec(model_id).ok_or_else(|| format!("Unknown model id '{model_id}'."))?;
 
     let dir = models_dir(data_dir);
     fs::create_dir_all(&dir)
@@ -179,13 +298,16 @@ where
         .map_err(|err| format!("Failed to build download client: {err}"))?;
 
     let response = client
-        .get(url)
+        .get(spec.download_url)
         .send()
         .await
         .map_err(|err| format!("Model download request failed: {err}"))?;
 
     if !response.status().is_success() {
-        return Err(format!("Model download failed with HTTP {}", response.status()));
+        return Err(format!(
+            "Model download failed with HTTP {}",
+            response.status()
+        ));
     }
 
     let total_bytes = response.content_length();
@@ -239,18 +361,39 @@ mod tests {
     use super::*;
     use std::time::{SystemTime, UNIX_EPOCH};
 
-    #[test]
-    fn lists_catalog_and_detects_installed_model() {
+    fn unique_temp_dir(name: &str) -> PathBuf {
         let nanos = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .unwrap()
             .as_nanos();
-        let dir = std::env::temp_dir().join(format!("kotha_models_test_{nanos}"));
+        std::env::temp_dir().join(format!("kotha_models_test_{name}_{nanos}"))
+    }
+
+    #[test]
+    fn every_catalog_model_is_directly_downloadable_with_explicit_role() {
+        let dir = unique_temp_dir("catalog");
+        let entries = list_models(&dir);
+        assert_eq!(entries.len(), 6);
+        assert!(entries
+            .iter()
+            .all(|m| m.download_url.starts_with("https://huggingface.co/")));
+
+        let ids: Vec<&str> = entries.iter().map(|m| m.id.as_str()).collect();
+        assert!(ids.contains(&"large-v3-turbo-q5_0"));
+        assert!(ids.contains(&"large-v3-q5_0"));
+        assert!(ids.contains(&"bengaliai-whisper-medium"));
+        assert!(ids.contains(&"bengaliai-whisper-medium-f16"));
+        assert!(ids.contains(&"distil-large-v3.5"));
+        assert!(ids.contains(&"small-en-q5_1"));
+    }
+
+    #[test]
+    fn lists_catalog_and_detects_installed_model() {
+        let dir = unique_temp_dir("installed");
         let mdir = models_dir(&dir);
         fs::create_dir_all(&mdir).unwrap();
 
         let initial = list_models(&dir);
-        assert!(initial.len() >= 4);
         assert!(initial.iter().all(|m| !m.installed));
 
         let fake_model = mdir.join("ggml-large-v3-turbo-q5_0.bin");
@@ -263,10 +406,80 @@ mod tests {
             .expect("turbo model in catalog");
         assert!(turbo.installed);
         assert_eq!(turbo.file_size_bytes, Some(9));
-        assert_eq!(resolve_model_path(&dir, "large-v3-turbo-q5_0"), Some(fake_model));
+
+        let resolved = resolve_dictation_model(&dir, "large-v3-turbo-q5_0").unwrap();
+        assert_eq!(resolved.path, fake_model);
+        assert_eq!(resolved.inference.role, ModelRole::CodeSwitch);
+        assert!(!resolved.inference.no_timestamps());
+        assert!(resolved.inference.supports_timestamps);
 
         delete_model(&dir, "large-v3-turbo-q5_0").unwrap();
-        assert_eq!(resolve_model_path(&dir, "large-v3-turbo-q5_0"), None);
+        assert!(resolve_dictation_model(&dir, "large-v3-turbo-q5_0").is_err());
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn bengaliai_models_enforce_dictation_guardrails_and_block_meetings() {
+        let dir = unique_temp_dir("bengaliai");
+        let mdir = models_dir(&dir);
+        fs::create_dir_all(&mdir).unwrap();
+
+        for (id, filename) in [
+            ("bengaliai-whisper-medium", "bengaliai-whisper-medium.bin"),
+            (
+                "bengaliai-whisper-medium-f16",
+                "bengaliai-whisper-medium-f16.bin",
+            ),
+        ] {
+            // Even before downloading, Meeting Sessions must reject non-timestamped models up front.
+            let uninstalled_meeting_err = resolve_meeting_model(&dir, id).unwrap_err();
+            assert!(uninstalled_meeting_err.contains("timestamps"));
+            assert!(uninstalled_meeting_err.contains("Whisper Large v3 Turbo"));
+
+            fs::write(mdir.join(filename), b"ggml-bn").unwrap();
+
+            let dictation_model = resolve_dictation_model(&dir, id).unwrap();
+            assert_eq!(dictation_model.inference.role, ModelRole::BanglaOnly);
+            assert_eq!(dictation_model.inference.language, Some("bn"));
+            assert!(dictation_model.inference.no_timestamps());
+            assert!(!dictation_model.inference.supports_timestamps);
+            assert!(dictation_model.inference.normalize_nfc);
+            assert_eq!(dictation_model.build_initial_prompt(&[]), None);
+
+            let meeting_err = resolve_meeting_model(&dir, id).unwrap_err();
+            assert!(meeting_err.contains("timestamps"));
+            assert!(meeting_err.contains("Whisper Large v3 Turbo"));
+        }
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn build_initial_prompt_anchors_code_switching_and_merges_vocabulary() {
+        let dir = unique_temp_dir("prompt");
+        let mdir = models_dir(&dir);
+        fs::create_dir_all(&mdir).unwrap();
+        fs::write(mdir.join("ggml-large-v3-turbo-q5_0.bin"), b"x").unwrap();
+        fs::write(mdir.join("ggml-distil-large-v3.5.bin"), b"x").unwrap();
+
+        let code_switch = resolve_dictation_model(&dir, "large-v3-turbo-q5_0").unwrap();
+        assert_eq!(
+            code_switch.build_initial_prompt(&[]),
+            Some("English and বাংলা mixed speech.".to_string())
+        );
+        assert_eq!(
+            code_switch.build_initial_prompt(&["Kotha".to_string(), "বিএনপি".to_string()]),
+            Some("English and বাংলা mixed speech. Kotha, বিএনপি".to_string())
+        );
+
+        let english = resolve_dictation_model(&dir, "distil-large-v3.5").unwrap();
+        assert_eq!(english.inference.language, Some("en"));
+        assert_eq!(english.build_initial_prompt(&[]), None);
+        assert_eq!(
+            english.build_initial_prompt(&["Tauri".to_string()]),
+            Some("Tauri".to_string())
+        );
 
         let _ = fs::remove_dir_all(&dir);
     }

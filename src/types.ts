@@ -34,13 +34,17 @@ export interface DictationErrorPayload {
   message: string;
 }
 
+export type ModelRole = "codeSwitch" | "banglaOnly" | "englishOnly";
+
 export interface ModelCatalogEntry {
   id: string;
   name: string;
   filename: string;
   sizeLabel: string;
   description: string;
-  downloadUrl: string | null;
+  downloadUrl: string;
+  role: ModelRole;
+  supportsTimestamps: boolean;
   recommended: boolean;
   installed: boolean;
   fileSizeBytes: number | null;
