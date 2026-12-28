@@ -1,4 +1,4 @@
-use crate::dictation_policy::CursorAppCategory;
+use crate::dictation_policy::{style_and_cursor_directives, CursorAppCategory};
 use crate::settings::{GpuBackend, OutputStyle};
 use crate::whisper_worker::WorkerStatusInfo;
 use base64::engine::general_purpose::STANDARD as BASE64;
@@ -364,38 +364,29 @@ fn allocate_ephemeral_port() -> Result<u16, String> {
     Ok(port)
 }
 
+pub struct Gemma4AudioRequest<'a> {
+    pub data_dir: &'a Path,
+    pub backend: GpuBackend,
+    pub model_path: &'a Path,
+    pub mmproj_path: &'a Path,
+    pub wav_bytes: &'a [u8],
+    pub custom_vocabulary: &'a [String],
+    pub output_style: OutputStyle,
+    pub cursor_category: CursorAppCategory,
+    pub normalize_nfc: bool,
+}
+
 pub fn build_gemma4_audio_prompt(
     custom_vocabulary: &[String],
     output_style: OutputStyle,
     cursor_category: CursorAppCategory,
 ) -> String {
-    let style_directive = match output_style {
-        OutputStyle::MixedScript => {
-            "Transcribe the spoken audio verbatim. Preserve Bangladeshi Bengali in native বাংলা script and English words in Latin script (Mixed-Script Output)."
-        }
-        OutputStyle::CleanBangla => {
-            "Transcribe the spoken audio cleanly in pure native Bangladeshi বাংলা script."
-        }
-        OutputStyle::Romanized => {
-            "Transcribe the spoken audio by writing Bangladeshi Bengali phonetically in natural Latin-script romanized Bengali alongside English words."
-        }
-    };
-
-    let tone_directive = match cursor_category {
-        CursorAppCategory::Chat => {
-            " Keep the phrasing casual and concise for instant chat."
-        }
-        CursorAppCategory::Document => {
-            " Format with clean, structured sentences and proper punctuation for a document."
-        }
-        CursorAppCategory::Email => {
-            " Write cleanly for an email and remove spoken filler words (um, uh, erm, basically, মানে)."
-        }
-        CursorAppCategory::General => " Restore natural punctuation.",
-    };
+    let (style_directive, cursor_directive) =
+        style_and_cursor_directives(output_style, cursor_category);
+    let tone_directive = cursor_directive.unwrap_or("Restore natural punctuation.");
 
     let mut instruction = format!(
-        "{style_directive}{tone_directive} Output ONLY the transcript with no explanation or translation."
+        "Transcribe the spoken audio verbatim. {style_directive} {tone_directive} Output ONLY the transcript with no explanation or translation."
     );
 
     let vocab = custom_vocabulary
@@ -809,35 +800,30 @@ impl LlamaWorkerManager {
         Ok(text)
     }
 
-    #[allow(clippy::too_many_arguments)]
     pub async fn transcribe_gemma4_audio(
         &self,
-        data_dir: &Path,
-        backend: GpuBackend,
-        model_path: &Path,
-        mmproj_path: &Path,
-        wav_bytes: &[u8],
-        custom_vocabulary: &[String],
-        output_style: OutputStyle,
-        cursor_category: CursorAppCategory,
-        normalize_nfc: bool,
+        req: Gemma4AudioRequest<'_>,
     ) -> Result<(String, String), String> {
         let (port, device) = self
             .ensure_server(
-                data_dir,
+                req.data_dir,
                 LlamaServerConfig {
-                    backend,
-                    model_path: model_path.to_path_buf(),
-                    mmproj_path: Some(mmproj_path.to_path_buf()),
+                    backend: req.backend,
+                    model_path: req.model_path.to_path_buf(),
+                    mmproj_path: Some(req.mmproj_path.to_path_buf()),
                 },
             )
             .await?;
 
-        let payload =
-            build_gemma4_audio_payload(wav_bytes, custom_vocabulary, output_style, cursor_category);
+        let payload = build_gemma4_audio_payload(
+            req.wav_bytes,
+            req.custom_vocabulary,
+            req.output_style,
+            req.cursor_category,
+        );
         let raw = self.post_completion(port, &payload).await?;
         Ok((
-            clean_llm_output(&raw, normalize_nfc),
+            clean_llm_output(&raw, req.normalize_nfc),
             format!("{device} · gemma-4-e2b"),
         ))
     }

@@ -1214,6 +1214,10 @@ body,
   background: var(--lilac-ink);
 }
 
+.status-dot.phonetic {
+  background: var(--lilac-ink);
+}
+
 /* ==========================================================================
    Wash Surfaces, Dropzone & Compositor Progress Bars
    ========================================================================== */
@@ -1468,7 +1472,6 @@ body,
   transform-origin: left center;
   animation: timeline-span-in 0.42s var(--ease-spring) backwards;
   transition: opacity 0.2s ease, transform 0.22s var(--ease-spring);
-  will-change: transform, opacity;
 }
 
 .timeline-span:hover {
@@ -1707,7 +1710,6 @@ body,
   transform: scale(0.985);
   pointer-events: none;
   transition: opacity 0.28s ease, transform 0.28s var(--ease-spring);
-  will-change: transform, opacity;
 }
 
 .transcript-turn.is-highlighted::before {

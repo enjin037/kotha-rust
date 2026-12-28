@@ -5,6 +5,12 @@ import { REPO_ROOT } from "./build-env.mjs";
 
 const FORBIDDEN_PATTERNS = [
   { term: "Banglish", regex: /\bbanglish\b/i },
+  { term: "transliteration mode", regex: /\btransliteration mode\b/i },
+  { term: "script preset", regex: /\bscript preset\b/i },
+  { term: "eco mode", regex: /\beco mode\b/i },
+  { term: "Avro clone", regex: /\bavro clone\b/i },
+  { term: "AI recap", regex: /\bai recap\b/i },
+  { term: "app profile", regex: /\bapp profile\b/i },
 ];
 
 const TARGET_PATHS = [

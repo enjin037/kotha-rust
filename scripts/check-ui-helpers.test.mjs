@@ -123,6 +123,45 @@ test("resolveActiveEngineBadge derives cloud, vulkan, cuda, and cpu deterministi
     }),
     "cuda",
   );
+
+  // Cloud mode ALWAYS reports "cloud", even if a local worker is still warm in its idle window.
+  assert.equal(
+    resolveActiveEngineBadge({
+      mode: "cloud",
+      gpuBackend: "vulkan",
+      hasApiKey: true,
+      workerRunning: true,
+      workerDevice: "vulkan · llama",
+      lastEngineKind: "vulkan",
+    }),
+    "cloud",
+  );
+
+  // Auto mode prefers lastEngineKind ("cloud") over a still-warm local worker.
+  assert.equal(
+    resolveActiveEngineBadge({
+      mode: "auto",
+      gpuBackend: "vulkan",
+      hasApiKey: true,
+      workerRunning: true,
+      workerDevice: "vulkan",
+      lastEngineKind: "cloud",
+    }),
+    "cloud",
+  );
+
+  // Auto mode with no lastEngineKind falls back to the warm worker device before default cloud.
+  assert.equal(
+    resolveActiveEngineBadge({
+      mode: "auto",
+      gpuBackend: "vulkan",
+      hasApiKey: true,
+      workerRunning: true,
+      workerDevice: "cuda · llama",
+      lastEngineKind: null,
+    }),
+    "cuda",
+  );
 });
 
 test("formatHotkeyLabel normalizes Windows shortcut strings to spaced lowercase", () => {

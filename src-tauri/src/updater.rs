@@ -153,12 +153,39 @@ pub fn parse_latest_release(
     })
 }
 
+const ALLOWED_DOWNLOAD_PREFIXES: &[&str] = &[
+    "https://github.com/enjin037/kotha-rust/",
+    "https://objects.githubusercontent.com/",
+    "https://release-assets.githubusercontent.com/",
+];
+
+pub fn validate_download_url(url: &str) -> Result<(), String> {
+    let trimmed = url.trim();
+    if !trimmed.starts_with("https://") {
+        return Err("update download url must use https.".to_string());
+    }
+    if trimmed.chars().any(|c| c.is_whitespace() || c.is_control()) {
+        return Err("update download url contains invalid characters.".to_string());
+    }
+    let allowed = ALLOWED_DOWNLOAD_PREFIXES
+        .iter()
+        .any(|prefix| trimmed.starts_with(prefix));
+    if !allowed {
+        return Err(
+            "update download url must use an official kotha github release host.".to_string(),
+        );
+    }
+    Ok(())
+}
+
 fn sanitize_installer_filename(filename: &str) -> Result<String, String> {
     let trimmed = filename.trim();
     if trimmed.is_empty()
-        || trimmed.contains('/')
-        || trimmed.contains('\\')
+        || trimmed.starts_with('.')
         || trimmed.contains("..")
+        || !trimmed
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
     {
         return Err("invalid update installer filename.".to_string());
     }
@@ -208,9 +235,7 @@ pub async fn download_and_launch_update<F>(
 where
     F: Fn(UpdateDownloadProgress) + Send + Sync + 'static,
 {
-    if !url.starts_with("https://") {
-        return Err("update download url must use https.".to_string());
-    }
+    validate_download_url(url)?;
     let safe_name = sanitize_installer_filename(filename)?;
 
     let updates_dir = std::env::temp_dir().join("kotha-updates");
@@ -224,8 +249,19 @@ where
     let final_path = updates_dir.join(&safe_name);
     let part_path = updates_dir.join(format!("{safe_name}.part"));
 
+    let redirect_policy = reqwest::redirect::Policy::custom(|attempt| {
+        if attempt.previous().len() >= 5 {
+            attempt.error("too many redirects while downloading update")
+        } else if let Err(msg) = validate_download_url(attempt.url().as_str()) {
+            attempt.error(msg)
+        } else {
+            attempt.follow()
+        }
+    });
+
     let client = reqwest::Client::builder()
         .user_agent(format!("kotha/{current_version}"))
+        .redirect(redirect_policy)
         .build()
         .map_err(|err| format!("failed to build update download client: {err}"))?;
 
@@ -234,6 +270,8 @@ where
         .send()
         .await
         .map_err(|err| format!("failed downloading update installer: {err}"))?;
+
+    validate_download_url(resp.url().as_str())?;
 
     if !resp.status().is_success() {
         return Err(format!(
@@ -292,10 +330,15 @@ where
 
     #[cfg(windows)]
     {
-        let mut cmd = Command::new("cmd");
-        cmd.args(["/C", "start", ""])
-            .arg(&final_path)
-            .stdin(Stdio::null())
+        let is_msi = safe_name.to_ascii_lowercase().ends_with(".msi");
+        let mut cmd = if is_msi {
+            let mut msi = Command::new("msiexec");
+            msi.arg("/i").arg(&final_path);
+            msi
+        } else {
+            Command::new(&final_path)
+        };
+        cmd.stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::null())
             .creation_flags(CREATE_NO_WINDOW);
@@ -435,13 +478,70 @@ mod tests {
     }
 
     #[test]
-    fn rejects_path_traversal_and_non_installer_filenames() {
+    fn validates_allowed_github_release_download_urls() {
+        assert!(validate_download_url(
+            "https://github.com/enjin037/kotha-rust/releases/download/v0.5.0/kotha_0.5.0_x64-setup.exe"
+        )
+        .is_ok());
+        assert!(validate_download_url(
+            "https://objects.githubusercontent.com/github-production-release-asset-123/kotha.exe"
+        )
+        .is_ok());
+        assert!(validate_download_url(
+            "https://release-assets.githubusercontent.com/github-production-release-asset-123/kotha.msi"
+        )
+        .is_ok());
+
+        // Reject HTTP, other repos/hosts, host prefix spoofing, and whitespace
+        assert!(validate_download_url(
+            "http://github.com/enjin037/kotha-rust/releases/download/v0.5.0/kotha.exe"
+        )
+        .is_err());
+        assert!(validate_download_url("https://evil.example/kotha.exe").is_err());
+        assert!(validate_download_url("https://github.com/other/kotha-rust/releases/a.exe").is_err());
+        assert!(validate_download_url(
+            "https://github.com/enjin037/kotha-rust-fork/releases/a.exe"
+        )
+        .is_err());
+        assert!(validate_download_url(
+            "https://objects.githubusercontent.com.evil.com/kotha.exe"
+        )
+        .is_err());
+        assert!(validate_download_url(
+            "https://github.com/enjin037/kotha-rust/releases/a.exe\n--bad"
+        )
+        .is_err());
+    }
+
+    #[test]
+    fn rejects_path_traversal_shell_metacharacters_and_non_installer_filenames() {
         assert_eq!(
             sanitize_installer_filename("kotha_0.5.0_x64-setup.exe").unwrap(),
             "kotha_0.5.0_x64-setup.exe"
         );
-        assert!(sanitize_installer_filename("../evil.exe").is_err());
-        assert!(sanitize_installer_filename("sub\\evil.exe").is_err());
-        assert!(sanitize_installer_filename("archive.zip").is_err());
+        assert_eq!(
+            sanitize_installer_filename("kotha_0.5.0_x64_en-US.msi").unwrap(),
+            "kotha_0.5.0_x64_en-US.msi"
+        );
+        for bad in [
+            "../evil.exe",
+            "sub\\evil.exe",
+            "sub/evil.exe",
+            "archive.zip",
+            ".exe",
+            "kotha&calc.exe",
+            "kotha|calc.exe",
+            "kotha^calc.exe",
+            "kotha%TEMP%.exe",
+            "kotha setup.exe",
+            "kotha\"quote.exe",
+            "kotha'quote.exe",
+            "kotha..setup.exe",
+        ] {
+            assert!(
+                sanitize_installer_filename(bad).is_err(),
+                "expected filename '{bad}' to be rejected"
+            );
+        }
     }
 }

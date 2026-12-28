@@ -146,7 +146,7 @@ export function MeetingsView({
       const webview = getCurrentWebview();
       unlisteners.push(
         await webview.onDragDropEvent((event) => {
-          if (event.payload.type === "over") {
+          if (event.payload.type === "enter" || event.payload.type === "over") {
             setIsDragging(true);
           } else if (event.payload.type === "drop") {
             setIsDragging(false);

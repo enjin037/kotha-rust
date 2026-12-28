@@ -148,6 +148,9 @@ export default function App() {
             );
             if (refreshed) setWorkerStatus(refreshed);
           }),
+          await listen<WorkerStatusInfo>("worker-status-changed", (event) => {
+            setWorkerStatus(event.payload);
+          }),
           await listen<DictationErrorPayload>("dictation-error", (event) => {
             setDictationError(event.payload.message.toLowerCase());
           }),
@@ -322,7 +325,7 @@ export default function App() {
               className="dock-status-pill dock-drag-pass"
               title={`phonetic keyboard active (${formatHotkeyLabel(settings.phoneticHotkey)})`}
             >
-              <span className="status-dot listening" />
+              <span className="status-dot phonetic" />
               <span lang="bn">phonetic · বাংলা</span>
             </span>
           )}

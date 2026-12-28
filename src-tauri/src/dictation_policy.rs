@@ -166,27 +166,82 @@ pub enum CursorAppCategory {
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct ActiveWindowInfo {
     pub process_name: Option<String>,
+    pub window_title: Option<String>,
     pub category: CursorAppCategory,
 }
 
-pub fn classify_process_name(process_name: Option<&str>) -> CursorAppCategory {
-    let Some(raw) = process_name else {
-        return CursorAppCategory::General;
-    };
-    let trimmed = raw.trim();
+fn extract_process_stem(process_name: Option<&str>) -> Option<String> {
+    let trimmed = process_name?.trim();
     if trimmed.is_empty() {
-        return CursorAppCategory::General;
+        return None;
     }
-
     // Handle full Windows or POSIX paths cleanly.
     let base = trimmed
         .rsplit(['\\', '/'])
         .next()
         .unwrap_or(trimmed)
         .to_ascii_lowercase();
-    let stem = base.strip_suffix(".exe").unwrap_or(&base);
+    Some(base.strip_suffix(".exe").unwrap_or(&base).to_string())
+}
 
-    match stem {
+fn is_browser_stem(stem: &str) -> bool {
+    matches!(
+        stem,
+        "chrome" | "msedge" | "firefox" | "brave" | "arc" | "opera" | "vivaldi"
+    )
+}
+
+fn classify_browser_title(title: &str) -> CursorAppCategory {
+    let lower = title.to_ascii_lowercase();
+    if [
+        "discord",
+        "whatsapp",
+        "instagram",
+        "messenger",
+        "telegram",
+        "slack",
+    ]
+    .iter()
+    .any(|kw| lower.contains(kw))
+    {
+        return CursorAppCategory::Chat;
+    }
+    if [
+        "google docs",
+        "notion",
+        "overleaf",
+        "confluence",
+        "dropbox paper",
+        "google sheets",
+    ]
+    .iter()
+    .any(|kw| lower.contains(kw))
+    {
+        return CursorAppCategory::Document;
+    }
+    if [
+        "gmail",
+        "outlook",
+        "proton mail",
+        "yahoo mail",
+        "fastmail",
+        "roundcube",
+        " - mail",
+    ]
+    .iter()
+    .any(|kw| lower.contains(kw))
+    {
+        return CursorAppCategory::Email;
+    }
+    CursorAppCategory::General
+}
+
+pub fn classify_process_name(process_name: Option<&str>) -> CursorAppCategory {
+    let Some(stem) = extract_process_stem(process_name) else {
+        return CursorAppCategory::General;
+    };
+
+    match stem.as_str() {
         "discord" | "whatsapp" | "whatsapp.root" | "telegram" | "messenger" | "slack"
         | "teams" | "ms-teams" | "signal" | "instagram" => CursorAppCategory::Chat,
         "notion" | "winword" | "obsidian" | "code" | "cursor" | "notepad" | "notepad++"
@@ -194,6 +249,23 @@ pub fn classify_process_name(process_name: Option<&str>) -> CursorAppCategory {
         "outlook" | "olk" | "thunderbird" | "hxmail" | "mailspring" => CursorAppCategory::Email,
         _ => CursorAppCategory::General,
     }
+}
+
+pub fn classify_active_window(info: &ActiveWindowInfo) -> CursorAppCategory {
+    let by_process = classify_process_name(info.process_name.as_deref());
+    if by_process != CursorAppCategory::General {
+        return by_process;
+    }
+    let Some(stem) = extract_process_stem(info.process_name.as_deref()) else {
+        return CursorAppCategory::General;
+    };
+    if !is_browser_stem(&stem) {
+        return CursorAppCategory::General;
+    }
+    info.window_title
+        .as_deref()
+        .map(classify_browser_title)
+        .unwrap_or(CursorAppCategory::General)
 }
 
 fn is_leading_punct(c: char) -> bool {
@@ -311,20 +383,39 @@ pub struct PowerStatus {
     pub battery_percent: Option<u8>,
 }
 
-/// Models considered heavy on laptop battery (high VRAM / thermal load).
-const HEAVY_MODEL_IDS: &[&str] = &[
-    "gemma-4-e2b-audio",
-    "large-v3-q5_0",
-    "bengaliai-whisper-medium-f16",
-    "distil-large-v3.5",
-];
+/// Canonical script-style and cursor-context directives shared by Gemini post-formatting
+/// and local Gemma 4 Speech-LLM prompts.
+pub fn style_and_cursor_directives(
+    output_style: OutputStyle,
+    cursor_category: CursorAppCategory,
+) -> (&'static str, Option<&'static str>) {
+    let style = match output_style {
+        OutputStyle::MixedScript => {
+            "Preserve Bangladeshi Bengali words in native বাংলা script and English words in Latin script (Mixed-Script Output)."
+        }
+        OutputStyle::CleanBangla => {
+            "Write the entire transcript cleanly in pure native Bangladeshi বাংলা script (transliterating loanwords naturally where appropriate)."
+        }
+        OutputStyle::Romanized => {
+            "Write Bangladeshi Bengali words phonetically in natural Latin-script romanized Bengali while keeping English words in English."
+        }
+    };
 
-/// Preferred lighter local Whisper profiles when Battery Saver is active on battery.
-const LIGHTER_MODEL_PRIORITY: &[&str] = &[
-    "large-v3-turbo-q5_0",
-    "small-en-q5_1",
-    "bengaliai-whisper-medium",
-];
+    let cursor = match cursor_category {
+        CursorAppCategory::Chat => {
+            Some("Adapt tone for instant chat: keep phrasing casual and concise.")
+        }
+        CursorAppCategory::Document => {
+            Some("Adapt formatting for a document or editor: use clean structured sentences and accurate punctuation.")
+        }
+        CursorAppCategory::Email => {
+            Some("Adapt tone for email: write cleanly and remove spoken filler words (um, uh, erm, basically, মানে).")
+        }
+        CursorAppCategory::General => None,
+    };
+
+    (style, cursor)
+}
 
 pub fn build_style_instruction(
     output_style: OutputStyle,
@@ -334,42 +425,12 @@ pub fn build_style_instruction(
         return None;
     }
 
-    let mut parts: Vec<&'static str> = Vec::new();
-    match output_style {
-        OutputStyle::MixedScript => {
-            parts.push(
-                "Preserve Bangladeshi Bengali words in native বাংলা script and English words in Latin script (Mixed-Script Output).",
-            );
-        }
-        OutputStyle::CleanBangla => {
-            parts.push(
-                "Format the entire transcript cleanly in natural Bangladeshi বাংলা script (pure Bangla script, transliterating loanwords naturally where appropriate).",
-            );
-        }
-        OutputStyle::Romanized => {
-            parts.push(
-                "Convert Bengali words into natural phonetic Latin-script romanized Bengali while keeping English words in English.",
-            );
-        }
+    let (style_directive, cursor_directive) =
+        style_and_cursor_directives(output_style, cursor_category);
+    let mut parts: Vec<&'static str> = vec![style_directive];
+    if let Some(directive) = cursor_directive {
+        parts.push(directive);
     }
-
-    match cursor_category {
-        CursorAppCategory::Chat => {
-            parts.push("Adapt tone for instant chat: keep phrasing casual, crisp, and concise.");
-        }
-        CursorAppCategory::Document => {
-            parts.push(
-                "Adapt formatting for a document or editor: use clean structure, complete sentences, and accurate punctuation.",
-            );
-        }
-        CursorAppCategory::Email => {
-            parts.push(
-                "Adapt tone for email: write cleanly and remove verbal filler words (um, uh, erm, basically, মানে).",
-            );
-        }
-        CursorAppCategory::General => {}
-    }
-
     parts.push("Preserve the speaker's exact meaning. Output ONLY the formatted text with no explanation or quotes.");
     Some(parts.join(" "))
 }
@@ -403,7 +464,11 @@ pub fn resolve_dictation_plan(
         merge_vocabulary(&settings.custom_vocabulary, &settings.active_vocab_packs);
 
     let cursor_category = if settings.cursor_mode_enabled {
-        window_info.category
+        if window_info.category != CursorAppCategory::General {
+            window_info.category
+        } else {
+            classify_active_window(window_info)
+        }
     } else {
         CursorAppCategory::General
     };
@@ -418,12 +483,11 @@ pub fn resolve_dictation_plan(
     };
 
     let mut effective_model_id = settings.local_model_id.clone();
-    if battery_saver_active && HEAVY_MODEL_IDS.contains(&effective_model_id.as_str()) {
-        if let Some(lighter) = LIGHTER_MODEL_PRIORITY
-            .iter()
-            .find(|&&cand| installed_model_ids.iter().any(|id| id == cand))
+    if battery_saver_active {
+        if let Some(lighter) =
+            crate::models::lighter_battery_fallback(&effective_model_id, installed_model_ids)
         {
-            effective_model_id = (*lighter).to_string();
+            effective_model_id = lighter;
         }
     }
 
@@ -448,7 +512,7 @@ pub fn detect_foreground_window() -> ActiveWindowInfo {
         OpenProcess, QueryFullProcessImageNameW, PROCESS_QUERY_LIMITED_INFORMATION,
     };
     use windows_sys::Win32::UI::WindowsAndMessaging::{
-        GetForegroundWindow, GetWindowThreadProcessId,
+        GetForegroundWindow, GetWindowTextW, GetWindowThreadProcessId,
     };
 
     unsafe {
@@ -481,11 +545,28 @@ pub fn detect_foreground_window() -> ActiveWindowInfo {
             .next()
             .unwrap_or(&full_path)
             .to_string();
-        let category = classify_process_name(Some(&name));
-        ActiveWindowInfo {
+
+        let mut title_buf = [0u16; 512];
+        let title_len = GetWindowTextW(hwnd, title_buf.as_mut_ptr(), title_buf.len() as i32);
+        let window_title = if title_len > 0 {
+            let decoded = String::from_utf16_lossy(&title_buf[..title_len as usize]);
+            let trimmed = decoded.trim();
+            if trimmed.is_empty() {
+                None
+            } else {
+                Some(trimmed.to_string())
+            }
+        } else {
+            None
+        };
+
+        let mut info = ActiveWindowInfo {
             process_name: Some(name),
-            category,
-        }
+            window_title,
+            category: CursorAppCategory::General,
+        };
+        info.category = classify_active_window(&info);
+        info
     }
 }
 
@@ -727,7 +808,8 @@ mod tests {
         // Saved settings must remain untouched
         assert_eq!(settings.local_model_id, "gemma-4-e2b-audio");
 
-        // When only small-en-q5_1 and bengaliai-whisper-medium are installed, prefer small-en-q5_1
+        // When only small-en-q5_1 and bengaliai-whisper-medium are installed for a CodeSwitch model,
+        // Battery Saver must pick bengaliai-whisper-medium and NEVER route Bangla/CodeSwitch to small-en-q5_1.
         let fallback_installed = vec![
             "large-v3-q5_0".to_string(),
             "small-en-q5_1".to_string(),
@@ -749,7 +831,69 @@ mod tests {
                 battery_percent: Some(40),
             },
         );
-        assert_eq!(v3_batt.effective_model_id, "small-en-q5_1");
+        assert_eq!(v3_batt.effective_model_id, "bengaliai-whisper-medium");
+
+        // If ONLY small-en-q5_1 is installed alongside a Bangla/CodeSwitch model, stay on the user's model.
+        let english_only_fallback = vec![
+            "large-v3-q5_0".to_string(),
+            "bengaliai-whisper-medium-f16".to_string(),
+            "small-en-q5_1".to_string(),
+        ];
+        let v3_no_en_downgrade = resolve_dictation_plan(
+            &v3_settings,
+            false,
+            &english_only_fallback,
+            &ActiveWindowInfo::default(),
+            PowerStatus {
+                on_battery: true,
+                battery_percent: Some(35),
+            },
+        );
+        assert_eq!(v3_no_en_downgrade.effective_model_id, "large-v3-q5_0");
+
+        let bangla_f16_settings = AppSettings {
+            mode: TranscriptionMode::Local,
+            local_model_id: "bengaliai-whisper-medium-f16".to_string(),
+            battery_saver: true,
+            ..AppSettings::default()
+        };
+        let bn_no_en_downgrade = resolve_dictation_plan(
+            &bangla_f16_settings,
+            false,
+            &english_only_fallback,
+            &ActiveWindowInfo::default(),
+            PowerStatus {
+                on_battery: true,
+                battery_percent: Some(35),
+            },
+        );
+        assert_eq!(
+            bn_no_en_downgrade.effective_model_id,
+            "bengaliai-whisper-medium-f16"
+        );
+
+        // EnglishOnly heavy model (distil-large-v3.5) DOES route to small-en-q5_1 on battery.
+        let distil_settings = AppSettings {
+            mode: TranscriptionMode::Local,
+            local_model_id: "distil-large-v3.5".to_string(),
+            battery_saver: true,
+            ..AppSettings::default()
+        };
+        let distil_batt = resolve_dictation_plan(
+            &distil_settings,
+            false,
+            &[
+                "distil-large-v3.5".to_string(),
+                "small-en-q5_1".to_string(),
+                "large-v3-turbo-q5_0".to_string(),
+            ],
+            &ActiveWindowInfo::default(),
+            PowerStatus {
+                on_battery: true,
+                battery_percent: Some(35),
+            },
+        );
+        assert_eq!(distil_batt.effective_model_id, "small-en-q5_1");
 
         // When no lighter model is installed, keep selected model cleanly
         let only_heavy = vec!["gemma-4-e2b-audio".to_string()];
@@ -767,6 +911,51 @@ mod tests {
     }
 
     #[test]
+    fn classifies_browser_hosted_web_apps_by_window_title() {
+        let ig_dm = ActiveWindowInfo {
+            process_name: Some("chrome.exe".to_string()),
+            window_title: Some("Instagram • Chats - Google Chrome".to_string()),
+            category: CursorAppCategory::General,
+        };
+        assert_eq!(classify_active_window(&ig_dm), CursorAppCategory::Chat);
+
+        let gdocs = ActiveWindowInfo {
+            process_name: Some("msedge.exe".to_string()),
+            window_title: Some("Q3 Proposal - Google Docs - Microsoft Edge".to_string()),
+            category: CursorAppCategory::General,
+        };
+        assert_eq!(classify_active_window(&gdocs), CursorAppCategory::Document);
+
+        let gmail = ActiveWindowInfo {
+            process_name: Some("firefox.exe".to_string()),
+            window_title: Some("Inbox (4) - team@kotha.app - Gmail — Mozilla Firefox".to_string()),
+            category: CursorAppCategory::General,
+        };
+        assert_eq!(classify_active_window(&gmail), CursorAppCategory::Email);
+
+        let ordinary_tab = ActiveWindowInfo {
+            process_name: Some("brave.exe".to_string()),
+            window_title: Some("Rust std::path - Brave".to_string()),
+            category: CursorAppCategory::General,
+        };
+        assert_eq!(
+            classify_active_window(&ordinary_tab),
+            CursorAppCategory::General
+        );
+
+        // Non-browser executables should not trigger browser title matching.
+        let non_browser = ActiveWindowInfo {
+            process_name: Some("explorer.exe".to_string()),
+            window_title: Some("gmail backup".to_string()),
+            category: CursorAppCategory::General,
+        };
+        assert_eq!(
+            classify_active_window(&non_browser),
+            CursorAppCategory::General
+        );
+    }
+
+    #[test]
     fn resolves_cursor_mode_and_output_style_formatting_plan() {
         let mut settings = AppSettings {
             output_style: OutputStyle::MixedScript,
@@ -775,6 +964,7 @@ mod tests {
         };
         let outlook = ActiveWindowInfo {
             process_name: Some("outlook.exe".to_string()),
+            window_title: None,
             category: CursorAppCategory::Email,
         };
 

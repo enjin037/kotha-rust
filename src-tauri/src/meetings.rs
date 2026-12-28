@@ -63,16 +63,7 @@ pub fn estimate_meeting_vram_mb(model_id: &str, cloud: bool, diarize: bool) -> u
     if cloud {
         return 0;
     }
-    let base_mb = match model_id {
-        "small-en-q5_1" => 420,
-        "large-v3-turbo-q5_0" => 950,
-        "bengaliai-whisper-medium" => 1200,
-        "large-v3-q5_0" => 1550,
-        "distil-large-v3.5" => 1950,
-        "bengaliai-whisper-medium-f16" => 2000,
-        "gemma-4-e2b-audio" => 3800,
-        _ => 1100,
-    };
+    let base_mb = models::estimated_vram_mb(model_id);
     let diarize_overhead_mb = if diarize { 250 } else { 0 };
     base_mb + diarize_overhead_mb
 }

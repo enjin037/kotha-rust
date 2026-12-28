@@ -4,7 +4,7 @@ use crate::dictation_policy::{
 };
 use crate::gemini_live::{self, DEFAULT_LIVE_MODEL};
 use crate::gemini_unary::{self, DEFAULT_UNARY_MODEL};
-use crate::llama_worker::LlamaWorkerManager;
+use crate::llama_worker::{Gemma4AudioRequest, LlamaWorkerManager};
 use crate::models::{self, ModelEngine, ResolvedLocalModel};
 use crate::paste;
 use crate::secrets;
@@ -296,17 +296,21 @@ fn start_dictation(app: &AppHandle) -> DictationStatus {
     } else {
         PowerStatus::default()
     };
-    let installed_model_ids: Vec<String> = app
-        .path()
-        .app_data_dir()
-        .map(|data_dir| {
-            models::list_models(&data_dir, app_settings.gpu_backend)
-                .into_iter()
-                .filter(|m| m.installed)
-                .map(|m| m.id)
-                .collect()
-        })
-        .unwrap_or_default();
+    let installed_model_ids: Vec<String> =
+        if app_settings.battery_saver && power_status.on_battery {
+            app.path()
+                .app_data_dir()
+                .map(|data_dir| {
+                    models::list_models(&data_dir, app_settings.gpu_backend)
+                        .into_iter()
+                        .filter(|m| m.installed)
+                        .map(|m| m.id)
+                        .collect()
+                })
+                .unwrap_or_default()
+        } else {
+            Vec::new()
+        };
 
     let plan = dictation_policy::resolve_dictation_plan(
         &app_settings,
@@ -601,17 +605,17 @@ fn stop_dictation(app: &AppHandle) -> DictationStatus {
                                 let wav_bytes =
                                     encode_wav_pcm16_mono(&trimmed_audio, TARGET_SAMPLE_RATE);
                                 match llama_mgr
-                                    .transcribe_gemma4_audio(
-                                        &data_dir,
-                                        gpu_backend,
+                                    .transcribe_gemma4_audio(Gemma4AudioRequest {
+                                        data_dir: &data_dir,
+                                        backend: gpu_backend,
                                         model_path,
                                         mmproj_path,
-                                        &wav_bytes,
-                                        &session.plan.merged_vocabulary,
-                                        session.plan.output_style,
-                                        session.plan.cursor_category,
-                                        local_model.inference.normalize_nfc,
-                                    )
+                                        wav_bytes: &wav_bytes,
+                                        custom_vocabulary: &session.plan.merged_vocabulary,
+                                        output_style: session.plan.output_style,
+                                        cursor_category: session.plan.cursor_category,
+                                        normalize_nfc: local_model.inference.normalize_nfc,
+                                    })
                                     .await
                                 {
                                     Ok((text, device)) if !text.trim().is_empty() => {

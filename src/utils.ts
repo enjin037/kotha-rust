@@ -55,27 +55,35 @@ export function splitInterimWords(text: string): InterimWordSplit {
   };
 }
 
+function parseWorkerDevice(workerDevice: string | null): EngineKind | null {
+  if (!workerDevice) return null;
+  const dev = workerDevice.toLowerCase();
+  if (dev.includes("cuda")) return "cuda";
+  if (dev.includes("cpu")) return "cpu";
+  if (dev.includes("vulkan")) return "vulkan";
+  return null;
+}
+
 /**
  * Deterministically resolve the compact engine badge ("cloud" | "vulkan" | "cuda" | "cpu")
  * displayed in the frameless top bar.
  */
 export function resolveActiveEngineBadge(input: ActiveEngineBadgeInput): EngineKind {
-  if (input.workerRunning && input.workerDevice) {
-    const dev = input.workerDevice.toLowerCase();
-    if (dev.includes("cuda")) return "cuda";
-    if (dev.includes("cpu")) return "cpu";
-    if (dev.includes("vulkan")) return "vulkan";
-  }
-
   if (input.mode === "cloud") {
     return "cloud";
   }
+
+  const warmDevice = input.workerRunning ? parseWorkerDevice(input.workerDevice) : null;
+
   if (input.mode === "local") {
-    return input.gpuBackend;
+    return warmDevice ?? input.gpuBackend;
   }
 
   if (input.lastEngineKind) {
     return input.lastEngineKind;
+  }
+  if (warmDevice) {
+    return warmDevice;
   }
   return input.hasApiKey ? "cloud" : input.gpuBackend;
 }

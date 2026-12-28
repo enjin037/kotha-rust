@@ -116,6 +116,8 @@ struct CatalogSpec {
     size_label: &'static str,
     description: &'static str,
     recommended: bool,
+    estimated_vram_mb: u32,
+    heavy_on_battery: bool,
     artifacts: &'static [ArtifactSpec],
     inference: ModelInferenceProfile,
 }
@@ -204,6 +206,8 @@ const CATALOG: &[CatalogSpec] = &[
         size_label: "~574 mb",
         description: "fastest vulkan gpu speed with bangladeshi বাংলা + english code-switching.",
         recommended: true,
+        estimated_vram_mb: 950,
+        heavy_on_battery: false,
         artifacts: TURBO_Q5_ARTIFACTS,
         inference: CODE_SWITCH_INFERENCE,
     },
@@ -213,6 +217,8 @@ const CATALOG: &[CatalogSpec] = &[
         size_label: "~3.2 gb",
         description: "single-pass speech-llm (apache-2.0) for promptable বাংলা + english mixed-script dictation with punctuation via on-demand llama-server vulkan.",
         recommended: false,
+        estimated_vram_mb: 3800,
+        heavy_on_battery: true,
         artifacts: GEMMA4_E2B_ARTIFACTS,
         inference: GEMMA4_AUDIO_INFERENCE,
     },
@@ -222,6 +228,8 @@ const CATALOG: &[CatalogSpec] = &[
         size_label: "~1.08 gb",
         description: "highest multilingual accuracy for complex bengali + english meetings.",
         recommended: false,
+        estimated_vram_mb: 1550,
+        heavy_on_battery: true,
         artifacts: LARGE_V3_Q5_ARTIFACTS,
         inference: CODE_SWITCH_INFERENCE,
     },
@@ -231,6 +239,8 @@ const CATALOG: &[CatalogSpec] = &[
         size_label: "~823 mb",
         description: "near-lossless conversational bangladeshi বাংলা fine-tune (dictation only; bangla script).",
         recommended: false,
+        estimated_vram_mb: 1200,
+        heavy_on_battery: false,
         artifacts: BENGALIAI_Q8_ARTIFACTS,
         inference: BENGALIAI_INFERENCE,
     },
@@ -240,6 +250,8 @@ const CATALOG: &[CatalogSpec] = &[
         size_label: "~1.53 gb",
         description: "unquantized fp16 conversational bangladeshi বাংলা fine-tune (dictation only; bangla script).",
         recommended: false,
+        estimated_vram_mb: 2000,
+        heavy_on_battery: true,
         artifacts: BENGALIAI_F16_ARTIFACTS,
         inference: BENGALIAI_INFERENCE,
     },
@@ -249,6 +261,8 @@ const CATALOG: &[CatalogSpec] = &[
         size_label: "~1.52 gb",
         description: "fastest high-accuracy conversational english on vulkan gpu (2 decoder layers).",
         recommended: false,
+        estimated_vram_mb: 1950,
+        heavy_on_battery: true,
         artifacts: DISTIL_V35_ARTIFACTS,
         inference: ENGLISH_INFERENCE,
     },
@@ -258,6 +272,8 @@ const CATALOG: &[CatalogSpec] = &[
         size_label: "~190 mb",
         description: "lightweight fast english model for cpu or low-vram machines.",
         recommended: false,
+        estimated_vram_mb: 420,
+        heavy_on_battery: false,
         artifacts: SMALL_EN_ARTIFACTS,
         inference: ENGLISH_INFERENCE,
     },
@@ -273,6 +289,35 @@ fn find_spec(model_id: &str) -> Option<&'static CatalogSpec> {
 
 pub fn is_known_model_id(model_id: &str) -> bool {
     find_spec(model_id).is_some()
+}
+
+pub fn estimated_vram_mb(model_id: &str) -> u32 {
+    find_spec(model_id)
+        .map(|spec| spec.estimated_vram_mb)
+        .unwrap_or(1100)
+}
+
+/// Resolve a lighter installed local model for Battery Saver without violating `ModelRole`:
+/// Bangla/CodeSwitch profiles never fall back to English-only `small-en-q5_1`.
+pub fn lighter_battery_fallback(
+    current_model_id: &str,
+    installed_ids: &[String],
+) -> Option<String> {
+    let spec = find_spec(current_model_id)?;
+    if !spec.heavy_on_battery {
+        return None;
+    }
+
+    let candidates: &[&str] = match spec.inference.role {
+        ModelRole::EnglishOnly => &["small-en-q5_1", "large-v3-turbo-q5_0"],
+        ModelRole::CodeSwitch => &["large-v3-turbo-q5_0", "bengaliai-whisper-medium"],
+        ModelRole::BanglaOnly => &["bengaliai-whisper-medium", "large-v3-turbo-q5_0"],
+    };
+
+    candidates
+        .iter()
+        .find(|&&cand| cand != current_model_id && installed_ids.iter().any(|id| id == cand))
+        .map(|&cand| cand.to_string())
 }
 
 fn check_spec_installed(
@@ -724,5 +769,80 @@ mod tests {
         );
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn battery_fallback_respects_model_role_and_vram_estimates_match_catalog() {
+        assert_eq!(estimated_vram_mb("small-en-q5_1"), 420);
+        assert_eq!(estimated_vram_mb("large-v3-turbo-q5_0"), 950);
+        assert_eq!(estimated_vram_mb("gemma-4-e2b-audio"), 3800);
+        assert_eq!(estimated_vram_mb("unknown-model"), 1100);
+
+        // Non-heavy models never trigger fallback
+        let all_installed = vec![
+            "small-en-q5_1".to_string(),
+            "large-v3-turbo-q5_0".to_string(),
+            "bengaliai-whisper-medium".to_string(),
+        ];
+        assert_eq!(
+            lighter_battery_fallback("large-v3-turbo-q5_0", &all_installed),
+            None
+        );
+
+        // CodeSwitch prefers turbo, then bengaliai-medium, NEVER small-en
+        assert_eq!(
+            lighter_battery_fallback("gemma-4-e2b-audio", &all_installed).as_deref(),
+            Some("large-v3-turbo-q5_0")
+        );
+        assert_eq!(
+            lighter_battery_fallback(
+                "large-v3-q5_0",
+                &[
+                    "small-en-q5_1".to_string(),
+                    "bengaliai-whisper-medium".to_string(),
+                ]
+            )
+            .as_deref(),
+            Some("bengaliai-whisper-medium")
+        );
+        assert_eq!(
+            lighter_battery_fallback("large-v3-q5_0", &["small-en-q5_1".to_string()]),
+            None
+        );
+
+        // BanglaOnly prefers bengaliai-medium, then turbo, NEVER small-en
+        assert_eq!(
+            lighter_battery_fallback("bengaliai-whisper-medium-f16", &all_installed).as_deref(),
+            Some("bengaliai-whisper-medium")
+        );
+        assert_eq!(
+            lighter_battery_fallback(
+                "bengaliai-whisper-medium-f16",
+                &[
+                    "small-en-q5_1".to_string(),
+                    "large-v3-turbo-q5_0".to_string(),
+                ]
+            )
+            .as_deref(),
+            Some("large-v3-turbo-q5_0")
+        );
+        assert_eq!(
+            lighter_battery_fallback(
+                "bengaliai-whisper-medium-f16",
+                &["small-en-q5_1".to_string()]
+            ),
+            None
+        );
+
+        // EnglishOnly prefers small-en, then turbo
+        assert_eq!(
+            lighter_battery_fallback("distil-large-v3.5", &all_installed).as_deref(),
+            Some("small-en-q5_1")
+        );
+        assert_eq!(
+            lighter_battery_fallback("distil-large-v3.5", &["large-v3-turbo-q5_0".to_string()])
+                .as_deref(),
+            Some("large-v3-turbo-q5_0")
+        );
     }
 }

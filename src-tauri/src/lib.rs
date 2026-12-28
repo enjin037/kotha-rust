@@ -42,6 +42,7 @@ use whisper_worker::{WhisperWorkerManager, WorkerStatusInfo};
 const EVENT_MODEL_DOWNLOAD_PROGRESS: &str = "model-download-progress";
 const EVENT_DIARIZATION_DOWNLOAD_PROGRESS: &str = "diarization-download-progress";
 const EVENT_SETTINGS_CHANGED: &str = "settings-changed";
+const EVENT_WORKER_STATUS_CHANGED: &str = "worker-status-changed";
 
 struct ActivePhoneticShortcut(Mutex<Option<Shortcut>>);
 
@@ -100,10 +101,28 @@ fn update_settings_from_tray(app: &AppHandle, mutate: impl FnOnce(&mut AppSettin
     };
     let mut current = settings::load_settings(&config_dir).unwrap_or_default();
     mutate(&mut current);
-    if let Ok(saved) = settings::save_settings(&config_dir, current) {
-        apply_phonetic_enabled(app, saved.phonetic_keyboard_enabled);
-        sync_tray_menu(app, &saved);
-        let _ = app.emit(EVENT_SETTINGS_CHANGED, &saved);
+    let clean = current.sanitized();
+
+    let phonetic_mgr = app.state::<PhoneticKeyboardManager>();
+    let prev_phonetic = phonetic_mgr.is_enabled();
+    if prev_phonetic != clean.phonetic_keyboard_enabled {
+        if let Err(err) = phonetic_mgr.set_enabled(clean.phonetic_keyboard_enabled) {
+            eprintln!("Warning: could not update phonetic keyboard hook: {err}");
+            return;
+        }
+    }
+
+    match settings::save_settings(&config_dir, clean) {
+        Ok(saved) => {
+            sync_tray_menu(app, &saved);
+            let _ = app.emit(EVENT_SETTINGS_CHANGED, &saved);
+        }
+        Err(err) => {
+            eprintln!("Warning: could not persist tray settings: {err}");
+            if prev_phonetic != phonetic_mgr.is_enabled() {
+                let _ = phonetic_mgr.set_enabled(prev_phonetic);
+            }
+        }
     }
 }
 
@@ -161,23 +180,56 @@ fn save_settings(app: AppHandle, new_settings: AppSettings) -> Result<AppSetting
         .app_config_dir()
         .map_err(|err| format!("Failed to resolve app config dir: {err}"))?;
     let prev = settings::load_settings(&config_dir).ok();
-    let saved = settings::save_settings(&config_dir, new_settings)?;
+    let clean = new_settings.sanitized();
+
+    let hotkey_changed = prev
+        .as_ref()
+        .is_none_or(|p| p.phonetic_hotkey != clean.phonetic_hotkey);
+    if hotkey_changed {
+        register_phonetic_hotkey(&app, &clean.phonetic_hotkey)?;
+    }
+
+    let phonetic_mgr = app.state::<PhoneticKeyboardManager>();
+    let prev_phonetic_enabled = phonetic_mgr.is_enabled();
+    let phonetic_changed = prev_phonetic_enabled != clean.phonetic_keyboard_enabled;
+    if phonetic_changed {
+        if let Err(err) = phonetic_mgr.set_enabled(clean.phonetic_keyboard_enabled) {
+            if hotkey_changed {
+                if let Some(ref p) = prev {
+                    let _ = register_phonetic_hotkey(&app, &p.phonetic_hotkey);
+                }
+            }
+            return Err(err);
+        }
+    }
+
+    let saved = match settings::save_settings(&config_dir, clean) {
+        Ok(s) => s,
+        Err(err) => {
+            if phonetic_changed {
+                let _ = phonetic_mgr.set_enabled(prev_phonetic_enabled);
+            }
+            if hotkey_changed {
+                if let Some(ref p) = prev {
+                    let _ = register_phonetic_hotkey(&app, &p.phonetic_hotkey);
+                }
+            }
+            return Err(err);
+        }
+    };
+
     if prev
         .as_ref()
         .is_some_and(|p| p.gpu_backend != saved.gpu_backend)
     {
         app.state::<LlamaWorkerManager>().unload();
+        let status = combined_worker_status(
+            app.state::<WhisperWorkerManager>().inner(),
+            app.state::<LlamaWorkerManager>().inner(),
+        );
+        let _ = app.emit(EVENT_WORKER_STATUS_CHANGED, status);
     }
-    app.state::<PhoneticKeyboardManager>()
-        .set_enabled(saved.phonetic_keyboard_enabled)?;
-    if prev
-        .as_ref()
-        .is_none_or(|p| p.phonetic_hotkey != saved.phonetic_hotkey)
-    {
-        if let Err(err) = register_phonetic_hotkey(&app, &saved.phonetic_hotkey) {
-            eprintln!("Warning: could not register phonetic hotkey '{}': {err}", saved.phonetic_hotkey);
-        }
-    }
+
     sync_tray_menu(&app, &saved);
     let _ = app.emit(EVENT_SETTINGS_CHANGED, &saved);
     Ok(saved)
@@ -241,10 +293,9 @@ fn delete_model(app: AppHandle, model_id: String) -> Result<Vec<ModelCatalogEntr
     Ok(models::list_models(&data_dir, current_gpu_backend(&app)))
 }
 
-#[tauri::command]
-fn get_worker_status(
-    whisper: State<'_, WhisperWorkerManager>,
-    llama: State<'_, LlamaWorkerManager>,
+fn combined_worker_status(
+    whisper: &WhisperWorkerManager,
+    llama: &LlamaWorkerManager,
 ) -> WorkerStatusInfo {
     let w = whisper.status();
     let l = llama.status();
@@ -262,6 +313,14 @@ fn get_worker_status(
             model_path: None,
         },
     }
+}
+
+#[tauri::command]
+fn get_worker_status(
+    whisper: State<'_, WhisperWorkerManager>,
+    llama: State<'_, LlamaWorkerManager>,
+) -> WorkerStatusInfo {
+    combined_worker_status(whisper.inner(), llama.inner())
 }
 
 #[tauri::command]
@@ -376,12 +435,21 @@ fn spawn_worker_idle_watchdog(app: AppHandle) {
                 .map(|s| s.worker_idle_unload_secs)
                 .unwrap_or(300);
 
-            let _ = tauri::async_runtime::spawn_blocking(move || {
+            let whisper_for_status = whisper.clone();
+            let llama_for_status = llama.clone();
+            let unloaded_any = tauri::async_runtime::spawn_blocking(move || {
                 let timeout = Duration::from_secs(idle_secs);
-                whisper.unload_if_idle(timeout);
-                llama.unload_if_idle(timeout);
+                let w_unloaded = whisper.unload_if_idle(timeout);
+                let l_unloaded = llama.unload_if_idle(timeout);
+                w_unloaded || l_unloaded
             })
-            .await;
+            .await
+            .unwrap_or(false);
+
+            if unloaded_any {
+                let status = combined_worker_status(&whisper_for_status, &llama_for_status);
+                let _ = app.emit(EVENT_WORKER_STATUS_CHANGED, status);
+            }
         }
     });
 }
@@ -540,6 +608,14 @@ fn setup_tray(app: &tauri::App) -> tauri::Result<()> {
             "unload_worker" => {
                 app.state::<WhisperWorkerManager>().unload();
                 app.state::<LlamaWorkerManager>().unload();
+                let _ = app.emit(
+                    EVENT_WORKER_STATUS_CHANGED,
+                    WorkerStatusInfo {
+                        running: false,
+                        device: None,
+                        model_path: None,
+                    },
+                );
             }
             "quit" => {
                 app.state::<PhoneticKeyboardManager>().shutdown();
@@ -653,9 +729,20 @@ pub(crate) fn parse_shortcut_string(raw: &str) -> Result<Shortcut, String> {
     Ok(Shortcut::new(mods, key))
 }
 
+fn bind_phonetic_shortcut(app: &AppHandle, shortcut: Shortcut) -> Result<(), String> {
+    app.global_shortcut()
+        .on_shortcut(shortcut, |app, _shortcut, event| {
+            if event.state == ShortcutState::Pressed {
+                update_settings_from_tray(app, |s| {
+                    s.phonetic_keyboard_enabled = !s.phonetic_keyboard_enabled;
+                });
+            }
+        })
+        .map_err(|err| format!("failed to register phonetic hotkey: {err}"))
+}
+
 fn register_phonetic_hotkey(app: &AppHandle, hotkey_str: &str) -> Result<(), String> {
-    let parsed = parse_shortcut_string(hotkey_str)
-        .or_else(|_| parse_shortcut_string(DEFAULT_PHONETIC_HOTKEY))?;
+    let parsed = parse_shortcut_string(hotkey_str)?;
 
     let state = app.state::<ActivePhoneticShortcut>();
     let mut guard = state
@@ -665,19 +752,19 @@ fn register_phonetic_hotkey(app: &AppHandle, hotkey_str: &str) -> Result<(), Str
     if guard.as_ref() == Some(&parsed) {
         return Ok(());
     }
-    if let Some(prev) = guard.take() {
-        let _ = app.global_shortcut().unregister(prev);
+    let prev = guard.take();
+    if let Some(prev_shortcut) = prev {
+        let _ = app.global_shortcut().unregister(prev_shortcut);
     }
 
-    app.global_shortcut()
-        .on_shortcut(parsed, |app, _shortcut, event| {
-            if event.state == ShortcutState::Pressed {
-                update_settings_from_tray(app, |s| {
-                    s.phonetic_keyboard_enabled = !s.phonetic_keyboard_enabled;
-                });
+    if let Err(err) = bind_phonetic_shortcut(app, parsed) {
+        if let Some(prev_shortcut) = prev {
+            if bind_phonetic_shortcut(app, prev_shortcut).is_ok() {
+                *guard = Some(prev_shortcut);
             }
-        })
-        .map_err(|err| format!("failed to register phonetic hotkey: {err}"))?;
+        }
+        return Err(err);
+    }
 
     *guard = Some(parsed);
     Ok(())
@@ -725,6 +812,9 @@ pub fn run() {
                     "Warning: could not register phonetic shortcut {}: {err}",
                     initial_settings.phonetic_hotkey
                 );
+                if initial_settings.phonetic_hotkey != DEFAULT_PHONETIC_HOTKEY {
+                    let _ = register_phonetic_hotkey(app.handle(), DEFAULT_PHONETIC_HOTKEY);
+                }
             }
             if initial_settings.phonetic_keyboard_enabled {
                 apply_phonetic_enabled(app.handle(), true);

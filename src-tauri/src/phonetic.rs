@@ -235,7 +235,6 @@ fn match_consonant(rest: &str) -> Option<(usize, &'static str, bool)> {
         ("sh", "শ", true),
         ("Sh", "ষ", true),
         ("Rh", "ঢ়", false),
-        ("rr", "র্র", true),
         // 1-char matches
         ("k", "ক", true),
         ("K", "ক", true),
@@ -398,6 +397,29 @@ pub fn convert_word(word: &str) -> String {
             }
             prev = PrevKind::Vowel;
             i += len;
+            continue;
+        }
+
+        // Avro explicit reph (`rr`): before a consonant (e.g. `sorrbo` -> `সর্ব`),
+        // emit reph (`র্`) rather than `র্র` so the following consonant attaches cleanly.
+        if rest.starts_with("rr") {
+            let after_rr = &rest[2..];
+            let followed_by_consonant = !after_rr.is_empty()
+                && match_vowel(after_rr).is_none()
+                && (match_consonant(after_rr).is_some()
+                    || after_rr.starts_with(['Z', 'x', 'X']));
+            if prev == PrevKind::JoinableConsonant {
+                out.push(HASANTA);
+            }
+            if followed_by_consonant {
+                out.push('র');
+                out.push(HASANTA);
+                prev = PrevKind::Hasanta;
+            } else {
+                out.push_str("র্র");
+                prev = PrevKind::JoinableConsonant;
+            }
+            i += 2;
             continue;
         }
 
@@ -568,6 +590,9 @@ mod tests {
         assert_eq!(convert_word("shundor"), "শুন্দর");
         assert_eq!(convert_word("sundor"), "সুন্দর");
         assert_eq!(convert_word("kormo"), "কর্ম");
+        assert_eq!(convert_word("sorrbo"), "সর্ব");
+        assert_eq!(convert_word("dhorrmo"), "ধর্ম");
+        assert_eq!(convert_word("sUrrZo"), "সূর্য");
         assert_eq!(convert_word("gram"), "গ্রাম");
         assert_eq!(convert_word("bZsto"), "ব্যস্ত");
         assert_eq!(convert_word("onyo"), "অন্য");
