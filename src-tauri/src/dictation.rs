@@ -9,18 +9,21 @@ use crate::state::{DictationState, DictationStatus};
 use crate::whisper_worker::WhisperWorkerManager;
 use serde::Serialize;
 use std::path::PathBuf;
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
-use tauri::{AppHandle, Emitter, Manager};
+use tauri::{AppHandle, Emitter, Manager, PhysicalPosition};
 use tokio::sync::mpsc::{self, UnboundedSender};
 
 pub const TRAY_ID: &str = "kotha-tray";
+pub const HUD_WINDOW_LABEL: &str = "hud";
 pub const EVENT_DICTATION_STATE: &str = "dictation-state-changed";
 pub const EVENT_DICTATION_INTERIM: &str = "dictation-interim";
+pub const EVENT_DICTATION_AUDIO_LEVEL: &str = "dictation-audio-level";
 pub const EVENT_DICTATION_COMPLETED: &str = "dictation-completed";
 pub const EVENT_DICTATION_ERROR: &str = "dictation-error";
 
 const MIN_AUDIO_SAMPLES: usize = 1_600; // 100 ms at 16 kHz
+const HUD_BOTTOM_MARGIN_LOGICAL: f64 = 56.0;
 
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -32,6 +35,12 @@ struct DictationStatePayload {
 #[serde(rename_all = "camelCase")]
 struct DictationInterimPayload {
     text: String,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct DictationAudioLevelPayload {
+    level: f32,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -62,6 +71,57 @@ pub struct DictationController {
     active: Mutex<Option<ActiveSession>>,
 }
 
+pub fn position_hud_window(app: &AppHandle) {
+    let Some(hud) = app.get_webview_window(HUD_WINDOW_LABEL) else {
+        return;
+    };
+    let _ = hud.set_ignore_cursor_events(true);
+
+    let Ok(Some(monitor)) = hud.primary_monitor() else {
+        return;
+    };
+    let scale = monitor.scale_factor();
+    let monitor_pos = monitor.position();
+    let monitor_size = monitor.size();
+
+    let hud_size = hud
+        .outer_size()
+        .unwrap_or(tauri::PhysicalSize::new((460.0 * scale) as u32, (116.0 * scale) as u32));
+
+    let x = monitor_pos.x + ((monitor_size.width as i32) - (hud_size.width as i32)) / 2;
+    let margin_px = (HUD_BOTTOM_MARGIN_LOGICAL * scale).round() as i32;
+    let y = monitor_pos.y + (monitor_size.height as i32) - (hud_size.height as i32) - margin_px;
+
+    let _ = hud.set_position(PhysicalPosition::new(x, y));
+}
+
+fn sync_hud_visibility(app: &AppHandle, status: DictationStatus) {
+    let Some(hud) = app.get_webview_window(HUD_WINDOW_LABEL) else {
+        return;
+    };
+    match status {
+        DictationStatus::Listening => {
+            position_hud_window(app);
+            // `hud` is configured with `focusable: false`, so `show()` never steals focus.
+            let _ = hud.show();
+        }
+        DictationStatus::Transcribing => {
+            let _ = app.emit(
+                EVENT_DICTATION_AUDIO_LEVEL,
+                DictationAudioLevelPayload { level: 0.0 },
+            );
+            let _ = hud.show();
+        }
+        DictationStatus::Idle => {
+            let _ = app.emit(
+                EVENT_DICTATION_AUDIO_LEVEL,
+                DictationAudioLevelPayload { level: 0.0 },
+            );
+            let _ = hud.hide();
+        }
+    }
+}
+
 fn set_status_and_notify(app: &AppHandle, next: DictationStatus) -> DictationStatus {
     let state = app.state::<DictationState>();
     state.set(next);
@@ -69,6 +129,8 @@ fn set_status_and_notify(app: &AppHandle, next: DictationStatus) -> DictationSta
     if let Some(tray) = app.tray_by_id(TRAY_ID) {
         let _ = tray.set_tooltip(Some(next.tray_tooltip()));
     }
+
+    sync_hud_visibility(app, next);
 
     let _ = app.emit(EVENT_DICTATION_STATE, DictationStatePayload { status: next });
     next
@@ -170,7 +232,15 @@ fn start_dictation(app: &AppHandle) -> DictationStatus {
         (None, None)
     };
 
-    let recorder = match AudioRecorder::start(pcm_tx.clone()) {
+    let app_for_levels = app.clone();
+    let level_cb: Arc<dyn Fn(f32) + Send + Sync> = Arc::new(move |level: f32| {
+        let _ = app_for_levels.emit(
+            EVENT_DICTATION_AUDIO_LEVEL,
+            DictationAudioLevelPayload { level },
+        );
+    });
+
+    let recorder = match AudioRecorder::start(pcm_tx.clone(), Some(level_cb)) {
         Ok(rec) => rec,
         Err(err) => {
             if let Some(handle) = live_task {

@@ -9,6 +9,43 @@ use tokio::sync::mpsc::UnboundedSender;
 
 pub const TARGET_SAMPLE_RATE: u32 = 16_000;
 const CHUNK_SAMPLES_16K: usize = 1_600; // 100 ms at 16 kHz
+const LEVEL_WINDOW_SAMPLES_16K: usize = 800; // 50 ms at 16 kHz (~20 Hz)
+
+fn rms_to_level(rms: f32) -> f32 {
+    // Perceptual curve so normal speech (~0.02..0.25 RMS) animates smoothly without clipping.
+    (rms * 4.5).sqrt().clamp(0.0, 1.0)
+}
+
+/// Streaming RMS level accumulator that emits a normalized [0.0, 1.0] level
+/// every `LEVEL_WINDOW_SAMPLES_16K` samples (~20 Hz at 16 kHz).
+struct RmsLevelMeter {
+    sum_sq: f64,
+    count: usize,
+}
+
+impl RmsLevelMeter {
+    fn new() -> Self {
+        Self {
+            sum_sq: 0.0,
+            count: 0,
+        }
+    }
+
+    fn push_samples(&mut self, samples: &[f32], mut on_level: impl FnMut(f32)) {
+        for &s in samples {
+            let v = s.clamp(-1.0, 1.0) as f64;
+            self.sum_sq += v * v;
+            self.count += 1;
+            if self.count >= LEVEL_WINDOW_SAMPLES_16K {
+                let rms = (self.sum_sq / (self.count as f64)).sqrt() as f32;
+                let level = rms_to_level(rms);
+                self.sum_sq = 0.0;
+                self.count = 0;
+                on_level(level);
+            }
+        }
+    }
+}
 
 /// Convert mono f32 [-1.0, 1.0] samples into 16-bit signed little-endian PCM bytes.
 pub fn float32_to_pcm16_bytes(samples: &[f32]) -> Vec<u8> {
@@ -105,8 +142,12 @@ pub struct AudioRecorder {
 
 impl AudioRecorder {
     /// Start capturing from the default input device, streaming 16 kHz PCM16 chunks
-    /// into `pcm_tx` while also buffering the full 16 kHz mono recording in memory.
-    pub fn start(pcm_tx: Option<UnboundedSender<Vec<u8>>>) -> Result<Self, String> {
+    /// into `pcm_tx`, emitting ~20 Hz RMS levels via `level_cb`, and buffering the full
+    /// 16 kHz mono recording in memory.
+    pub fn start(
+        pcm_tx: Option<UnboundedSender<Vec<u8>>>,
+        level_cb: Option<Arc<dyn Fn(f32) + Send + Sync>>,
+    ) -> Result<Self, String> {
         let stop_flag = Arc::new(AtomicBool::new(false));
         let recorded_16k = Arc::new(Mutex::new(Vec::<f32>::new()));
 
@@ -137,11 +178,14 @@ impl AudioRecorder {
                 let src_rate = config.sample_rate.0;
 
                 let chunk_buf = Arc::new(Mutex::new(Vec::<f32>::with_capacity(CHUNK_SAMPLES_16K * 2)));
+                let level_meter = Arc::new(Mutex::new(RmsLevelMeter::new()));
 
                 let handle_samples = {
                     let recorded = Arc::clone(&recorded_clone);
                     let pending = Arc::clone(&chunk_buf);
+                    let meter_state = Arc::clone(&level_meter);
                     let tx = pcm_tx.clone();
+                    let on_level = level_cb.clone();
                     move |interleaved_f32: &[f32]| {
                         let resampled = downmix_and_resample_to_mono(
                             interleaved_f32,
@@ -151,6 +195,11 @@ impl AudioRecorder {
                         );
                         if resampled.is_empty() {
                             return;
+                        }
+                        if let Some(cb) = &on_level {
+                            if let Ok(mut meter) = meter_state.lock() {
+                                meter.push_samples(&resampled, |level| cb(level));
+                            }
                         }
                         if let Ok(mut guard) = recorded.lock() {
                             guard.extend_from_slice(&resampled);
@@ -329,5 +378,21 @@ mod tests {
         let data_len = u32::from_le_bytes([wav[40], wav[41], wav[42], wav[43]]);
         assert_eq!(data_len as usize, 160 * 2);
         assert_eq!(wav.len(), 44 + 320);
+    }
+
+    #[test]
+    fn computes_bounded_rms_level() {
+        let mut meter = RmsLevelMeter::new();
+        let mut emitted = Vec::new();
+
+        meter.push_samples(&[0.0; LEVEL_WINDOW_SAMPLES_16K], |lvl| emitted.push(lvl));
+        meter.push_samples(&[0.05; LEVEL_WINDOW_SAMPLES_16K], |lvl| emitted.push(lvl));
+        meter.push_samples(&[0.25; LEVEL_WINDOW_SAMPLES_16K], |lvl| emitted.push(lvl));
+        meter.push_samples(&[1.0; LEVEL_WINDOW_SAMPLES_16K], |lvl| emitted.push(lvl));
+
+        assert_eq!(emitted.len(), 4);
+        assert_eq!(emitted[0], 0.0);
+        assert!(emitted[1] > 0.0 && emitted[1] < emitted[2]);
+        assert!((emitted[3] - 1.0).abs() < 1e-6);
     }
 }

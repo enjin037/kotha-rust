@@ -19,10 +19,12 @@ use models::ModelCatalogEntry;
 use serde::Serialize;
 use settings::AppSettings;
 use state::{DictationState, DictationStatus};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 use tauri::{
     menu::{Menu, MenuItem, PredefinedMenuItem},
     tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent},
+    window::{Effect, EffectsBuilder},
     AppHandle, Emitter, Manager, State, WindowEvent,
 };
 use tauri_plugin_global_shortcut::{Code, GlobalShortcutExt, Modifiers, Shortcut, ShortcutState};
@@ -57,6 +59,19 @@ fn show_main_window(app: &AppHandle) {
         let _ = window.show();
         let _ = window.set_focus();
     }
+}
+
+struct MicaState(AtomicBool);
+
+impl Default for MicaState {
+    fn default() -> Self {
+        Self(AtomicBool::new(false))
+    }
+}
+
+#[tauri::command]
+fn is_mica_active(mica: State<'_, MicaState>) -> bool {
+    mica.0.load(Ordering::Relaxed)
 }
 
 #[tauri::command]
@@ -282,9 +297,17 @@ pub fn run() {
         .manage(DictationState::default())
         .manage(DictationController::default())
         .manage(WhisperWorkerManager::new())
+        .manage(MicaState::default())
         .plugin(tauri_plugin_global_shortcut::Builder::new().build())
         .plugin(tauri_plugin_dialog::init())
         .setup(|app| {
+            if let Some(main_window) = app.get_webview_window("main") {
+                let mica_ok = main_window
+                    .set_effects(EffectsBuilder::new().effect(Effect::Mica).build())
+                    .is_ok();
+                app.state::<MicaState>().0.store(mica_ok, Ordering::Relaxed);
+            }
+            dictation::position_hud_window(app.handle());
             setup_tray(app)?;
             if let Err(err) = setup_global_hotkey(app) {
                 eprintln!("Warning: could not register global shortcut Ctrl+Alt+Space: {err}");
@@ -299,6 +322,7 @@ pub fn run() {
             }
         })
         .invoke_handler(tauri::generate_handler![
+            is_mica_active,
             get_dictation_state,
             toggle_dictation,
             get_settings,
