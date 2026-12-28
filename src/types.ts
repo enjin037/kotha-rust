@@ -2,6 +2,8 @@ export type DictationStatus = "idle" | "listening" | "transcribing";
 
 export type TranscriptionMode = "auto" | "cloud" | "local";
 export type GpuBackend = "vulkan" | "cuda";
+export type EngineKind = "cloud" | "vulkan" | "cuda" | "cpu";
+export type OutputStyle = "mixedScript" | "cleanBangla" | "romanized";
 
 export interface AppSettings {
   mode: TranscriptionMode;
@@ -12,6 +14,16 @@ export interface AppSettings {
   localModelId: string;
   gpuBackend: GpuBackend;
   workerIdleUnloadSecs: number;
+  outputStyle: OutputStyle;
+  cursorModeEnabled: boolean;
+  activeVocabPacks: string[];
+  batterySaver: boolean;
+  phoneticKeyboardEnabled: boolean;
+  phoneticHotkey: string;
+  meetingCloud: boolean;
+  meetingDiarize: boolean;
+  meetingPolish: boolean;
+  meetingOutputDir: string | null;
 }
 
 export interface DictationEventPayload {
@@ -30,6 +42,8 @@ export interface DictationCompletedPayload {
   text: string;
   backend: string;
   latencyMs: number;
+  engineKind: EngineKind;
+  fallbackUsed: boolean;
 }
 
 export interface DictationErrorPayload {
@@ -37,7 +51,7 @@ export interface DictationErrorPayload {
 }
 
 export type ModelRole = "codeSwitch" | "banglaOnly" | "englishOnly";
-export type ModelEngine = "whisper" | "gemma4Audio" | "dualPassWhisperLlama";
+export type ModelEngine = "whisper" | "gemma4Audio";
 
 export interface ModelCatalogEntry {
   id: string;
@@ -83,6 +97,54 @@ export interface MeetingProgressEvent {
   percent: number | null;
 }
 
+export interface MeetingAudioProbe {
+  durationSec: number;
+  durationLabel: string;
+  fileSizeBytes: number;
+  estimatedVramMb: number;
+  vramLabel: string;
+}
+
+export interface SpeakerShare {
+  speaker: string;
+  durationSec: number;
+  sharePercent: number;
+  turnCount: number;
+}
+
+export interface SpeakerTimelineSpan {
+  speaker: string;
+  startSec: number;
+  endSec: number;
+  startPercent: number;
+  widthPercent: number;
+}
+
+export interface MeetingSpeakerTimeline {
+  totalDurationSec: number;
+  speakers: SpeakerShare[];
+  spans: SpeakerTimelineSpan[];
+}
+
+export interface MeetingMomentItem {
+  text: string;
+  timestamp: string | null;
+  speaker: string | null;
+}
+
+export interface MeetingJumpItem {
+  timestamp: string;
+  speaker: string | null;
+  summary: string;
+}
+
+export interface MeetingMomentsResult {
+  actionItems: MeetingMomentItem[];
+  decisions: MeetingMomentItem[];
+  jumps: MeetingJumpItem[];
+  source: string;
+}
+
 export interface MeetingJobResult {
   outputPath: string;
   polishedPath: string | null;
@@ -91,4 +153,23 @@ export interface MeetingJobResult {
   speakerCount: number;
   segmentCount: number;
   mode: string;
+  timeline: MeetingSpeakerTimeline;
+}
+
+export interface UpdateCheckResult {
+  currentVersion: string;
+  latestVersion: string;
+  updateAvailable: boolean;
+  releaseUrl: string;
+  releaseNotes: string;
+  assetName: string | null;
+  downloadUrl: string | null;
+  assetSizeBytes: number | null;
+}
+
+export interface UpdateDownloadProgress {
+  filename: string;
+  downloadedBytes: number;
+  totalBytes: number | null;
+  percent: number | null;
 }

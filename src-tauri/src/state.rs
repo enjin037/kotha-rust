@@ -12,9 +12,9 @@ pub enum DictationStatus {
 impl DictationStatus {
     pub fn tray_tooltip(self) -> &'static str {
         match self {
-            DictationStatus::Idle => "kotha (কথা) — Idle",
-            DictationStatus::Listening => "kotha (কথা) — Listening… (press Ctrl+Alt+Space to stop)",
-            DictationStatus::Transcribing => "kotha (কথা) — Transcribing…",
+            DictationStatus::Idle => "kotha (কথা) — idle",
+            DictationStatus::Listening => "kotha (কথা) — listening… (press ctrl+alt+space to stop)",
+            DictationStatus::Transcribing => "kotha (কথা) — transcribing…",
         }
     }
 }
@@ -57,13 +57,18 @@ mod tests {
     }
 
     #[test]
-    fn tray_tooltip_reflects_status() {
-        assert!(DictationStatus::Idle.tray_tooltip().contains("Idle"));
-        assert!(DictationStatus::Listening
-            .tray_tooltip()
-            .contains("Listening"));
-        assert!(DictationStatus::Transcribing
-            .tray_tooltip()
-            .contains("Transcribing"));
+    fn tray_tooltip_reflects_status_in_strict_lowercase() {
+        for (status, expected) in [
+            (DictationStatus::Idle, "idle"),
+            (DictationStatus::Listening, "listening"),
+            (DictationStatus::Transcribing, "transcribing"),
+        ] {
+            let tooltip = status.tray_tooltip();
+            assert!(tooltip.contains(expected), "tooltip={tooltip}");
+            assert!(
+                !tooltip.chars().any(|c| c.is_ascii_uppercase()),
+                "tray tooltip must be strictly lowercase: {tooltip}"
+            );
+        }
     }
 }

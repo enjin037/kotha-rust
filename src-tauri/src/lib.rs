@@ -2,36 +2,129 @@ mod audio;
 mod audio_decode;
 mod diarization;
 mod dictation;
+mod dictation_policy;
 mod gemini_live;
 mod gemini_unary;
 mod llama_worker;
+mod meeting_moments;
 mod meetings;
 mod models;
 mod paste;
+mod phonetic;
+mod phonetic_hook;
 mod secrets;
 mod settings;
 mod state;
+mod updater;
 mod whisper_worker;
 
 use diarization::DiarizationStatus;
 use dictation::{DictationController, TRAY_ID};
 use llama_worker::LlamaWorkerManager;
-use meetings::{MeetingJobRequest, MeetingJobResult};
+use meeting_moments::MeetingMomentsResult;
+use meetings::{MeetingAudioProbe, MeetingJobRequest, MeetingJobResult};
 use models::ModelCatalogEntry;
+use phonetic_hook::PhoneticKeyboardManager;
 use serde::Serialize;
-use settings::AppSettings;
+use settings::{AppSettings, OutputStyle, TranscriptionMode, DEFAULT_PHONETIC_HOTKEY};
 use state::{DictationState, DictationStatus};
+use std::sync::Mutex;
 use std::time::Duration;
 use tauri::{
-    menu::{Menu, MenuItem, PredefinedMenuItem},
+    menu::{CheckMenuItem, Menu, MenuItem, PredefinedMenuItem},
     tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent},
-    AppHandle, Emitter, Manager, State, WindowEvent,
+    AppHandle, Emitter, Manager, State, WindowEvent, Wry,
 };
 use tauri_plugin_global_shortcut::{Code, GlobalShortcutExt, Modifiers, Shortcut, ShortcutState};
+use updater::{UpdateCheckResult, EVENT_UPDATE_DOWNLOAD_PROGRESS};
 use whisper_worker::{WhisperWorkerManager, WorkerStatusInfo};
 
 const EVENT_MODEL_DOWNLOAD_PROGRESS: &str = "model-download-progress";
 const EVENT_DIARIZATION_DOWNLOAD_PROGRESS: &str = "diarization-download-progress";
+const EVENT_SETTINGS_CHANGED: &str = "settings-changed";
+const EVENT_WORKER_STATUS_CHANGED: &str = "worker-status-changed";
+
+struct ActivePhoneticShortcut(Mutex<Option<Shortcut>>);
+
+impl Default for ActivePhoneticShortcut {
+    fn default() -> Self {
+        Self(Mutex::new(None))
+    }
+}
+
+struct TrayMenuHandles {
+    mode_auto: CheckMenuItem<Wry>,
+    mode_cloud: CheckMenuItem<Wry>,
+    mode_local: CheckMenuItem<Wry>,
+    style_mixed: CheckMenuItem<Wry>,
+    style_clean_bangla: CheckMenuItem<Wry>,
+    style_romanized: CheckMenuItem<Wry>,
+    phonetic_keyboard: CheckMenuItem<Wry>,
+}
+
+fn sync_tray_menu(app: &AppHandle, s: &AppSettings) {
+    if let Some(handles) = app.try_state::<TrayMenuHandles>() {
+        let _ = handles.mode_auto.set_checked(s.mode == TranscriptionMode::Auto);
+        let _ = handles.mode_cloud.set_checked(s.mode == TranscriptionMode::Cloud);
+        let _ = handles.mode_local.set_checked(s.mode == TranscriptionMode::Local);
+        let _ = handles
+            .style_mixed
+            .set_checked(s.output_style == OutputStyle::MixedScript);
+        let _ = handles
+            .style_clean_bangla
+            .set_checked(s.output_style == OutputStyle::CleanBangla);
+        let _ = handles
+            .style_romanized
+            .set_checked(s.output_style == OutputStyle::Romanized);
+        let _ = handles
+            .phonetic_keyboard
+            .set_checked(s.phonetic_keyboard_enabled);
+        let _ = handles.phonetic_keyboard.set_text(format!(
+            "phonetic keyboard ({})",
+            s.phonetic_hotkey.to_lowercase()
+        ));
+    }
+}
+
+fn apply_phonetic_enabled(app: &AppHandle, enabled: bool) {
+    let mgr = app.state::<PhoneticKeyboardManager>();
+    if mgr.is_enabled() != enabled {
+        if let Err(err) = mgr.set_enabled(enabled) {
+            eprintln!("Warning: could not update phonetic keyboard hook: {err}");
+        }
+    }
+}
+
+fn update_settings_from_tray(app: &AppHandle, mutate: impl FnOnce(&mut AppSettings)) {
+    let Ok(config_dir) = app.path().app_config_dir() else {
+        return;
+    };
+    let mut current = settings::load_settings(&config_dir).unwrap_or_default();
+    mutate(&mut current);
+    let clean = current.sanitized();
+
+    let phonetic_mgr = app.state::<PhoneticKeyboardManager>();
+    let prev_phonetic = phonetic_mgr.is_enabled();
+    if prev_phonetic != clean.phonetic_keyboard_enabled {
+        if let Err(err) = phonetic_mgr.set_enabled(clean.phonetic_keyboard_enabled) {
+            eprintln!("Warning: could not update phonetic keyboard hook: {err}");
+            return;
+        }
+    }
+
+    match settings::save_settings(&config_dir, clean) {
+        Ok(saved) => {
+            sync_tray_menu(app, &saved);
+            let _ = app.emit(EVENT_SETTINGS_CHANGED, &saved);
+        }
+        Err(err) => {
+            eprintln!("Warning: could not persist tray settings: {err}");
+            if prev_phonetic != phonetic_mgr.is_enabled() {
+                let _ = phonetic_mgr.set_enabled(prev_phonetic);
+            }
+        }
+    }
+}
 
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -87,10 +180,58 @@ fn save_settings(app: AppHandle, new_settings: AppSettings) -> Result<AppSetting
         .app_config_dir()
         .map_err(|err| format!("Failed to resolve app config dir: {err}"))?;
     let prev = settings::load_settings(&config_dir).ok();
-    let saved = settings::save_settings(&config_dir, new_settings)?;
-    if prev.is_some_and(|p| p.gpu_backend != saved.gpu_backend) {
-        app.state::<LlamaWorkerManager>().unload();
+    let clean = new_settings.sanitized();
+
+    let hotkey_changed = prev
+        .as_ref()
+        .is_none_or(|p| p.phonetic_hotkey != clean.phonetic_hotkey);
+    if hotkey_changed {
+        register_phonetic_hotkey(&app, &clean.phonetic_hotkey)?;
     }
+
+    let phonetic_mgr = app.state::<PhoneticKeyboardManager>();
+    let prev_phonetic_enabled = phonetic_mgr.is_enabled();
+    let phonetic_changed = prev_phonetic_enabled != clean.phonetic_keyboard_enabled;
+    if phonetic_changed {
+        if let Err(err) = phonetic_mgr.set_enabled(clean.phonetic_keyboard_enabled) {
+            if hotkey_changed {
+                if let Some(ref p) = prev {
+                    let _ = register_phonetic_hotkey(&app, &p.phonetic_hotkey);
+                }
+            }
+            return Err(err);
+        }
+    }
+
+    let saved = match settings::save_settings(&config_dir, clean) {
+        Ok(s) => s,
+        Err(err) => {
+            if phonetic_changed {
+                let _ = phonetic_mgr.set_enabled(prev_phonetic_enabled);
+            }
+            if hotkey_changed {
+                if let Some(ref p) = prev {
+                    let _ = register_phonetic_hotkey(&app, &p.phonetic_hotkey);
+                }
+            }
+            return Err(err);
+        }
+    };
+
+    if prev
+        .as_ref()
+        .is_some_and(|p| p.gpu_backend != saved.gpu_backend)
+    {
+        app.state::<LlamaWorkerManager>().unload();
+        let status = combined_worker_status(
+            app.state::<WhisperWorkerManager>().inner(),
+            app.state::<LlamaWorkerManager>().inner(),
+        );
+        let _ = app.emit(EVENT_WORKER_STATUS_CHANGED, status);
+    }
+
+    sync_tray_menu(&app, &saved);
+    let _ = app.emit(EVENT_SETTINGS_CHANGED, &saved);
     Ok(saved)
 }
 
@@ -152,10 +293,9 @@ fn delete_model(app: AppHandle, model_id: String) -> Result<Vec<ModelCatalogEntr
     Ok(models::list_models(&data_dir, current_gpu_backend(&app)))
 }
 
-#[tauri::command]
-fn get_worker_status(
-    whisper: State<'_, WhisperWorkerManager>,
-    llama: State<'_, LlamaWorkerManager>,
+fn combined_worker_status(
+    whisper: &WhisperWorkerManager,
+    llama: &LlamaWorkerManager,
 ) -> WorkerStatusInfo {
     let w = whisper.status();
     let l = llama.status();
@@ -173,6 +313,14 @@ fn get_worker_status(
             model_path: None,
         },
     }
+}
+
+#[tauri::command]
+fn get_worker_status(
+    whisper: State<'_, WhisperWorkerManager>,
+    llama: State<'_, LlamaWorkerManager>,
+) -> WorkerStatusInfo {
+    combined_worker_status(whisper.inner(), llama.inner())
 }
 
 #[tauri::command]
@@ -219,11 +367,52 @@ async fn download_diarization_models(app: AppHandle) -> Result<DiarizationStatus
 }
 
 #[tauri::command]
+async fn probe_meeting_audio(
+    app: AppHandle,
+    audio_path: String,
+    cloud: bool,
+    diarize: bool,
+) -> Result<MeetingAudioProbe, String> {
+    meetings::probe_meeting_audio(app, audio_path, cloud, diarize).await
+}
+
+#[tauri::command]
 async fn transcribe_meeting(
     app: AppHandle,
     request: MeetingJobRequest,
 ) -> Result<MeetingJobResult, String> {
     meetings::run_meeting_job(app, request).await
+}
+
+#[tauri::command]
+async fn extract_meeting_moments(markdown: String) -> Result<MeetingMomentsResult, String> {
+    meeting_moments::extract_meeting_moments(&markdown).await
+}
+
+#[tauri::command]
+async fn check_for_updates(app: AppHandle) -> Result<UpdateCheckResult, String> {
+    let current_version = app.package_info().version.to_string();
+    updater::check_for_updates(&current_version).await
+}
+
+#[tauri::command]
+async fn download_and_launch_update(
+    app: AppHandle,
+    download_url: String,
+    filename: String,
+) -> Result<String, String> {
+    let current_version = app.package_info().version.to_string();
+    let app_for_progress = app.clone();
+    let launched = updater::download_and_launch_update(
+        &current_version,
+        &download_url,
+        &filename,
+        move |progress| {
+            let _ = app_for_progress.emit(EVENT_UPDATE_DOWNLOAD_PROGRESS, progress);
+        },
+    )
+    .await?;
+    Ok(launched.display().to_string())
 }
 
 fn spawn_worker_idle_watchdog(app: AppHandle) {
@@ -246,39 +435,143 @@ fn spawn_worker_idle_watchdog(app: AppHandle) {
                 .map(|s| s.worker_idle_unload_secs)
                 .unwrap_or(300);
 
-            let _ = tauri::async_runtime::spawn_blocking(move || {
+            let whisper_for_status = whisper.clone();
+            let llama_for_status = llama.clone();
+            let unloaded_any = tauri::async_runtime::spawn_blocking(move || {
                 let timeout = Duration::from_secs(idle_secs);
-                whisper.unload_if_idle(timeout);
-                llama.unload_if_idle(timeout);
+                let w_unloaded = whisper.unload_if_idle(timeout);
+                let l_unloaded = llama.unload_if_idle(timeout);
+                w_unloaded || l_unloaded
             })
-            .await;
+            .await
+            .unwrap_or(false);
+
+            if unloaded_any {
+                let status = combined_worker_status(&whisper_for_status, &llama_for_status);
+                let _ = app.emit(EVENT_WORKER_STATUS_CHANGED, status);
+            }
         }
     });
 }
 
 fn setup_tray(app: &tauri::App) -> tauri::Result<()> {
-    let show_item = MenuItem::with_id(app, "show_hide", "Show / Hide kotha", true, None::<&str>)?;
+    let initial = app
+        .path()
+        .app_config_dir()
+        .ok()
+        .and_then(|dir| settings::load_settings(&dir).ok())
+        .unwrap_or_default();
+
+    let show_item = MenuItem::with_id(app, "show_hide", "show / hide kotha", true, None::<&str>)?;
     let toggle_item = MenuItem::with_id(
         app,
         "toggle_dictation",
-        "Toggle Dictation (Ctrl+Alt+Space)",
+        "toggle dictation (ctrl+alt+space)",
         true,
+        None::<&str>,
+    )?;
+    let sep_actions = PredefinedMenuItem::separator(app)?;
+
+    let mode_auto = CheckMenuItem::with_id(
+        app,
+        "mode_auto",
+        "mode: auto",
+        true,
+        initial.mode == TranscriptionMode::Auto,
+        None::<&str>,
+    )?;
+    let mode_cloud = CheckMenuItem::with_id(
+        app,
+        "mode_cloud",
+        "mode: cloud",
+        true,
+        initial.mode == TranscriptionMode::Cloud,
+        None::<&str>,
+    )?;
+    let mode_local = CheckMenuItem::with_id(
+        app,
+        "mode_local",
+        "mode: local gpu",
+        true,
+        initial.mode == TranscriptionMode::Local,
+        None::<&str>,
+    )?;
+    let sep_modes = PredefinedMenuItem::separator(app)?;
+
+    let style_mixed = CheckMenuItem::with_id(
+        app,
+        "style_mixed",
+        "style: mixed script",
+        true,
+        initial.output_style == OutputStyle::MixedScript,
+        None::<&str>,
+    )?;
+    let style_clean_bangla = CheckMenuItem::with_id(
+        app,
+        "style_clean_bangla",
+        "style: clean bangla",
+        true,
+        initial.output_style == OutputStyle::CleanBangla,
+        None::<&str>,
+    )?;
+    let style_romanized = CheckMenuItem::with_id(
+        app,
+        "style_romanized",
+        "style: romanized",
+        true,
+        initial.output_style == OutputStyle::Romanized,
+        None::<&str>,
+    )?;
+    let sep_styles = PredefinedMenuItem::separator(app)?;
+
+    let phonetic_keyboard = CheckMenuItem::with_id(
+        app,
+        "phonetic_keyboard",
+        format!("phonetic keyboard ({})", initial.phonetic_hotkey.to_lowercase()),
+        true,
+        initial.phonetic_keyboard_enabled,
         None::<&str>,
     )?;
     let unload_item = MenuItem::with_id(
         app,
         "unload_worker",
-        "Unload Local GPU Worker (0 MB VRAM)",
+        "unload local gpu worker (0 mb vram)",
         true,
         None::<&str>,
     )?;
-    let separator = PredefinedMenuItem::separator(app)?;
-    let quit_item = MenuItem::with_id(app, "quit", "Quit kotha", true, None::<&str>)?;
+    let sep_quit = PredefinedMenuItem::separator(app)?;
+    let quit_item = MenuItem::with_id(app, "quit", "quit kotha", true, None::<&str>)?;
 
     let menu = Menu::with_items(
         app,
-        &[&show_item, &toggle_item, &unload_item, &separator, &quit_item],
+        &[
+            &show_item,
+            &toggle_item,
+            &sep_actions,
+            &mode_auto,
+            &mode_cloud,
+            &mode_local,
+            &sep_modes,
+            &style_mixed,
+            &style_clean_bangla,
+            &style_romanized,
+            &sep_styles,
+            &phonetic_keyboard,
+            &unload_item,
+            &sep_quit,
+            &quit_item,
+        ],
     )?;
+
+    app.manage(TrayMenuHandles {
+        mode_auto,
+        mode_cloud,
+        mode_local,
+        style_mixed,
+        style_clean_bangla,
+        style_romanized,
+        phonetic_keyboard,
+    });
 
     let mut builder = TrayIconBuilder::with_id(TRAY_ID)
         .menu(&menu)
@@ -289,11 +582,43 @@ fn setup_tray(app: &tauri::App) -> tauri::Result<()> {
             "toggle_dictation" => {
                 dictation::toggle_dictation(app);
             }
+            "mode_auto" => {
+                update_settings_from_tray(app, |s| s.mode = TranscriptionMode::Auto);
+            }
+            "mode_cloud" => {
+                update_settings_from_tray(app, |s| s.mode = TranscriptionMode::Cloud);
+            }
+            "mode_local" => {
+                update_settings_from_tray(app, |s| s.mode = TranscriptionMode::Local);
+            }
+            "style_mixed" => {
+                update_settings_from_tray(app, |s| s.output_style = OutputStyle::MixedScript);
+            }
+            "style_clean_bangla" => {
+                update_settings_from_tray(app, |s| s.output_style = OutputStyle::CleanBangla);
+            }
+            "style_romanized" => {
+                update_settings_from_tray(app, |s| s.output_style = OutputStyle::Romanized);
+            }
+            "phonetic_keyboard" => {
+                update_settings_from_tray(app, |s| {
+                    s.phonetic_keyboard_enabled = !s.phonetic_keyboard_enabled;
+                });
+            }
             "unload_worker" => {
                 app.state::<WhisperWorkerManager>().unload();
                 app.state::<LlamaWorkerManager>().unload();
+                let _ = app.emit(
+                    EVENT_WORKER_STATUS_CHANGED,
+                    WorkerStatusInfo {
+                        running: false,
+                        device: None,
+                        model_path: None,
+                    },
+                );
             }
             "quit" => {
+                app.state::<PhoneticKeyboardManager>().shutdown();
                 app.state::<WhisperWorkerManager>().unload();
                 app.state::<LlamaWorkerManager>().unload();
                 app.exit(0);
@@ -319,6 +644,132 @@ fn setup_tray(app: &tauri::App) -> tauri::Result<()> {
     Ok(())
 }
 
+pub(crate) fn parse_shortcut_string(raw: &str) -> Result<Shortcut, String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err("shortcut string cannot be empty".to_string());
+    }
+
+    let mut modifiers = Modifiers::empty();
+    let mut code: Option<Code> = None;
+
+    for token in trimmed.split('+').map(|part| part.trim()).filter(|p| !p.is_empty()) {
+        let lower = token.to_ascii_lowercase();
+        match lower.as_str() {
+            "ctrl" | "control" => modifiers |= Modifiers::CONTROL,
+            "alt" => modifiers |= Modifiers::ALT,
+            "shift" => modifiers |= Modifiers::SHIFT,
+            "super" | "win" | "meta" | "cmd" => modifiers |= Modifiers::SUPER,
+            other => {
+                let parsed = match other {
+                    "space" => Code::Space,
+                    "a" => Code::KeyA,
+                    "b" => Code::KeyB,
+                    "c" => Code::KeyC,
+                    "d" => Code::KeyD,
+                    "e" => Code::KeyE,
+                    "f" => Code::KeyF,
+                    "g" => Code::KeyG,
+                    "h" => Code::KeyH,
+                    "i" => Code::KeyI,
+                    "j" => Code::KeyJ,
+                    "k" => Code::KeyK,
+                    "l" => Code::KeyL,
+                    "m" => Code::KeyM,
+                    "n" => Code::KeyN,
+                    "o" => Code::KeyO,
+                    "p" => Code::KeyP,
+                    "q" => Code::KeyQ,
+                    "r" => Code::KeyR,
+                    "s" => Code::KeyS,
+                    "t" => Code::KeyT,
+                    "u" => Code::KeyU,
+                    "v" => Code::KeyV,
+                    "w" => Code::KeyW,
+                    "x" => Code::KeyX,
+                    "y" => Code::KeyY,
+                    "z" => Code::KeyZ,
+                    "0" => Code::Digit0,
+                    "1" => Code::Digit1,
+                    "2" => Code::Digit2,
+                    "3" => Code::Digit3,
+                    "4" => Code::Digit4,
+                    "5" => Code::Digit5,
+                    "6" => Code::Digit6,
+                    "7" => Code::Digit7,
+                    "8" => Code::Digit8,
+                    "9" => Code::Digit9,
+                    "f1" => Code::F1,
+                    "f2" => Code::F2,
+                    "f3" => Code::F3,
+                    "f4" => Code::F4,
+                    "f5" => Code::F5,
+                    "f6" => Code::F6,
+                    "f7" => Code::F7,
+                    "f8" => Code::F8,
+                    "f9" => Code::F9,
+                    "f10" => Code::F10,
+                    "f11" => Code::F11,
+                    "f12" => Code::F12,
+                    _ => return Err(format!("unsupported shortcut key '{token}'")),
+                };
+                if code.replace(parsed).is_some() {
+                    return Err(format!("multiple key tokens in shortcut '{raw}'"));
+                }
+            }
+        }
+    }
+
+    let key = code.ok_or_else(|| format!("shortcut '{raw}' is missing a trigger key"))?;
+    let mods = if modifiers.is_empty() {
+        None
+    } else {
+        Some(modifiers)
+    };
+    Ok(Shortcut::new(mods, key))
+}
+
+fn bind_phonetic_shortcut(app: &AppHandle, shortcut: Shortcut) -> Result<(), String> {
+    app.global_shortcut()
+        .on_shortcut(shortcut, |app, _shortcut, event| {
+            if event.state == ShortcutState::Pressed {
+                update_settings_from_tray(app, |s| {
+                    s.phonetic_keyboard_enabled = !s.phonetic_keyboard_enabled;
+                });
+            }
+        })
+        .map_err(|err| format!("failed to register phonetic hotkey: {err}"))
+}
+
+fn register_phonetic_hotkey(app: &AppHandle, hotkey_str: &str) -> Result<(), String> {
+    let parsed = parse_shortcut_string(hotkey_str)?;
+
+    let state = app.state::<ActivePhoneticShortcut>();
+    let mut guard = state
+        .0
+        .lock()
+        .map_err(|_| "phonetic shortcut lock poisoned".to_string())?;
+    if guard.as_ref() == Some(&parsed) {
+        return Ok(());
+    }
+    let prev = guard.take();
+    if let Some(prev_shortcut) = prev {
+        let _ = app.global_shortcut().unregister(prev_shortcut);
+    }
+
+    if let Err(err) = bind_phonetic_shortcut(app, parsed) {
+        if let Some(prev_shortcut) = prev {
+            if bind_phonetic_shortcut(app, prev_shortcut).is_ok() {
+                *guard = Some(prev_shortcut);
+            }
+        }
+        return Err(err);
+    }
+
+    *guard = Some(parsed);
+    Ok(())
+}
+
 fn setup_global_hotkey(app: &tauri::App) -> Result<(), Box<dyn std::error::Error>> {
     let shortcut = Shortcut::new(Some(Modifiers::CONTROL | Modifiers::ALT), Code::Space);
     app.global_shortcut().on_shortcut(shortcut, |app, _shortcut, event| {
@@ -339,13 +790,34 @@ pub fn run() {
         .manage(DictationController::default())
         .manage(WhisperWorkerManager::new())
         .manage(LlamaWorkerManager::new())
+        .manage(PhoneticKeyboardManager::default())
+        .manage(ActivePhoneticShortcut::default())
         .plugin(tauri_plugin_global_shortcut::Builder::new().build())
         .plugin(tauri_plugin_dialog::init())
         .setup(|app| {
+            let initial_settings = app
+                .path()
+                .app_config_dir()
+                .ok()
+                .and_then(|dir| settings::load_settings(&dir).ok())
+                .unwrap_or_default();
+
             dictation::position_hud_window(app.handle());
             setup_tray(app)?;
             if let Err(err) = setup_global_hotkey(app) {
                 eprintln!("Warning: could not register global shortcut Ctrl+Alt+Space: {err}");
+            }
+            if let Err(err) = register_phonetic_hotkey(app.handle(), &initial_settings.phonetic_hotkey) {
+                eprintln!(
+                    "Warning: could not register phonetic shortcut {}: {err}",
+                    initial_settings.phonetic_hotkey
+                );
+                if initial_settings.phonetic_hotkey != DEFAULT_PHONETIC_HOTKEY {
+                    let _ = register_phonetic_hotkey(app.handle(), DEFAULT_PHONETIC_HOTKEY);
+                }
+            }
+            if initial_settings.phonetic_keyboard_enabled {
+                apply_phonetic_enabled(app.handle(), true);
             }
             spawn_worker_idle_watchdog(app.handle().clone());
             Ok(())
@@ -371,8 +843,49 @@ pub fn run() {
             unload_local_worker,
             get_diarization_status,
             download_diarization_models,
+            probe_meeting_audio,
             transcribe_meeting,
+            extract_meeting_moments,
+            check_for_updates,
+            download_and_launch_update,
         ])
         .run(tauri::generate_context!())
         .expect("error while running Kotha");
+}
+
+#[cfg(test)]
+mod shortcut_tests {
+    use super::*;
+
+    #[test]
+    fn parses_common_shortcut_strings() {
+        assert_eq!(
+            parse_shortcut_string("Ctrl+Alt+B").unwrap(),
+            Shortcut::new(Some(Modifiers::CONTROL | Modifiers::ALT), Code::KeyB)
+        );
+        assert_eq!(
+            parse_shortcut_string("ctrl + shift + b").unwrap(),
+            Shortcut::new(Some(Modifiers::CONTROL | Modifiers::SHIFT), Code::KeyB)
+        );
+        assert_eq!(
+            parse_shortcut_string("Alt+Shift+B").unwrap(),
+            Shortcut::new(Some(Modifiers::ALT | Modifiers::SHIFT), Code::KeyB)
+        );
+        assert_eq!(
+            parse_shortcut_string("F9").unwrap(),
+            Shortcut::new(None, Code::F9)
+        );
+        assert_eq!(
+            parse_shortcut_string("Ctrl+Alt+Space").unwrap(),
+            Shortcut::new(Some(Modifiers::CONTROL | Modifiers::ALT), Code::Space)
+        );
+    }
+
+    #[test]
+    fn rejects_invalid_or_incomplete_shortcut_strings() {
+        assert!(parse_shortcut_string("").is_err());
+        assert!(parse_shortcut_string("Ctrl+Alt").is_err());
+        assert!(parse_shortcut_string("Ctrl+Alt+UnknownKey").is_err());
+        assert!(parse_shortcut_string("Ctrl+A+B").is_err());
+    }
 }

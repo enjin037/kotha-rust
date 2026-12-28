@@ -24,6 +24,7 @@ jobs:
       - run: npm run check:secrets
       - run: npm run test:glossary
       - run: npm run check:glossary
+      - run: npm run test:ui
 
   rust-tests:
     name: Rust Tests (Vulkan + sherpa-onnx)

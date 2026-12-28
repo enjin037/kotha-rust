@@ -1,0 +1,242 @@
+import test from "node:test";
+import assert from "node:assert/strict";
+import {
+  STAGE_QUOTES,
+  findMatchingTurnIndex,
+  formatDurationSec,
+  formatFileSizeLabel,
+  formatHotkeyLabel,
+  hasAsciiUppercase,
+  normalizeTimestamp,
+  parseTranscriptMarkdown,
+  resolveActiveEngineBadge,
+  splitInterimWords,
+} from "../src/utils.ts";
+
+test("splitInterimWords handles empty and whitespace-only input", () => {
+  assert.deepEqual(splitInterimWords(""), { lead: "", tail: "", hasText: false });
+  assert.deepEqual(splitInterimWords("   \t\n  "), { lead: "", tail: "", hasText: false });
+});
+
+test("splitInterimWords keeps 1-2 words entirely in the ghost tail", () => {
+  assert.deepEqual(splitInterimWords("হ্যালো"), {
+    lead: "",
+    tail: "হ্যালো",
+    hasText: true,
+  });
+  assert.deepEqual(splitInterimWords("আসসালামু আলাইকুম"), {
+    lead: "",
+    tail: "আসসালামু আলাইকুম",
+    hasText: true,
+  });
+});
+
+test("splitInterimWords locks settled leading words and ghosts the trailing 2 words", () => {
+  assert.deepEqual(splitInterimWords("আজকে  deploy   korbo   production এ"), {
+    lead: "আজকে deploy korbo",
+    tail: "production এ",
+    hasText: true,
+  });
+});
+
+test("resolveActiveEngineBadge derives cloud, vulkan, cuda, and cpu deterministically", () => {
+  assert.equal(
+    resolveActiveEngineBadge({
+      mode: "cloud",
+      gpuBackend: "vulkan",
+      hasApiKey: true,
+      workerRunning: false,
+      workerDevice: null,
+      lastEngineKind: null,
+    }),
+    "cloud",
+  );
+
+  assert.equal(
+    resolveActiveEngineBadge({
+      mode: "local",
+      gpuBackend: "cuda",
+      hasApiKey: true,
+      workerRunning: false,
+      workerDevice: null,
+      lastEngineKind: null,
+    }),
+    "cuda",
+  );
+
+  assert.equal(
+    resolveActiveEngineBadge({
+      mode: "auto",
+      gpuBackend: "vulkan",
+      hasApiKey: true,
+      workerRunning: false,
+      workerDevice: null,
+      lastEngineKind: null,
+    }),
+    "cloud",
+  );
+
+  assert.equal(
+    resolveActiveEngineBadge({
+      mode: "auto",
+      gpuBackend: "vulkan",
+      hasApiKey: false,
+      workerRunning: false,
+      workerDevice: null,
+      lastEngineKind: null,
+    }),
+    "vulkan",
+  );
+
+  assert.equal(
+    resolveActiveEngineBadge({
+      mode: "auto",
+      gpuBackend: "vulkan",
+      hasApiKey: true,
+      workerRunning: false,
+      workerDevice: null,
+      lastEngineKind: "vulkan",
+    }),
+    "vulkan",
+  );
+
+  assert.equal(
+    resolveActiveEngineBadge({
+      mode: "local",
+      gpuBackend: "vulkan",
+      hasApiKey: false,
+      workerRunning: true,
+      workerDevice: "cpu",
+      lastEngineKind: null,
+    }),
+    "cpu",
+  );
+
+  assert.equal(
+    resolveActiveEngineBadge({
+      mode: "local",
+      gpuBackend: "cuda",
+      hasApiKey: false,
+      workerRunning: true,
+      workerDevice: "cuda · llama",
+      lastEngineKind: null,
+    }),
+    "cuda",
+  );
+
+  // Cloud mode ALWAYS reports "cloud", even if a local worker is still warm in its idle window.
+  assert.equal(
+    resolveActiveEngineBadge({
+      mode: "cloud",
+      gpuBackend: "vulkan",
+      hasApiKey: true,
+      workerRunning: true,
+      workerDevice: "vulkan · llama",
+      lastEngineKind: "vulkan",
+    }),
+    "cloud",
+  );
+
+  // Auto mode prefers lastEngineKind ("cloud") over a still-warm local worker.
+  assert.equal(
+    resolveActiveEngineBadge({
+      mode: "auto",
+      gpuBackend: "vulkan",
+      hasApiKey: true,
+      workerRunning: true,
+      workerDevice: "vulkan",
+      lastEngineKind: "cloud",
+    }),
+    "cloud",
+  );
+
+  // Auto mode with no lastEngineKind falls back to the warm worker device before default cloud.
+  assert.equal(
+    resolveActiveEngineBadge({
+      mode: "auto",
+      gpuBackend: "vulkan",
+      hasApiKey: true,
+      workerRunning: true,
+      workerDevice: "cuda · llama",
+      lastEngineKind: null,
+    }),
+    "cuda",
+  );
+});
+
+test("formatHotkeyLabel normalizes Windows shortcut strings to spaced lowercase", () => {
+  assert.equal(formatHotkeyLabel("Ctrl+Alt+Space"), "ctrl + alt + space");
+  assert.equal(formatHotkeyLabel("  Win+Shift+K "), "win + shift + k");
+});
+
+test("stage quotes match v0.5.0 spec verbatim and contain zero ASCII uppercase letters", () => {
+  assert.equal(
+    `${STAGE_QUOTES.dictation.lead} ${STAGE_QUOTES.dictation.rest}`,
+    "bol na, type hoye jabe. bangla + english mix, straight where your cursor sits.",
+  );
+  assert.equal(
+    `${STAGE_QUOTES.meetings.lead} ${STAGE_QUOTES.meetings.rest}`,
+    "3-hour lecture or chaotic group call? drop it, get clean notes & who said what.",
+  );
+  assert.equal(
+    `${STAGE_QUOTES.settings.lead} ${STAGE_QUOTES.settings.rest}`,
+    "set it once, forget it. flip a chip, keys stay locked in windows—zero bloat.",
+  );
+
+  for (const quote of Object.values(STAGE_QUOTES)) {
+    assert.equal(hasAsciiUppercase(quote.lead), false);
+    assert.equal(hasAsciiUppercase(quote.rest), false);
+  }
+});
+
+test("normalizeTimestamp canonicalizes mm:ss and hh:mm:ss timestamps", () => {
+  assert.equal(normalizeTimestamp("[01:05]"), "00:01:05");
+  assert.equal(normalizeTimestamp("1:2:3"), "01:02:03");
+  assert.equal(normalizeTimestamp("00:12:34"), "00:12:34");
+  assert.equal(normalizeTimestamp("  [12:34] "), "00:12:34");
+});
+
+test("parseTranscriptMarkdown extracts structured timestamped turns and matches jump targets", () => {
+  const md = [
+    "# Meeting Transcript: weekly_sync",
+    "",
+    "- **Source file:** `weekly_sync.m4a`",
+    "",
+    "---",
+    "",
+    "**[00:00:05] SPEAKER_00:** আসসালামু আলাইকুম, sprint review শুরু করি।",
+    "",
+    "**[00:01:15] SPEAKER_01:** api migration আমরা friday এর মধ্যে deploy করবো।",
+    "",
+    "**[00:03:00]** closing summary note without speaker.",
+  ].join("\n");
+
+  const parsed = parseTranscriptMarkdown(md);
+  assert.equal(parsed.turns.length, 3);
+  assert.equal(parsed.turns[0].timestamp, "00:00:05");
+  assert.equal(parsed.turns[0].speaker, "SPEAKER_00");
+  assert.equal(parsed.turns[0].seconds, 5);
+  assert.equal(parsed.turns[1].timestamp, "00:01:15");
+  assert.equal(parsed.turns[1].speaker, "SPEAKER_01");
+  assert.equal(parsed.turns[2].timestamp, "00:03:00");
+  assert.equal(parsed.turns[2].speaker, null);
+
+  assert.equal(findMatchingTurnIndex(parsed.turns, "00:01:15"), 1);
+  assert.equal(findMatchingTurnIndex(parsed.turns, "01:15"), 1);
+  assert.equal(findMatchingTurnIndex(parsed.turns, "00:01:18"), 1);
+  assert.equal(findMatchingTurnIndex(parsed.turns, "00:02:55"), 2);
+});
+
+test("formatFileSizeLabel formats byte counts in strictly lowercase units", () => {
+  assert.equal(formatFileSizeLabel(512), "512 b");
+  assert.equal(formatFileSizeLabel(4096), "4 kb");
+  assert.equal(formatFileSizeLabel(15_728_640), "15.0 mb");
+  assert.equal(formatFileSizeLabel(1_610_612_736), "1.50 gb");
+  assert.equal(hasAsciiUppercase(formatFileSizeLabel(15_728_640)), false);
+});
+
+test("formatDurationSec formats seconds into hh:mm:ss", () => {
+  assert.equal(formatDurationSec(0), "00:00:00");
+  assert.equal(formatDurationSec(65.2), "00:01:05");
+  assert.equal(formatDurationSec(6130), "01:42:10");
+});

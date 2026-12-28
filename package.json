@@ -15,7 +15,8 @@
     "check:secrets": "node scripts/check-secrets.mjs",
     "test:secrets": "node --test scripts/check-secrets.test.mjs",
     "check:glossary": "node scripts/check-glossary.mjs",
-    "test:glossary": "node --test scripts/check-glossary.test.mjs"
+    "test:glossary": "node --test scripts/check-glossary.test.mjs",
+    "test:ui": "node --test scripts/check-ui-helpers.test.mjs"
   },
   "dependencies": {
     "@tauri-apps/api": "^2",

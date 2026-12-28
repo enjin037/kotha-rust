@@ -65,13 +65,13 @@ export function HudWindow() {
 
   const isListening = status === "listening";
   const interim = splitInterimWords(interimText);
-  const hasInterim = isListening && interim.hasText;
+  const hasStreamText = interim.hasText;
 
   return (
     <div className="hud-stage">
       <div
         className={`hud-pill ${isListening ? "hud-listening" : "hud-transcribing"} ${
-          hasInterim ? "hud-expanded" : ""
+          hasStreamText ? "hud-expanded" : ""
         }`}
       >
         <div className="hud-main-row">
@@ -79,31 +79,37 @@ export function HudWindow() {
 
           {isListening ? (
             <>
-              <div className="hud-wave" aria-label="Live microphone waveform">
+              <div className="hud-wave" aria-label="live microphone waveform">
                 {BAR_WEIGHTS.map((weight, idx) => {
                   const phase = Math.sin(tick * 0.55 + idx * 0.9) * 0.18 + 0.82;
                   const normalized = Math.min(1, Math.max(0.1, level * weight * phase));
-                  const heightPx = Math.round(4 + normalized * 16);
+                  const scaleY = (0.2 + normalized * 0.8).toFixed(3);
                   return (
                     <span
                       key={idx}
                       className="hud-wave-bar"
-                      style={{ height: `${heightPx}px` }}
+                      style={{ transform: `scaleY(${scaleY})` }}
                     />
                   );
                 })}
               </div>
-              {!hasInterim && <span className="hud-label">Listening</span>}
+              {!hasStreamText && <span className="hud-label">listening</span>}
             </>
           ) : (
-            <span className="hud-label">Transcribing…</span>
+            <span className="hud-label">transcribing…</span>
           )}
         </div>
 
-        {hasInterim && (
+        {hasStreamText && (
           <div className="hud-interim-text" lang="bn">
-            {interim.lead && <span className="hud-interim-solid">{interim.lead} </span>}
-            <span className="hud-interim-soft">{interim.tail}</span>
+            {isListening ? (
+              <>
+                {interim.lead && <span className="hud-interim-locked">{interim.lead} </span>}
+                <span className="hud-interim-ghost">{interim.tail}</span>
+              </>
+            ) : (
+              <span className="hud-interim-locked">{interimText.trim()}</span>
+            )}
           </div>
         )}
       </div>

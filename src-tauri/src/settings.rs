@@ -30,6 +30,20 @@ impl Default for GpuBackend {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum OutputStyle {
+    MixedScript,
+    CleanBangla,
+    Romanized,
+}
+
+impl Default for OutputStyle {
+    fn default() -> Self {
+        Self::MixedScript
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct AppSettings {
@@ -49,10 +63,44 @@ pub struct AppSettings {
     pub gpu_backend: GpuBackend,
     #[serde(default = "default_idle_unload_secs")]
     pub worker_idle_unload_secs: u64,
+    #[serde(default)]
+    pub output_style: OutputStyle,
+    #[serde(default)]
+    pub cursor_mode_enabled: bool,
+    #[serde(default)]
+    pub active_vocab_packs: Vec<String>,
+    #[serde(default)]
+    pub battery_saver: bool,
+    #[serde(default)]
+    pub phonetic_keyboard_enabled: bool,
+    #[serde(default = "default_phonetic_hotkey")]
+    pub phonetic_hotkey: String,
+    #[serde(default)]
+    pub meeting_cloud: bool,
+    #[serde(default = "default_true")]
+    pub meeting_diarize: bool,
+    #[serde(default)]
+    pub meeting_polish: bool,
+    #[serde(default)]
+    pub meeting_output_dir: Option<String>,
 }
 
 fn default_hotkey() -> String {
     "Ctrl+Alt+Space".to_string()
+}
+
+pub const DEFAULT_PHONETIC_HOTKEY: &str = "Ctrl+Alt+B";
+
+fn default_phonetic_hotkey() -> String {
+    DEFAULT_PHONETIC_HOTKEY.to_string()
+}
+
+fn normalized_hotkey(raw: &str) -> String {
+    raw.split('+')
+        .map(|part| part.trim().to_ascii_lowercase())
+        .filter(|part| !part.is_empty())
+        .collect::<Vec<_>>()
+        .join("+")
 }
 
 fn default_true() -> bool {
@@ -78,6 +126,16 @@ impl Default for AppSettings {
             local_model_id: default_local_model_id(),
             gpu_backend: GpuBackend::Vulkan,
             worker_idle_unload_secs: default_idle_unload_secs(),
+            output_style: OutputStyle::MixedScript,
+            cursor_mode_enabled: false,
+            active_vocab_packs: Vec::new(),
+            battery_saver: false,
+            phonetic_keyboard_enabled: false,
+            phonetic_hotkey: default_phonetic_hotkey(),
+            meeting_cloud: false,
+            meeting_diarize: true,
+            meeting_polish: false,
+            meeting_output_dir: None,
         }
     }
 }
@@ -90,8 +148,31 @@ impl AppSettings {
             .map(|term| term.trim().to_string())
             .filter(|term| !term.is_empty())
             .collect();
-        if self.hotkey.trim().is_empty() {
+        let mut deduped_packs: Vec<String> = Vec::new();
+        for raw_pack in self.active_vocab_packs {
+            let normalized = raw_pack.trim().to_ascii_lowercase();
+            if crate::dictation_policy::is_known_vocab_pack(&normalized)
+                && !deduped_packs.iter().any(|p| p == &normalized)
+            {
+                deduped_packs.push(normalized);
+            }
+        }
+        self.active_vocab_packs = deduped_packs;
+        self.hotkey = self.hotkey.trim().to_string();
+        if self.hotkey.is_empty() {
             self.hotkey = default_hotkey();
+        }
+        self.phonetic_hotkey = self.phonetic_hotkey.trim().to_string();
+        if self.phonetic_hotkey.is_empty()
+            || normalized_hotkey(&self.phonetic_hotkey) == normalized_hotkey(&self.hotkey)
+        {
+            self.phonetic_hotkey = if normalized_hotkey(DEFAULT_PHONETIC_HOTKEY)
+                == normalized_hotkey(&self.hotkey)
+            {
+                "Ctrl+Shift+B".to_string()
+            } else {
+                default_phonetic_hotkey()
+            };
         }
         if !crate::models::is_known_model_id(self.local_model_id.trim()) {
             self.local_model_id = default_local_model_id();
@@ -101,6 +182,10 @@ impl AppSettings {
         if self.worker_idle_unload_secs < 30 {
             self.worker_idle_unload_secs = 30;
         }
+        self.meeting_output_dir = self
+            .meeting_output_dir
+            .map(|dir| dir.trim().to_string())
+            .filter(|dir| !dir.is_empty());
         self
     }
 }
@@ -163,6 +248,21 @@ mod tests {
             local_model_id: "large-v3-q5_0".to_string(),
             gpu_backend: GpuBackend::Cuda,
             worker_idle_unload_secs: 300,
+            output_style: OutputStyle::CleanBangla,
+            cursor_mode_enabled: true,
+            active_vocab_packs: vec![
+                "tech_dev".to_string(),
+                "  TECH_DEV ".to_string(),
+                "invalid_pack".to_string(),
+                "bd_proper_nouns".to_string(),
+            ],
+            battery_saver: true,
+            phonetic_keyboard_enabled: true,
+            phonetic_hotkey: "Ctrl+Shift+B".to_string(),
+            meeting_cloud: true,
+            meeting_diarize: false,
+            meeting_polish: true,
+            meeting_output_dir: Some("  C:\\transcripts  ".to_string()),
         };
 
         let saved = save_settings(&dir, input).expect("save should succeed");
@@ -171,6 +271,15 @@ mod tests {
         assert!(!saved.restore_clipboard);
         assert_eq!(saved.local_model_id, "large-v3-q5_0");
         assert_eq!(saved.gpu_backend, GpuBackend::Cuda);
+        assert_eq!(saved.output_style, OutputStyle::CleanBangla);
+        assert!(saved.cursor_mode_enabled);
+        assert_eq!(saved.active_vocab_packs, vec!["tech_dev", "bd_proper_nouns"]);
+        assert!(saved.battery_saver);
+        assert!(saved.phonetic_keyboard_enabled);
+        assert!(saved.meeting_cloud);
+        assert!(!saved.meeting_diarize);
+        assert!(saved.meeting_polish);
+        assert_eq!(saved.meeting_output_dir.as_deref(), Some("C:\\transcripts"));
 
         let raw = fs::read_to_string(settings_path(&dir)).expect("file should exist");
         assert!(!raw.contains("apiKey"));
@@ -197,5 +306,92 @@ mod tests {
         }
         .sanitized();
         assert_eq!(settings.local_model_id, DEFAULT_LOCAL_MODEL_ID);
+    }
+
+    #[test]
+    fn persisted_dual_pass_model_id_sanitizes_to_default() {
+        let dir = unique_temp_dir("legacy_dual_pass");
+        fs::create_dir_all(&dir).unwrap();
+        let legacy_json = r#"{
+            "mode": "local",
+            "localModelId": "dual-pass-mixed-script",
+            "gpuBackend": "vulkan"
+        }"#;
+        fs::write(settings_path(&dir), legacy_json).unwrap();
+
+        let loaded = load_settings(&dir).expect("legacy dual-pass settings should load cleanly");
+        assert_eq!(loaded.local_model_id, DEFAULT_LOCAL_MODEL_ID);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn v042_settings_json_deserializes_with_v05_defaults() {
+        let dir = unique_temp_dir("v042_compat");
+        fs::create_dir_all(&dir).unwrap();
+        let v042_json = r#"{
+            "mode": "auto",
+            "customVocabulary": ["ঢাকা"],
+            "hotkey": "Ctrl+Alt+Space",
+            "autoPaste": true,
+            "restoreClipboard": true,
+            "localModelId": "large-v3-turbo-q5_0",
+            "gpuBackend": "vulkan",
+            "workerIdleUnloadSecs": 300
+        }"#;
+        fs::write(settings_path(&dir), v042_json).unwrap();
+
+        let loaded = load_settings(&dir).expect("v0.4.2 settings.json should deserialize cleanly");
+        assert_eq!(loaded.output_style, OutputStyle::MixedScript);
+        assert!(!loaded.cursor_mode_enabled);
+        assert!(loaded.active_vocab_packs.is_empty());
+        assert!(!loaded.battery_saver);
+        assert!(!loaded.phonetic_keyboard_enabled);
+        assert_eq!(loaded.phonetic_hotkey, DEFAULT_PHONETIC_HOTKEY);
+        assert!(!loaded.meeting_cloud);
+        assert!(loaded.meeting_diarize);
+        assert!(!loaded.meeting_polish);
+        assert_eq!(loaded.meeting_output_dir, None);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn blank_meeting_output_dir_sanitizes_to_none() {
+        let cleaned = AppSettings {
+            meeting_output_dir: Some("   \t  ".to_string()),
+            ..AppSettings::default()
+        }
+        .sanitized();
+        assert_eq!(cleaned.meeting_output_dir, None);
+    }
+
+    #[test]
+    fn blank_or_colliding_phonetic_hotkey_sanitizes_safely() {
+        let blank = AppSettings {
+            phonetic_hotkey: "   ".to_string(),
+            ..AppSettings::default()
+        }
+        .sanitized();
+        assert_eq!(blank.phonetic_hotkey, DEFAULT_PHONETIC_HOTKEY);
+
+        let colliding = AppSettings {
+            hotkey: "Ctrl+Alt+Space".to_string(),
+            phonetic_hotkey: "ctrl + alt + space".to_string(),
+            ..AppSettings::default()
+        }
+        .sanitized();
+        assert_eq!(colliding.phonetic_hotkey, DEFAULT_PHONETIC_HOTKEY);
+
+        let colliding_with_default = AppSettings {
+            hotkey: "Ctrl+Alt+B".to_string(),
+            phonetic_hotkey: "ctrl+alt+b".to_string(),
+            ..AppSettings::default()
+        }
+        .sanitized();
+        assert_ne!(
+            colliding_with_default.phonetic_hotkey.to_ascii_lowercase(),
+            colliding_with_default.hotkey.to_ascii_lowercase()
+        );
     }
 }

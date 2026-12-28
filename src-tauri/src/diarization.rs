@@ -49,7 +49,7 @@ pub fn diarization_status(data_dir: &Path) -> DiarizationStatus {
         && fs::metadata(&emb).is_ok_and(|m| m.len() > 0);
     DiarizationStatus {
         installed,
-        size_label: "~45 MB (pyannote-3.0 + 3D-Speaker ONNX)".to_string(),
+        size_label: "~45 mb (pyannote-3.0 + 3d-speaker onnx)".to_string(),
     }
 }
 
@@ -113,10 +113,10 @@ where
 {
     let (seg, emb) = model_paths(data_dir);
     if !seg.is_file() {
-        download_file(SEG_URL, &seg, |pct| on_progress("Segmentation ONNX", pct)).await?;
+        download_file(SEG_URL, &seg, |pct| on_progress("segmentation onnx", pct)).await?;
     }
     if !emb.is_file() {
-        download_file(EMB_URL, &emb, |pct| on_progress("Speaker Embedding ONNX", pct)).await?;
+        download_file(EMB_URL, &emb, |pct| on_progress("speaker embedding onnx", pct)).await?;
     }
     Ok(())
 }

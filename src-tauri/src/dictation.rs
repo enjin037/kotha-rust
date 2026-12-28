@@ -1,11 +1,14 @@
 use crate::audio::{encode_wav_pcm16_mono, AudioRecorder, TARGET_SAMPLE_RATE};
+use crate::dictation_policy::{
+    self, ActiveWindowInfo, DictationPlan, PowerStatus,
+};
 use crate::gemini_live::{self, DEFAULT_LIVE_MODEL};
 use crate::gemini_unary::{self, DEFAULT_UNARY_MODEL};
-use crate::llama_worker::LlamaWorkerManager;
+use crate::llama_worker::{Gemma4AudioRequest, LlamaWorkerManager};
 use crate::models::{self, ModelEngine, ResolvedLocalModel};
 use crate::paste;
 use crate::secrets;
-use crate::settings::{self, AppSettings, TranscriptionMode};
+use crate::settings::{self, AppSettings, GpuBackend, TranscriptionMode};
 use crate::state::{DictationState, DictationStatus};
 use crate::whisper_worker::WhisperWorkerManager;
 use serde::Serialize;
@@ -43,12 +46,52 @@ struct DictationAudioLevelPayload {
     level: f32,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum EngineKind {
+    Cloud,
+    Vulkan,
+    Cuda,
+    Cpu,
+}
+
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 struct DictationCompletedPayload {
     text: String,
     backend: String,
     latency_ms: u64,
+    engine_kind: EngineKind,
+    fallback_used: bool,
+}
+
+fn classify_local_engine(device: &str, configured: GpuBackend) -> EngineKind {
+    let lower = device.to_ascii_lowercase();
+    if lower.contains("cuda") {
+        EngineKind::Cuda
+    } else if lower.contains("cpu") {
+        EngineKind::Cpu
+    } else if lower.contains("vulkan") {
+        EngineKind::Vulkan
+    } else {
+        match configured {
+            GpuBackend::Cuda => EngineKind::Cuda,
+            GpuBackend::Vulkan => EngineKind::Vulkan,
+        }
+    }
+}
+
+fn compute_fallback_used(
+    mode: TranscriptionMode,
+    cloud_attempted: bool,
+    live_failed: bool,
+    engine_kind: EngineKind,
+) -> bool {
+    match engine_kind {
+        EngineKind::Cloud => mode == TranscriptionMode::Auto && live_failed,
+        EngineKind::Cpu => true,
+        EngineKind::Vulkan | EngineKind::Cuda => mode == TranscriptionMode::Auto && cloud_attempted,
+    }
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -62,6 +105,7 @@ struct ActiveSession {
     pcm_tx: Option<UnboundedSender<Vec<u8>>>,
     live_task: Option<tauri::async_runtime::JoinHandle<Result<String, String>>>,
     settings: AppSettings,
+    plan: DictationPlan,
     api_key: Option<String>,
     local_model: Option<ResolvedLocalModel>,
 }
@@ -200,7 +244,7 @@ fn prewarm_local_worker(
                 llama_mgr.unload();
                 let path = model.path.clone();
                 let _ = tauri::async_runtime::spawn_blocking(move || {
-                    whisper_mgr.prewarm(&path, 1);
+                    whisper_mgr.prewarm(&path);
                 })
                 .await;
             }
@@ -210,23 +254,6 @@ fn prewarm_local_worker(
                     llama_mgr
                         .prewarm(&data_dir, gpu_backend, model_path, Some(mmproj_path))
                         .await;
-                }
-            }
-            ModelEngine::DualPassWhisperLlama => {
-                if let Some((bn_model, en_model, fuser_path)) = model.dual_pass_components() {
-                    llama_mgr.unload_if_model_differs(fuser_path);
-                    let fuser_owned = fuser_path.to_path_buf();
-                    let w1 = whisper_mgr.clone();
-                    let bn_path = bn_model.path.clone();
-                    let en_path = en_model.path.clone();
-                    let whisper_task = tauri::async_runtime::spawn_blocking(move || {
-                        w1.prewarm(&bn_path, 2);
-                        w1.prewarm(&en_path, 2);
-                    });
-                    llama_mgr
-                        .prewarm(&data_dir, gpu_backend, &fuser_owned, None)
-                        .await;
-                    let _ = whisper_task.await;
                 }
             }
         }
@@ -251,8 +278,6 @@ fn start_dictation(app: &AppHandle) -> DictationStatus {
         }
     };
 
-    let local_model_res =
-        resolve_local_model(app, &app_settings.local_model_id, app_settings.gpu_backend);
     let api_key = match secrets::get_gemini_api_key() {
         Ok(k) => k,
         Err(err) => {
@@ -261,11 +286,67 @@ fn start_dictation(app: &AppHandle) -> DictationStatus {
         }
     };
 
+    let window_info = if app_settings.cursor_mode_enabled {
+        dictation_policy::detect_foreground_window()
+    } else {
+        ActiveWindowInfo::default()
+    };
+    let power_status = if app_settings.battery_saver {
+        dictation_policy::detect_power_status()
+    } else {
+        PowerStatus::default()
+    };
+    let installed_model_ids: Vec<String> =
+        if app_settings.battery_saver && power_status.on_battery {
+            app.path()
+                .app_data_dir()
+                .map(|data_dir| {
+                    models::list_models(&data_dir, app_settings.gpu_backend)
+                        .into_iter()
+                        .filter(|m| m.installed)
+                        .map(|m| m.id)
+                        .collect()
+                })
+                .unwrap_or_default()
+        } else {
+            Vec::new()
+        };
+
+    let plan = dictation_policy::resolve_dictation_plan(
+        &app_settings,
+        api_key.is_some(),
+        &installed_model_ids,
+        &window_info,
+        power_status,
+    );
+
+    if app_settings.cursor_mode_enabled {
+        if let Some(ref proc_name) = window_info.process_name {
+            eprintln!(
+                "[Kotha Dictation] cursor mode: foreground '{}' -> {:?}",
+                proc_name, plan.cursor_category
+            );
+        }
+    }
+    if plan.battery_saver_active && plan.effective_model_id != app_settings.local_model_id {
+        let pct = power_status
+            .battery_percent
+            .map(|p| format!("{p}%"))
+            .unwrap_or_else(|| "unknown%".to_string());
+        eprintln!(
+            "[Kotha Dictation] battery saver ({pct}): routing local model '{}' -> '{}'",
+            app_settings.local_model_id, plan.effective_model_id
+        );
+    }
+
+    let local_model_res =
+        resolve_local_model(app, &plan.effective_model_id, app_settings.gpu_backend);
+
     match app_settings.mode {
         TranscriptionMode::Cloud if api_key.is_none() => {
             emit_error(
                 app,
-                "Cloud mode requires a Gemini API key. Open Settings to save one.",
+                "cloud mode requires a gemini api key. open settings to save one.",
             );
             return DictationStatus::Idle;
         }
@@ -274,14 +355,14 @@ fn start_dictation(app: &AppHandle) -> DictationStatus {
                 app,
                 local_model_res
                     .err()
-                    .unwrap_or_else(|| "Selected local Whisper model is not downloaded.".to_string()),
+                    .unwrap_or_else(|| "selected local whisper model is not downloaded.".to_string()),
             );
             return DictationStatus::Idle;
         }
         TranscriptionMode::Auto if api_key.is_none() && local_model_res.is_err() => {
             emit_error(
                 app,
-                "Configure a Gemini API key or download a local Whisper model in Settings to start dictating.",
+                "configure a gemini api key or download a local whisper model in settings to start dictating.",
             );
             return DictationStatus::Idle;
         }
@@ -290,7 +371,7 @@ fn start_dictation(app: &AppHandle) -> DictationStatus {
 
     let local_model = local_model_res.ok();
 
-    let use_cloud = app_settings.mode != TranscriptionMode::Local && api_key.is_some();
+    let use_cloud = plan.prefer_cloud;
 
     if !use_cloud {
         if let Some(ref model) = local_model {
@@ -304,7 +385,7 @@ fn start_dictation(app: &AppHandle) -> DictationStatus {
         let key = api_key.clone().expect("checked above");
         let task = tauri::async_runtime::spawn(gemini_live::run_live_session(
             key,
-            app_settings.custom_vocabulary.clone(),
+            plan.merged_vocabulary.clone(),
             rx,
             move |interim_text| {
                 let _ = app_for_interim.emit(
@@ -342,6 +423,7 @@ fn start_dictation(app: &AppHandle) -> DictationStatus {
         pcm_tx,
         live_task,
         settings: app_settings,
+        plan,
         api_key,
         local_model,
     };
@@ -399,6 +481,10 @@ fn stop_dictation(app: &AppHandle) -> DictationStatus {
 
         let mut final_text = String::new();
         let mut backend_used = String::new();
+        let mut engine_kind = EngineKind::Cloud;
+        let mut live_failed = false;
+        let cloud_attempted =
+            session.settings.mode != TranscriptionMode::Local && session.api_key.is_some();
         let mut errors: Vec<String> = Vec::new();
 
         // 3. Tier 1: Streaming `gemini-transcribe-live-1` (when Cloud/Auto with API key)
@@ -407,18 +493,23 @@ fn stop_dictation(app: &AppHandle) -> DictationStatus {
                 Ok(Ok(Ok(text))) if !text.trim().is_empty() => {
                     final_text = text.trim().to_string();
                     backend_used = DEFAULT_LIVE_MODEL.to_string();
+                    engine_kind = EngineKind::Cloud;
                 }
                 Ok(Ok(Ok(_))) => {
-                    errors.push("Live WS returned empty transcript".to_string());
+                    live_failed = true;
+                    errors.push("live ws returned empty transcript".to_string());
                 }
                 Ok(Ok(Err(err))) => {
-                    errors.push(format!("Live WS: {err}"));
+                    live_failed = true;
+                    errors.push(format!("live ws: {err}"));
                 }
                 Ok(Err(join_err)) => {
-                    errors.push(format!("Live WS task error: {join_err}"));
+                    live_failed = true;
+                    errors.push(format!("live ws task error: {join_err}"));
                 }
                 Err(_) => {
-                    errors.push("Live WS finalize timed out".to_string());
+                    live_failed = true;
+                    errors.push("live ws finalize timed out".to_string());
                 }
             }
         }
@@ -437,13 +528,15 @@ fn stop_dictation(app: &AppHandle) -> DictationStatus {
                 match gemini_unary::transcribe_wav_unary(
                     api_key,
                     &wav_bytes,
-                    &session.settings.custom_vocabulary,
+                    &session.plan.merged_vocabulary,
+                    session.plan.output_style,
                 )
                 .await
                 {
                     Ok(text) if !text.trim().is_empty() => {
                         final_text = text.trim().to_string();
                         backend_used = DEFAULT_UNARY_MODEL.to_string();
+                        engine_kind = EngineKind::Cloud;
                     }
                     Ok(_) => {
                         // Cloud succeeded cleanly with empty output (silence / accidental tap);
@@ -452,7 +545,7 @@ fn stop_dictation(app: &AppHandle) -> DictationStatus {
                         errors.clear();
                     }
                     Err(unary_err) => {
-                        errors.push(format!("Unary: {unary_err}"));
+                        errors.push(format!("unary: {unary_err}"));
                     }
                 }
             }
@@ -477,7 +570,7 @@ fn stop_dictation(app: &AppHandle) -> DictationStatus {
                         llama_mgr.unload();
                         let audio_for_local = trimmed_audio.clone();
                         let prompt =
-                            local_model.build_initial_prompt(&session.settings.custom_vocabulary);
+                            local_model.build_initial_prompt(&session.plan.merged_vocabulary);
 
                         let local_res = tauri::async_runtime::spawn_blocking(move || {
                             whisper_mgr.transcribe(
@@ -491,12 +584,13 @@ fn stop_dictation(app: &AppHandle) -> DictationStatus {
                         match local_res {
                             Ok(Ok((text, device))) if !text.trim().is_empty() => {
                                 final_text = text.trim().to_string();
-                                backend_used = format!("whisper-rs ({device})");
+                                engine_kind = classify_local_engine(&device, gpu_backend);
+                                backend_used = format!("whisper-rs ({})", device.to_lowercase());
                             }
                             Ok(Ok(_)) => {}
-                            Ok(Err(err)) => errors.push(format!("Local worker: {err}")),
+                            Ok(Err(err)) => errors.push(format!("local worker: {err}")),
                             Err(join_err) => {
-                                errors.push(format!("Local worker join error: {join_err}"))
+                                errors.push(format!("local worker join error: {join_err}"))
                             }
                         }
                     }
@@ -511,147 +605,63 @@ fn stop_dictation(app: &AppHandle) -> DictationStatus {
                                 let wav_bytes =
                                     encode_wav_pcm16_mono(&trimmed_audio, TARGET_SAMPLE_RATE);
                                 match llama_mgr
-                                    .transcribe_gemma4_audio(
-                                        &data_dir,
-                                        gpu_backend,
+                                    .transcribe_gemma4_audio(Gemma4AudioRequest {
+                                        data_dir: &data_dir,
+                                        backend: gpu_backend,
                                         model_path,
                                         mmproj_path,
-                                        &wav_bytes,
-                                        &session.settings.custom_vocabulary,
-                                        local_model.inference.normalize_nfc,
-                                    )
+                                        wav_bytes: &wav_bytes,
+                                        custom_vocabulary: &session.plan.merged_vocabulary,
+                                        output_style: session.plan.output_style,
+                                        cursor_category: session.plan.cursor_category,
+                                        normalize_nfc: local_model.inference.normalize_nfc,
+                                    })
                                     .await
                                 {
                                     Ok((text, device)) if !text.trim().is_empty() => {
                                         final_text = text.trim().to_string();
-                                        backend_used = format!("llama-server ({device})");
+                                        engine_kind = classify_local_engine(&device, gpu_backend);
+                                        backend_used =
+                                            format!("llama-server ({})", device.to_lowercase());
                                     }
                                     Ok(_) => {}
-                                    Err(err) => errors.push(format!("Gemma 4 worker: {err}")),
+                                    Err(err) => errors.push(format!("gemma 4 worker: {err}")),
                                 }
                             }
                             _ => errors.push(
-                                "Gemma 4 E2B-it audio artifacts are incomplete.".to_string(),
-                            ),
-                        }
-                    }
-                    ModelEngine::DualPassWhisperLlama => {
-                        match (
-                            app_handle.path().app_data_dir(),
-                            local_model.dual_pass_components(),
-                        ) {
-                            (Ok(data_dir), Some((bn_model, en_model, fuser_path))) => {
-                                // Free VRAM if llama-server currently holds Gemma 4 (or any model other than the fuser).
-                                llama_mgr.unload_if_model_differs(fuser_path);
-                                let audio_for_dual = trimmed_audio.clone();
-                                let vocab = session.settings.custom_vocabulary.clone();
-                                let en_prompt = en_model.build_initial_prompt(&vocab);
-                                let bn_prompt = bn_model.build_initial_prompt(&vocab);
-                                let whisper_for_passes = whisper_mgr.clone();
-
-                                // Run Bengali.AI and Whisper Turbo in parallel on two warm workers (no reload thrashing).
-                                let dual_res = tauri::async_runtime::spawn_blocking(move || {
-                                    std::thread::scope(|s| {
-                                        let h_bn = s.spawn(|| {
-                                            whisper_for_passes.transcribe_with_pool(
-                                                &bn_model,
-                                                &audio_for_dual,
-                                                bn_prompt.as_deref(),
-                                                2,
-                                            )
-                                        });
-                                        let h_en = s.spawn(|| {
-                                            whisper_for_passes.transcribe_with_pool(
-                                                &en_model,
-                                                &audio_for_dual,
-                                                en_prompt.as_deref(),
-                                                2,
-                                            )
-                                        });
-                                        let (draft_bn, _) = h_bn
-                                            .join()
-                                            .map_err(|_| "BN Whisper thread panicked".to_string())??;
-                                        let (draft_en, _) = h_en
-                                            .join()
-                                            .map_err(|_| "EN Whisper thread panicked".to_string())??;
-                                        Ok::<(String, String), String>((draft_bn, draft_en))
-                                    })
-                                })
-                                .await;
-
-                                match dual_res {
-                                    Ok(Ok((draft_bn, draft_en)))
-                                        if !draft_bn.trim().is_empty()
-                                            || !draft_en.trim().is_empty() =>
-                                    {
-                                        let fuse_attempt = llama_mgr
-                                            .fuse_dual_pass_transcript(
-                                                &data_dir,
-                                                gpu_backend,
-                                                fuser_path,
-                                                &draft_bn,
-                                                &draft_en,
-                                                &vocab,
-                                                local_model.inference.normalize_nfc,
-                                            )
-                                            .await;
-
-                                        // If 6 GB VRAM was tight while Whisper was resident, unload Whisper and retry fusion once.
-                                        let fuse_res = match fuse_attempt {
-                                            Ok(ok) => Ok(ok),
-                                            Err(_) => {
-                                                whisper_mgr.unload();
-                                                llama_mgr
-                                                    .fuse_dual_pass_transcript(
-                                                        &data_dir,
-                                                        gpu_backend,
-                                                        fuser_path,
-                                                        &draft_bn,
-                                                        &draft_en,
-                                                        &vocab,
-                                                        local_model.inference.normalize_nfc,
-                                                    )
-                                                    .await
-                                            }
-                                        };
-
-                                        match fuse_res {
-                                            Ok((fused, device)) if !fused.trim().is_empty() => {
-                                                final_text = fused.trim().to_string();
-                                                backend_used = format!("dual-pass ({device})");
-                                            }
-                                            _ => {
-                                                let fallback = if !draft_en.trim().is_empty() {
-                                                    draft_en.trim().to_string()
-                                                } else {
-                                                    draft_bn.trim().to_string()
-                                                };
-                                                final_text = fallback;
-                                                backend_used =
-                                                    "dual-pass (whisper fallback)".to_string();
-                                            }
-                                        }
-                                    }
-                                    Ok(Ok(_)) => {}
-                                    Ok(Err(err)) => {
-                                        errors.push(format!("Dual-Pass Whisper: {err}"))
-                                    }
-                                    Err(join_err) => errors
-                                        .push(format!("Dual-Pass join error: {join_err}")),
-                                }
-                            }
-                            _ => errors.push(
-                                "Dual-Pass Mixed-Script artifacts are incomplete.".to_string(),
+                                "gemma 4 e2b-it audio artifacts are incomplete.".to_string(),
                             ),
                         }
                     }
                 }
             } else if session.settings.mode == TranscriptionMode::Local {
-                errors.push("Selected local model is not downloaded.".to_string());
+                errors.push("selected local model is not downloaded.".to_string());
             }
         }
 
-        // 6. Deliver transcript or report errors
+        // 6. Apply Cloud Output Style / Cursor Mode formatting & deterministic filler stripping
+        if !final_text.is_empty() {
+            if engine_kind == EngineKind::Cloud && session.plan.needs_cloud_formatting() {
+                if let Some(api_key) = &session.api_key {
+                    final_text = gemini_unary::format_transcript_with_gemini(
+                        api_key,
+                        &final_text,
+                        session.plan.output_style,
+                        session.plan.cursor_category,
+                    )
+                    .await;
+                }
+            }
+
+            if session.plan.strip_fillers {
+                let cleaned = dictation_policy::strip_filler_words(&final_text);
+                if !cleaned.is_empty() {
+                    final_text = cleaned;
+                }
+            }
+        }
+
+        // 7. Deliver transcript or report errors
         if !final_text.is_empty() {
             let latency_ms = stop_started.elapsed().as_millis() as u64;
             let text_to_paste = final_text.clone();
@@ -664,8 +674,15 @@ fn stop_dictation(app: &AppHandle) -> DictationStatus {
             .await;
 
             if let Ok(Err(err)) = paste_res {
-                emit_error(&app_handle, format!("Transcribed, but auto-paste failed: {err}"));
+                emit_error(&app_handle, format!("transcribed, but auto-paste failed: {err}"));
             }
+
+            let fallback_used = compute_fallback_used(
+                session.settings.mode,
+                cloud_attempted,
+                live_failed,
+                engine_kind,
+            );
 
             let _ = app_handle.emit(
                 EVENT_DICTATION_COMPLETED,
@@ -673,6 +690,8 @@ fn stop_dictation(app: &AppHandle) -> DictationStatus {
                     text: final_text,
                     backend: backend_used,
                     latency_ms,
+                    engine_kind,
+                    fallback_used,
                 },
             );
         } else if !errors.is_empty() {
@@ -699,5 +718,86 @@ mod tests {
         // 150ms lead pad + 200ms speech + 150ms tail pad = 8,000 samples (0.5s)
         assert_eq!(trimmed.len(), 8_000);
         assert!(trimmed.iter().any(|&s| s > 0.2));
+    }
+
+    #[test]
+    fn classifies_local_engine_kind_from_worker_device() {
+        assert_eq!(
+            classify_local_engine("vulkan", GpuBackend::Vulkan),
+            EngineKind::Vulkan
+        );
+        assert_eq!(
+            classify_local_engine("cuda · gemma-4-e2b", GpuBackend::Cuda),
+            EngineKind::Cuda
+        );
+        assert_eq!(
+            classify_local_engine("cpu · gemma-4-e2b", GpuBackend::Vulkan),
+            EngineKind::Cpu
+        );
+        assert_eq!(
+            classify_local_engine("unknown", GpuBackend::Cuda),
+            EngineKind::Cuda
+        );
+    }
+
+    #[test]
+    fn computes_fallback_flag_deterministically_across_tiers() {
+        // Auto mode: Tier 1 live cloud succeeded -> no fallback
+        assert!(!compute_fallback_used(
+            TranscriptionMode::Auto,
+            true,
+            false,
+            EngineKind::Cloud
+        ));
+        // Auto mode: Tier 1 live failed, Tier 2 unary cloud succeeded -> fallback used
+        assert!(compute_fallback_used(
+            TranscriptionMode::Auto,
+            true,
+            true,
+            EngineKind::Cloud
+        ));
+        // Auto mode: Cloud attempted & failed, Tier 3 local Vulkan succeeded -> fallback used
+        assert!(compute_fallback_used(
+            TranscriptionMode::Auto,
+            true,
+            true,
+            EngineKind::Vulkan
+        ));
+        // Auto mode: No API key configured -> local directly, no fallback
+        assert!(!compute_fallback_used(
+            TranscriptionMode::Auto,
+            false,
+            false,
+            EngineKind::Vulkan
+        ));
+        // Local mode: Vulkan GPU succeeded -> no fallback
+        assert!(!compute_fallback_used(
+            TranscriptionMode::Local,
+            false,
+            false,
+            EngineKind::Vulkan
+        ));
+        // Local mode: GPU fell back to CPU -> fallback used
+        assert!(compute_fallback_used(
+            TranscriptionMode::Local,
+            false,
+            false,
+            EngineKind::Cpu
+        ));
+    }
+
+    #[test]
+    fn dictation_completed_payload_serializes_engine_kind_and_fallback_used() {
+        let payload = DictationCompletedPayload {
+            text: "হ্যালো world".to_string(),
+            backend: "whisper-rs (vulkan)".to_string(),
+            latency_ms: 420,
+            engine_kind: EngineKind::Vulkan,
+            fallback_used: true,
+        };
+        let json = serde_json::to_value(&payload).expect("serialize payload");
+        assert_eq!(json["engineKind"], "vulkan");
+        assert_eq!(json["fallbackUsed"], true);
+        assert_eq!(json["latencyMs"], 420);
     }
 }

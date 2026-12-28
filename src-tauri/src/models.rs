@@ -21,7 +21,6 @@ pub enum ModelRole {
 pub enum ModelEngine {
     Whisper,
     Gemma4Audio,
-    DualPassWhisperLlama,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -40,10 +39,7 @@ impl ModelInferenceProfile {
     }
 
     pub const fn requires_llama_runtime(&self) -> bool {
-        matches!(
-            self.engine,
-            ModelEngine::Gemma4Audio | ModelEngine::DualPassWhisperLlama
-        )
+        matches!(self.engine, ModelEngine::Gemma4Audio)
     }
 }
 
@@ -81,30 +77,6 @@ impl ResolvedLocalModel {
         let mmproj = self.aux_paths.first()?;
         Some((self.path.as_path(), mmproj.as_path()))
     }
-
-    /// Returns `(bangla_whisper, english_whisper, fuser_gguf_path)` for `DualPassWhisperLlama`.
-    pub fn dual_pass_components(&self) -> Option<(ResolvedLocalModel, ResolvedLocalModel, &Path)> {
-        if self.inference.engine != ModelEngine::DualPassWhisperLlama {
-            return None;
-        }
-        let en_path = self.aux_paths.first()?;
-        let fuser_path = self.aux_paths.get(1)?;
-        let bn_model = ResolvedLocalModel {
-            id: "bengaliai-whisper-medium".to_string(),
-            name: "Bengali.AI Whisper Medium (Q8_0)".to_string(),
-            path: self.path.clone(),
-            aux_paths: Vec::new(),
-            inference: BENGALIAI_INFERENCE,
-        };
-        let en_model = ResolvedLocalModel {
-            id: "large-v3-turbo-q5_0".to_string(),
-            name: "Whisper Large v3 Turbo (Q5_0)".to_string(),
-            path: en_path.clone(),
-            aux_paths: Vec::new(),
-            inference: CODE_SWITCH_INFERENCE,
-        };
-        Some((bn_model, en_model, fuser_path.as_path()))
-    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -136,8 +108,6 @@ pub struct ModelDownloadProgress {
 struct ArtifactSpec {
     filename: &'static str,
     url: &'static str,
-    /// Shared artifacts (e.g. Whisper weights reused by Dual-Pass) are preserved when deleting a composite profile.
-    shared: bool,
 }
 
 struct CatalogSpec {
@@ -146,6 +116,8 @@ struct CatalogSpec {
     size_label: &'static str,
     description: &'static str,
     recommended: bool,
+    estimated_vram_mb: u32,
+    heavy_on_battery: bool,
     artifacts: &'static [ArtifactSpec],
     inference: ModelInferenceProfile,
 }
@@ -186,152 +158,122 @@ const GEMMA4_AUDIO_INFERENCE: ModelInferenceProfile = ModelInferenceProfile {
     default_prompt: None,
 };
 
-const DUAL_PASS_MIXED_SCRIPT_INFERENCE: ModelInferenceProfile = ModelInferenceProfile {
-    role: ModelRole::CodeSwitch,
-    engine: ModelEngine::DualPassWhisperLlama,
-    language: None,
-    supports_timestamps: false,
-    normalize_nfc: true,
-    default_prompt: None,
-};
-
 const TURBO_Q5_ARTIFACTS: &[ArtifactSpec] = &[ArtifactSpec {
     filename: "ggml-large-v3-turbo-q5_0.bin",
     url: "https://huggingface.co/ggerganov/whisper.cpp/resolve/main/ggml-large-v3-turbo-q5_0.bin",
-    shared: false,
 }];
 
 const LARGE_V3_Q5_ARTIFACTS: &[ArtifactSpec] = &[ArtifactSpec {
     filename: "ggml-large-v3-q5_0.bin",
     url: "https://huggingface.co/ggerganov/whisper.cpp/resolve/main/ggml-large-v3-q5_0.bin",
-    shared: false,
 }];
 
 const BENGALIAI_Q8_ARTIFACTS: &[ArtifactSpec] = &[ArtifactSpec {
     filename: "bengaliai-whisper-medium.bin",
     url: "https://huggingface.co/SayedShaun/bengali-whisper-medium-ggml/resolve/main/ggml-model-q8_0.bin",
-    shared: false,
 }];
 
 const BENGALIAI_F16_ARTIFACTS: &[ArtifactSpec] = &[ArtifactSpec {
     filename: "bengaliai-whisper-medium-f16.bin",
     url: "https://huggingface.co/SayedShaun/bengali-whisper-medium-ggml/resolve/main/ggml-model-f16.bin",
-    shared: false,
 }];
 
 const DISTIL_V35_ARTIFACTS: &[ArtifactSpec] = &[ArtifactSpec {
     filename: "ggml-distil-large-v3.5.bin",
     url: "https://huggingface.co/distil-whisper/distil-large-v3.5-ggml/resolve/main/ggml-model.bin",
-    shared: false,
 }];
 
 const SMALL_EN_ARTIFACTS: &[ArtifactSpec] = &[ArtifactSpec {
     filename: "ggml-small.en-q5_1.bin",
     url: "https://huggingface.co/ggerganov/whisper.cpp/resolve/main/ggml-small.en-q5_1.bin",
-    shared: false,
 }];
 
 const GEMMA4_E2B_ARTIFACTS: &[ArtifactSpec] = &[
     ArtifactSpec {
         filename: "gemma-4-E2B-it-Q4_0.gguf",
         url: "https://huggingface.co/ggml-org/gemma-4-E2B-it-GGUF/resolve/main/gemma-4-E2B-it-Q4_0.gguf",
-        shared: false,
     },
     ArtifactSpec {
         filename: "mmproj-gemma-4-E2B-it-Q8_0.gguf",
         url: "https://huggingface.co/ggml-org/gemma-4-E2B-it-GGUF/resolve/main/mmproj-gemma-4-E2B-it-Q8_0.gguf",
-        shared: false,
-    },
-];
-
-const DUAL_PASS_MIXED_SCRIPT_ARTIFACTS: &[ArtifactSpec] = &[
-    ArtifactSpec {
-        filename: "bengaliai-whisper-medium.bin",
-        url: "https://huggingface.co/SayedShaun/bengali-whisper-medium-ggml/resolve/main/ggml-model-q8_0.bin",
-        shared: true,
-    },
-    ArtifactSpec {
-        filename: "ggml-large-v3-turbo-q5_0.bin",
-        url: "https://huggingface.co/ggerganov/whisper.cpp/resolve/main/ggml-large-v3-turbo-q5_0.bin",
-        shared: true,
-    },
-    ArtifactSpec {
-        filename: "Qwen3-1.7B-Q4_K_M.gguf",
-        url: "https://huggingface.co/ggml-org/Qwen3-1.7B-GGUF/resolve/main/Qwen3-1.7B-Q4_K_M.gguf",
-        shared: false,
     },
 ];
 
 const CATALOG: &[CatalogSpec] = &[
     CatalogSpec {
         id: "large-v3-turbo-q5_0",
-        name: "Whisper Large v3 Turbo (Q5_0)",
-        size_label: "~574 MB",
-        description: "Fastest Vulkan GPU speed with Bangladeshi বাংলা + English code-switching.",
+        name: "whisper large v3 turbo (q5_0)",
+        size_label: "~574 mb",
+        description: "fastest vulkan gpu speed with bangladeshi বাংলা + english code-switching.",
         recommended: true,
+        estimated_vram_mb: 950,
+        heavy_on_battery: false,
         artifacts: TURBO_Q5_ARTIFACTS,
         inference: CODE_SWITCH_INFERENCE,
     },
     CatalogSpec {
         id: "gemma-4-e2b-audio",
-        name: "Gemma 4 E2B-it (Mixed-Script Speech-LLM)",
-        size_label: "~3.2 GB",
-        description: "Single-pass Speech-LLM (Apache-2.0) for promptable বাংলা + English Mixed-Script dictation with punctuation via on-demand llama-server Vulkan.",
+        name: "gemma 4 e2b-it (mixed-script speech-llm)",
+        size_label: "~3.2 gb",
+        description: "single-pass speech-llm (apache-2.0) for promptable বাংলা + english mixed-script dictation with punctuation via on-demand llama-server vulkan.",
         recommended: false,
+        estimated_vram_mb: 3800,
+        heavy_on_battery: true,
         artifacts: GEMMA4_E2B_ARTIFACTS,
         inference: GEMMA4_AUDIO_INFERENCE,
     },
     CatalogSpec {
-        id: "dual-pass-mixed-script",
-        name: "Dual-Pass Mixed-Script (Bengali.AI + Turbo + Qwen3)",
-        size_label: "~2.6 GB",
-        description: "Combines Bengali.AI (Bangla) + Whisper Turbo (English) and fuses both drafts with Qwen3-1.7B into punctuated Mixed-Script dictation.",
-        recommended: false,
-        artifacts: DUAL_PASS_MIXED_SCRIPT_ARTIFACTS,
-        inference: DUAL_PASS_MIXED_SCRIPT_INFERENCE,
-    },
-    CatalogSpec {
         id: "large-v3-q5_0",
-        name: "Whisper Large v3 (Q5_0)",
-        size_label: "~1.08 GB",
-        description: "Highest multilingual accuracy for complex Bengali + English meetings.",
+        name: "whisper large v3 (q5_0)",
+        size_label: "~1.08 gb",
+        description: "highest multilingual accuracy for complex bengali + english meetings.",
         recommended: false,
+        estimated_vram_mb: 1550,
+        heavy_on_battery: true,
         artifacts: LARGE_V3_Q5_ARTIFACTS,
         inference: CODE_SWITCH_INFERENCE,
     },
     CatalogSpec {
         id: "bengaliai-whisper-medium",
-        name: "Bengali.AI Whisper Medium (Q8_0)",
-        size_label: "~823 MB",
-        description: "Near-lossless conversational Bangladeshi বাংলা fine-tune (dictation only; Bangla script).",
+        name: "bengali.ai whisper medium (q8_0)",
+        size_label: "~823 mb",
+        description: "near-lossless conversational bangladeshi বাংলা fine-tune (dictation only; bangla script).",
         recommended: false,
+        estimated_vram_mb: 1200,
+        heavy_on_battery: false,
         artifacts: BENGALIAI_Q8_ARTIFACTS,
         inference: BENGALIAI_INFERENCE,
     },
     CatalogSpec {
         id: "bengaliai-whisper-medium-f16",
-        name: "Bengali.AI Whisper Medium (FP16)",
-        size_label: "~1.53 GB",
-        description: "Unquantized FP16 conversational Bangladeshi বাংলা fine-tune (dictation only; Bangla script).",
+        name: "bengali.ai whisper medium (fp16)",
+        size_label: "~1.53 gb",
+        description: "unquantized fp16 conversational bangladeshi বাংলা fine-tune (dictation only; bangla script).",
         recommended: false,
+        estimated_vram_mb: 2000,
+        heavy_on_battery: true,
         artifacts: BENGALIAI_F16_ARTIFACTS,
         inference: BENGALIAI_INFERENCE,
     },
     CatalogSpec {
         id: "distil-large-v3.5",
-        name: "Distil-Whisper Large v3.5 (FP16)",
-        size_label: "~1.52 GB",
-        description: "Fastest high-accuracy conversational English on Vulkan GPU (2 decoder layers).",
+        name: "distil-whisper large v3.5 (fp16)",
+        size_label: "~1.52 gb",
+        description: "fastest high-accuracy conversational english on vulkan gpu (2 decoder layers).",
         recommended: false,
+        estimated_vram_mb: 1950,
+        heavy_on_battery: true,
         artifacts: DISTIL_V35_ARTIFACTS,
         inference: ENGLISH_INFERENCE,
     },
     CatalogSpec {
         id: "small-en-q5_1",
-        name: "Whisper Small.en (Q5_1)",
-        size_label: "~190 MB",
-        description: "Lightweight fast English model for CPU or low-VRAM machines.",
+        name: "whisper small.en (q5_1)",
+        size_label: "~190 mb",
+        description: "lightweight fast english model for cpu or low-vram machines.",
         recommended: false,
+        estimated_vram_mb: 420,
+        heavy_on_battery: false,
         artifacts: SMALL_EN_ARTIFACTS,
         inference: ENGLISH_INFERENCE,
     },
@@ -347,6 +289,35 @@ fn find_spec(model_id: &str) -> Option<&'static CatalogSpec> {
 
 pub fn is_known_model_id(model_id: &str) -> bool {
     find_spec(model_id).is_some()
+}
+
+pub fn estimated_vram_mb(model_id: &str) -> u32 {
+    find_spec(model_id)
+        .map(|spec| spec.estimated_vram_mb)
+        .unwrap_or(1100)
+}
+
+/// Resolve a lighter installed local model for Battery Saver without violating `ModelRole`:
+/// Bangla/CodeSwitch profiles never fall back to English-only `small-en-q5_1`.
+pub fn lighter_battery_fallback(
+    current_model_id: &str,
+    installed_ids: &[String],
+) -> Option<String> {
+    let spec = find_spec(current_model_id)?;
+    if !spec.heavy_on_battery {
+        return None;
+    }
+
+    let candidates: &[&str] = match spec.inference.role {
+        ModelRole::EnglishOnly => &["small-en-q5_1", "large-v3-turbo-q5_0"],
+        ModelRole::CodeSwitch => &["large-v3-turbo-q5_0", "bengaliai-whisper-medium"],
+        ModelRole::BanglaOnly => &["bengaliai-whisper-medium", "large-v3-turbo-q5_0"],
+    };
+
+    candidates
+        .iter()
+        .find(|&&cand| cand != current_model_id && installed_ids.iter().any(|id| id == cand))
+        .map(|&cand| cand.to_string())
 }
 
 fn check_spec_installed(
@@ -385,14 +356,14 @@ pub fn resolve_dictation_model(
 ) -> Result<ResolvedLocalModel, String> {
     let spec = find_spec(model_id).ok_or_else(|| {
         format!(
-            "Local model '{model_id}' is not in the catalog. Select a model in Settings → Local Offline Models."
+            "local model '{model_id}' is not in the catalog. select a model in settings → local offline models."
         )
     })?;
 
     let (installed, _) = check_spec_installed(data_dir, spec, gpu_backend);
     if !installed {
         return Err(format!(
-            "Local model '{}' is not downloaded yet for the selected GPU backend. Open Settings → Local Offline Models to download it.",
+            "local model '{}' is not downloaded yet for the selected gpu backend. open settings → local offline models to download it.",
             spec.name
         ));
     }
@@ -419,12 +390,12 @@ pub fn resolve_meeting_model(
 ) -> Result<ResolvedLocalModel, String> {
     let spec = find_spec(model_id).ok_or_else(|| {
         format!(
-            "Local model '{model_id}' is not in the catalog. Select a model in Settings → Local Offline Models."
+            "local model '{model_id}' is not in the catalog. select a model in settings → local offline models."
         )
     })?;
     if !spec.inference.supports_timestamps {
         return Err(format!(
-            "{} does not support segment timestamps required for Meeting Sessions. Switch to Whisper Large v3 Turbo (Q5_0) or Whisper Large v3 (Q5_0) in Settings.",
+            "{} does not support segment timestamps required for meeting sessions. switch to whisper large v3 turbo (q5_0) or whisper large v3 (q5_0) in settings.",
             spec.name
         ));
     }
@@ -459,9 +430,6 @@ pub fn delete_model(data_dir: &Path, model_id: &str) -> Result<(), String> {
         find_spec(model_id).ok_or_else(|| format!("Unknown model id '{model_id}'."))?;
     let dir = models_dir(data_dir);
     for artifact in spec.artifacts {
-        if artifact.shared {
-            continue;
-        }
         let path = dir.join(artifact.filename);
         if path.exists() {
             fs::remove_file(&path)
@@ -646,15 +614,32 @@ mod tests {
     fn every_catalog_model_is_directly_downloadable_with_explicit_role() {
         let dir = unique_temp_dir("catalog");
         let entries = list_models(&dir, GpuBackend::Vulkan);
-        assert_eq!(entries.len(), 8);
+        assert_eq!(entries.len(), 7);
         assert!(entries
             .iter()
             .all(|m| m.download_url.starts_with("https://huggingface.co/")));
+        for entry in &entries {
+            assert!(
+                !entry.name.chars().any(|c| c.is_ascii_uppercase()),
+                "model name must be lowercase: {}",
+                entry.name
+            );
+            assert!(
+                !entry.size_label.chars().any(|c| c.is_ascii_uppercase()),
+                "model size_label must be lowercase: {}",
+                entry.size_label
+            );
+            assert!(
+                !entry.description.chars().any(|c| c.is_ascii_uppercase()),
+                "model description must be lowercase: {}",
+                entry.description
+            );
+        }
 
         let ids: Vec<&str> = entries.iter().map(|m| m.id.as_str()).collect();
         assert!(ids.contains(&"large-v3-turbo-q5_0"));
         assert!(ids.contains(&"gemma-4-e2b-audio"));
-        assert!(ids.contains(&"dual-pass-mixed-script"));
+        assert!(!ids.contains(&"dual-pass-mixed-script"));
         assert!(ids.contains(&"large-v3-q5_0"));
         assert!(ids.contains(&"bengaliai-whisper-medium"));
         assert!(ids.contains(&"bengaliai-whisper-medium-f16"));
@@ -696,7 +681,7 @@ mod tests {
     }
 
     #[test]
-    fn gemma4_and_dual_pass_require_all_artifacts_and_llama_runtime() {
+    fn gemma4_requires_all_artifacts_and_llama_runtime() {
         let dir = unique_temp_dir("llama_profiles");
         let mdir = models_dir(&dir);
         fs::create_dir_all(&mdir).unwrap();
@@ -714,27 +699,6 @@ mod tests {
         assert!(model_p.ends_with("gemma-4-E2B-it-Q4_0.gguf"));
         assert!(mmproj_p.ends_with("mmproj-gemma-4-E2B-it-Q8_0.gguf"));
         assert!(resolve_meeting_model(&dir, "gemma-4-e2b-audio").is_err());
-
-        // Dual-Pass Mixed-Script requires BN Whisper + Turbo Whisper + Qwen3 fuser + runtime
-        fs::write(mdir.join("bengaliai-whisper-medium.bin"), b"bn").unwrap();
-        fs::write(mdir.join("ggml-large-v3-turbo-q5_0.bin"), b"en").unwrap();
-        fs::write(mdir.join("Qwen3-1.7B-Q4_K_M.gguf"), b"q3").unwrap();
-
-        let dp =
-            resolve_dictation_model(&dir, "dual-pass-mixed-script", GpuBackend::Vulkan).unwrap();
-        assert_eq!(dp.inference.engine, ModelEngine::DualPassWhisperLlama);
-        let (bn_m, en_m, fuser_p) = dp.dual_pass_components().expect("dual pass components");
-        assert_eq!(bn_m.inference.language, Some("bn"));
-        assert!(bn_m.inference.no_timestamps());
-        assert_eq!(en_m.inference.role, ModelRole::CodeSwitch);
-        assert!(fuser_p.ends_with("Qwen3-1.7B-Q4_K_M.gguf"));
-        assert!(resolve_meeting_model(&dir, "dual-pass-mixed-script").is_err());
-
-        // Deleting dual-pass preserves shared Whisper models
-        delete_model(&dir, "dual-pass-mixed-script").unwrap();
-        assert!(!mdir.join("Qwen3-1.7B-Q4_K_M.gguf").exists());
-        assert!(mdir.join("bengaliai-whisper-medium.bin").is_file());
-        assert!(mdir.join("ggml-large-v3-turbo-q5_0.bin").is_file());
 
         let _ = fs::remove_dir_all(&dir);
     }
@@ -755,7 +719,7 @@ mod tests {
             // Even before downloading, Meeting Sessions must reject non-timestamped models up front.
             let uninstalled_meeting_err = resolve_meeting_model(&dir, id).unwrap_err();
             assert!(uninstalled_meeting_err.contains("timestamps"));
-            assert!(uninstalled_meeting_err.contains("Whisper Large v3 Turbo"));
+            assert!(uninstalled_meeting_err.contains("whisper large v3 turbo"));
 
             fs::write(mdir.join(filename), b"ggml-bn").unwrap();
 
@@ -770,7 +734,7 @@ mod tests {
 
             let meeting_err = resolve_meeting_model(&dir, id).unwrap_err();
             assert!(meeting_err.contains("timestamps"));
-            assert!(meeting_err.contains("Whisper Large v3 Turbo"));
+            assert!(meeting_err.contains("whisper large v3 turbo"));
         }
 
         let _ = fs::remove_dir_all(&dir);
@@ -805,5 +769,80 @@ mod tests {
         );
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn battery_fallback_respects_model_role_and_vram_estimates_match_catalog() {
+        assert_eq!(estimated_vram_mb("small-en-q5_1"), 420);
+        assert_eq!(estimated_vram_mb("large-v3-turbo-q5_0"), 950);
+        assert_eq!(estimated_vram_mb("gemma-4-e2b-audio"), 3800);
+        assert_eq!(estimated_vram_mb("unknown-model"), 1100);
+
+        // Non-heavy models never trigger fallback
+        let all_installed = vec![
+            "small-en-q5_1".to_string(),
+            "large-v3-turbo-q5_0".to_string(),
+            "bengaliai-whisper-medium".to_string(),
+        ];
+        assert_eq!(
+            lighter_battery_fallback("large-v3-turbo-q5_0", &all_installed),
+            None
+        );
+
+        // CodeSwitch prefers turbo, then bengaliai-medium, NEVER small-en
+        assert_eq!(
+            lighter_battery_fallback("gemma-4-e2b-audio", &all_installed).as_deref(),
+            Some("large-v3-turbo-q5_0")
+        );
+        assert_eq!(
+            lighter_battery_fallback(
+                "large-v3-q5_0",
+                &[
+                    "small-en-q5_1".to_string(),
+                    "bengaliai-whisper-medium".to_string(),
+                ]
+            )
+            .as_deref(),
+            Some("bengaliai-whisper-medium")
+        );
+        assert_eq!(
+            lighter_battery_fallback("large-v3-q5_0", &["small-en-q5_1".to_string()]),
+            None
+        );
+
+        // BanglaOnly prefers bengaliai-medium, then turbo, NEVER small-en
+        assert_eq!(
+            lighter_battery_fallback("bengaliai-whisper-medium-f16", &all_installed).as_deref(),
+            Some("bengaliai-whisper-medium")
+        );
+        assert_eq!(
+            lighter_battery_fallback(
+                "bengaliai-whisper-medium-f16",
+                &[
+                    "small-en-q5_1".to_string(),
+                    "large-v3-turbo-q5_0".to_string(),
+                ]
+            )
+            .as_deref(),
+            Some("large-v3-turbo-q5_0")
+        );
+        assert_eq!(
+            lighter_battery_fallback(
+                "bengaliai-whisper-medium-f16",
+                &["small-en-q5_1".to_string()]
+            ),
+            None
+        );
+
+        // EnglishOnly prefers small-en, then turbo
+        assert_eq!(
+            lighter_battery_fallback("distil-large-v3.5", &all_installed).as_deref(),
+            Some("small-en-q5_1")
+        );
+        assert_eq!(
+            lighter_battery_fallback("distil-large-v3.5", &["large-v3-turbo-q5_0".to_string()])
+                .as_deref(),
+            Some("large-v3-turbo-q5_0")
+        );
     }
 }

@@ -29,12 +29,28 @@ A cataloged offline speech model together with its download source, intended lan
 _Avoid_: Checkpoint, weight file, model preset
 
 **Local LLM Worker**:
-An isolated, on-demand `llama-server` (Vulkan) child process used for offline Speech-LLM transcription (**Gemma 4 E2B-it**) and **Dual-Pass Fusion**, managed under the same inactivity unload timer as the **Local GPU Worker** so the discrete GPU returns to 0 MB VRAM idle sleep.
+An isolated, on-demand `llama-server` (Vulkan/CUDA) child process used for offline Speech-LLM transcription (**Gemma 4 E2B-it**), managed under the same inactivity unload timer as the **Local GPU Worker** so the discrete GPU returns to 0 MB VRAM idle sleep.
 _Avoid_: LLM daemon, inference server
 
-**Dual-Pass Fusion**:
-An offline **Dictation** pipeline that transcribes one clip with both a Bangladeshi Bengali specialist model and a multilingual English-capable Whisper model, then fuses both drafts with a small local LLM into punctuated **Mixed-Script Output**.
-_Avoid_: Ensemble, post-processing hack
+**Output Style**:
+The selectable script formatting mode applied to **Dictation** transcripts: `mixed script` (`বাংলা` + English), `clean bangla` (pure `বাংলা`), or `romanized` (Latin-script phonetic Bengali).
+_Avoid_: Transliteration mode, script preset, language style
+
+**Cursor Mode**:
+Context-aware **Dictation** adaptation that detects the active foreground Windows application and adjusts tone, brevity, and filler-word stripping (`um`, `uh`, `মানে`, `basically`) for chat, documents, or email.
+_Avoid_: App profile, smart formatting, context prompt
+
+**Battery Saver**:
+Power-aware routing that detects when the laptop is running on battery and favors cloud or lighter **Model Profiles** to prevent discrete GPU thermal throttling.
+_Avoid_: Eco mode, low-power mode, power profile
+
+**Meeting Moments**:
+Structured highlights extracted on demand from a speaker-labeled **Meeting Session** transcript, surfacing action items, decisions, and clickable timestamped jumps.
+_Avoid_: Summary, meeting notes, AI recap
+
+**Phonetic Keyboard**:
+Kotha's system-wide Avro/Ridmik-style Bengali typing engine driven by a low-level Windows keyboard hook that converts typed Latin words into Unicode `বাংলা` at word boundaries across any application.
+_Avoid_: IME, input method, transliterator, Avro clone
 
 ## Interface
 

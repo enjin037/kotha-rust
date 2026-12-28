@@ -31,7 +31,7 @@ export function InfoBar({ severity, message, action, onDismiss }: InfoBarProps) 
           type="button"
           className="info-bar-dismiss"
           onClick={onDismiss}
-          aria-label="Dismiss message"
+          aria-label="dismiss message"
         >
           <DismissIcon size={14} />
         </button>
