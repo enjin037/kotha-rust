@@ -205,3 +205,22 @@ export function ArrowRightIcon({ size = 14, ...props }: IconProps) {
     </svg>
   );
 }
+
+export function SparklesIcon({ size = 14, ...props }: IconProps) {
+  return (
+    <svg {...baseProps(size, props)}>
+      <path
+        d="M10 2.5 11.45 7.05 16 8.5 11.45 9.95 10 14.5 8.55 9.95 4 8.5 8.55 7.05 10 2.5Z"
+        stroke="currentColor"
+        strokeWidth="1.45"
+        strokeLinejoin="round"
+      />
+      <path
+        d="M15.25 13v3M13.75 14.5h3"
+        stroke="currentColor"
+        strokeWidth="1.4"
+        strokeLinecap="round"
+      />
+    </svg>
+  );
+}

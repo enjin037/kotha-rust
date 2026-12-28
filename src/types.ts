@@ -93,6 +93,54 @@ export interface MeetingProgressEvent {
   percent: number | null;
 }
 
+export interface MeetingAudioProbe {
+  durationSec: number;
+  durationLabel: string;
+  fileSizeBytes: number;
+  estimatedVramMb: number;
+  vramLabel: string;
+}
+
+export interface SpeakerShare {
+  speaker: string;
+  durationSec: number;
+  sharePercent: number;
+  turnCount: number;
+}
+
+export interface SpeakerTimelineSpan {
+  speaker: string;
+  startSec: number;
+  endSec: number;
+  startPercent: number;
+  widthPercent: number;
+}
+
+export interface MeetingSpeakerTimeline {
+  totalDurationSec: number;
+  speakers: SpeakerShare[];
+  spans: SpeakerTimelineSpan[];
+}
+
+export interface MeetingMomentItem {
+  text: string;
+  timestamp: string | null;
+  speaker: string | null;
+}
+
+export interface MeetingJumpItem {
+  timestamp: string;
+  speaker: string | null;
+  summary: string;
+}
+
+export interface MeetingMomentsResult {
+  actionItems: MeetingMomentItem[];
+  decisions: MeetingMomentItem[];
+  jumps: MeetingJumpItem[];
+  source: string;
+}
+
 export interface MeetingJobResult {
   outputPath: string;
   polishedPath: string | null;
@@ -101,6 +149,7 @@ export interface MeetingJobResult {
   speakerCount: number;
   segmentCount: number;
   mode: string;
+  timeline: MeetingSpeakerTimeline;
 }
 
 export interface UpdateCheckResult {
