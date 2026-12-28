@@ -8,10 +8,10 @@ function run(label, cmd, args, options = {}) {
 }
 
 const isWin = process.platform === "win32";
-const npmCmd = isWin ? "cmd.exe" : "npx";
-const tscArgs = isWin ? ["/c", "npx", "tsc", "--noEmit"] : ["tsc", "--noEmit"];
+const npmCmd = isWin ? "cmd.exe" : "npm";
+const buildArgs = isWin ? ["/c", "npm", "run", "build"] : ["run", "build"];
 
-run("TypeScript typecheck (tsc --noEmit)", npmCmd, tscArgs, { cwd: REPO_ROOT });
+run("TypeScript + Vite production build (npm run build)", npmCmd, buildArgs, { cwd: REPO_ROOT });
 run("Secret guardrail unit tests", process.execPath, ["--test", "scripts/check-secrets.test.mjs"], {
   cwd: REPO_ROOT,
 });
