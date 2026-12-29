@@ -531,6 +531,15 @@ export function SettingsView({
               >
                 battery saver · {settings.batterySaver ? "on" : "off"}
               </button>
+              <button
+                type="button"
+                className={`tactile-chip chip-sm ${settings.englishSpellFix ? "is-active" : ""}`}
+                onClick={() => patchSettings({ englishSpellFix: !settings.englishSpellFix })}
+                disabled={saving}
+                title="latin-only spell corrector for local whisper dictation (never modifies বাংলা words)"
+              >
+                english spell fix · {settings.englishSpellFix ? "on" : "off"}
+              </button>
             </div>
           </div>
         </div>

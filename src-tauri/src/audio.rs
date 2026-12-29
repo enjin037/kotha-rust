@@ -179,24 +179,34 @@ pub fn select_input_device_name(preferred: Option<&str>, available: &[String]) -
 pub struct AudioRecorder {
     stop_flag: Arc<AtomicBool>,
     recorded_16k: Arc<Mutex<Vec<f32>>>,
+    pcm_tx_shared: Arc<Mutex<Option<UnboundedSender<Vec<u8>>>>>,
+    f32_tx_shared: Arc<Mutex<Option<UnboundedSender<Vec<f32>>>>>,
+    chunk_buf: Arc<Mutex<Vec<f32>>>,
     thread: Option<JoinHandle<()>>,
 }
 
 impl AudioRecorder {
     /// Start capturing from the preferred (or default) input device, streaming 16 kHz PCM16 chunks
-    /// into `pcm_tx`, emitting ~20 Hz RMS levels via `level_cb`, and buffering the full
-    /// 16 kHz mono recording in memory.
+    /// into `pcm_tx` (Cloud Live), optional 16 kHz f32 frames into `f32_tx` (Chunked Local Streaming),
+    /// emitting ~20 Hz RMS levels via `level_cb`, and buffering the full 16 kHz mono recording in memory.
     pub fn start_with_device(
         preferred_device: Option<&str>,
         pcm_tx: Option<UnboundedSender<Vec<u8>>>,
+        f32_tx: Option<UnboundedSender<Vec<f32>>>,
         level_cb: Option<Arc<dyn Fn(f32) + Send + Sync>>,
     ) -> Result<Self, String> {
         let stop_flag = Arc::new(AtomicBool::new(false));
         let recorded_16k = Arc::new(Mutex::new(Vec::<f32>::new()));
+        let pcm_tx_shared = Arc::new(Mutex::new(pcm_tx));
+        let f32_tx_shared = Arc::new(Mutex::new(f32_tx));
+        let chunk_buf = Arc::new(Mutex::new(Vec::<f32>::with_capacity(CHUNK_SAMPLES_16K * 2)));
 
         let (ready_tx, ready_rx) = std::sync::mpsc::channel::<Result<(), String>>();
         let stop_clone = Arc::clone(&stop_flag);
         let recorded_clone = Arc::clone(&recorded_16k);
+        let pcm_tx_clone = Arc::clone(&pcm_tx_shared);
+        let f32_tx_clone = Arc::clone(&f32_tx_shared);
+        let chunk_buf_clone = Arc::clone(&chunk_buf);
         let preferred_owned = preferred_device
             .map(|s| s.trim().to_string())
             .filter(|s| !s.is_empty());
@@ -239,16 +249,20 @@ impl AudioRecorder {
                 let channels = config.channels as usize;
                 let src_rate = config.sample_rate.0;
 
-                let chunk_buf = Arc::new(Mutex::new(Vec::<f32>::with_capacity(CHUNK_SAMPLES_16K * 2)));
                 let level_meter = Arc::new(Mutex::new(RmsLevelMeter::new()));
 
                 let handle_samples = {
                     let recorded = Arc::clone(&recorded_clone);
-                    let pending = Arc::clone(&chunk_buf);
+                    let pending = Arc::clone(&chunk_buf_clone);
                     let meter_state = Arc::clone(&level_meter);
-                    let tx = pcm_tx.clone();
+                    let pcm_tx_ref = Arc::clone(&pcm_tx_clone);
+                    let f32_tx_ref = Arc::clone(&f32_tx_clone);
+                    let stop_cb = Arc::clone(&stop_clone);
                     let on_level = level_cb.clone();
                     move |interleaved_f32: &[f32]| {
+                        if stop_cb.load(Ordering::Acquire) {
+                            return;
+                        }
                         let resampled = downmix_and_resample_to_mono(
                             interleaved_f32,
                             channels,
@@ -266,12 +280,19 @@ impl AudioRecorder {
                         if let Ok(mut guard) = recorded.lock() {
                             guard.extend_from_slice(&resampled);
                         }
-                        if let Some(sender) = &tx {
-                            if let Ok(mut buf) = pending.lock() {
-                                buf.extend_from_slice(&resampled);
-                                while buf.len() >= CHUNK_SAMPLES_16K {
-                                    let chunk: Vec<f32> = buf.drain(..CHUNK_SAMPLES_16K).collect();
-                                    let _ = sender.send(float32_to_pcm16_bytes(&chunk));
+                        if let Ok(f32_guard) = f32_tx_ref.lock() {
+                            if let Some(sender) = f32_guard.as_ref() {
+                                let _ = sender.send(resampled.clone());
+                            }
+                        }
+                        if let Ok(pcm_guard) = pcm_tx_ref.lock() {
+                            if let Some(sender) = pcm_guard.as_ref() {
+                                if let Ok(mut buf) = pending.lock() {
+                                    buf.extend_from_slice(&resampled);
+                                    while buf.len() >= CHUNK_SAMPLES_16K {
+                                        let chunk: Vec<f32> = buf.drain(..CHUNK_SAMPLES_16K).collect();
+                                        let _ = sender.send(float32_to_pcm16_bytes(&chunk));
+                                    }
                                 }
                             }
                         }
@@ -340,20 +361,25 @@ impl AudioRecorder {
 
                 let _ = ready_tx.send(Ok(()));
 
-                while !stop_clone.load(Ordering::Relaxed) {
+                while !stop_clone.load(Ordering::Acquire) {
                     thread::sleep(std::time::Duration::from_millis(5));
                 }
 
                 drop(stream);
 
-                // Flush any remaining buffered samples (<100ms tail)
-                if let Some(sender) = &pcm_tx {
-                    if let Ok(mut buf) = chunk_buf.lock() {
-                        if !buf.is_empty() {
-                            let tail: Vec<f32> = buf.drain(..).collect();
-                            let _ = sender.send(float32_to_pcm16_bytes(&tail));
+                // Flush any remaining buffered samples if channels were not already closed early.
+                if let Ok(mut pcm_guard) = pcm_tx_clone.lock() {
+                    if let Some(sender) = pcm_guard.take() {
+                        if let Ok(mut buf) = chunk_buf_clone.lock() {
+                            if !buf.is_empty() {
+                                let tail: Vec<f32> = buf.drain(..).collect();
+                                let _ = sender.send(float32_to_pcm16_bytes(&tail));
+                            }
                         }
                     }
+                }
+                if let Ok(mut f32_guard) = f32_tx_clone.lock() {
+                    f32_guard.take();
                 }
             })
             .map_err(|err| format!("Failed to spawn audio thread: {err}"))?;
@@ -362,6 +388,9 @@ impl AudioRecorder {
             Ok(Ok(())) => Ok(Self {
                 stop_flag,
                 recorded_16k,
+                pcm_tx_shared,
+                f32_tx_shared,
+                chunk_buf,
                 thread: Some(thread),
             }),
             Ok(Err(err)) => {
@@ -369,16 +398,36 @@ impl AudioRecorder {
                 Err(err)
             }
             Err(_) => {
-                stop_flag.store(true, Ordering::Relaxed);
+                stop_flag.store(true, Ordering::Release);
                 let _ = thread.join();
                 Err("Timed out initializing microphone input.".to_string())
             }
         }
     }
 
+    /// Immediately signal stop, flush any remaining `< 80 ms` PCM tail, and close streaming
+    /// channels without blocking for OS audio-device teardown so `audioStreamEnd: true` or
+    /// local tail-chunk decoding starts in < 1 ms.
+    pub fn signal_stop_and_close_channels(&self) {
+        self.stop_flag.store(true, Ordering::Release);
+        if let Ok(mut pcm_guard) = self.pcm_tx_shared.lock() {
+            if let Some(sender) = pcm_guard.take() {
+                if let Ok(mut buf) = self.chunk_buf.lock() {
+                    if !buf.is_empty() {
+                        let tail: Vec<f32> = buf.drain(..).collect();
+                        let _ = sender.send(float32_to_pcm16_bytes(&tail));
+                    }
+                }
+            }
+        }
+        if let Ok(mut f32_guard) = self.f32_tx_shared.lock() {
+            f32_guard.take();
+        }
+    }
+
     /// Stop recording and return the full captured 16 kHz mono f32 audio buffer.
     pub fn stop(mut self) -> Vec<f32> {
-        self.stop_flag.store(true, Ordering::Relaxed);
+        self.signal_stop_and_close_channels();
         if let Some(handle) = self.thread.take() {
             let _ = handle.join();
         }
@@ -392,7 +441,7 @@ impl AudioRecorder {
 
 impl Drop for AudioRecorder {
     fn drop(&mut self) {
-        self.stop_flag.store(true, Ordering::Relaxed);
+        self.signal_stop_and_close_channels();
         if let Some(handle) = self.thread.take() {
             let _ = handle.join();
         }

@@ -16,6 +16,7 @@ mod phonetic_hook;
 mod romanize;
 mod secrets;
 mod settings;
+mod spell_correct;
 mod state;
 mod updater;
 mod whisper_worker;
