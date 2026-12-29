@@ -1,5 +1,7 @@
 import type { EngineKind, GpuBackend, TranscriptionMode } from "./types";
 
+export const DEFAULT_LOCAL_MODEL_ID = "large-v3-turbo-q5_0";
+
 export interface InterimWordSplit {
   lead: string;
   tail: string;

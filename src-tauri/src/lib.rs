@@ -16,9 +16,11 @@ mod phonetic_hook;
 mod romanize;
 mod secrets;
 mod settings;
+mod shortcuts;
 mod spell_correct;
 mod state;
 mod updater;
+mod vad;
 mod whisper_worker;
 
 use diarization::DiarizationStatus;
@@ -33,17 +35,14 @@ use settings::{
     AppSettings, OutputStyle, TranscriptionMode, DEFAULT_DICTATION_HOTKEY, DEFAULT_PHONETIC_HOTKEY,
 };
 use state::{DictationState, DictationStatus};
-use std::sync::{
-    atomic::{AtomicBool, Ordering},
-    Mutex,
-};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 use tauri::{
     menu::{CheckMenuItem, Menu, MenuItem, PredefinedMenuItem},
     tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent},
     AppHandle, Emitter, Manager, RunEvent, State, WindowEvent, Wry,
 };
-use tauri_plugin_global_shortcut::{Code, GlobalShortcutExt, Modifiers, Shortcut, ShortcutState};
+use tauri_plugin_global_shortcut::GlobalShortcutExt;
 use updater::{UpdateCheckResult, EVENT_UPDATE_DOWNLOAD_PROGRESS};
 use whisper_worker::{WhisperWorkerManager, WorkerStatusInfo};
 
@@ -63,11 +62,11 @@ fn shutdown_app_resources(app: &AppHandle) {
     let _ = app.global_shortcut().unregister_all();
 }
 
-#[derive(Default)]
-struct ActiveDictationShortcut(Mutex<Option<Shortcut>>);
-
-#[derive(Default)]
-struct ActivePhoneticShortcut(Mutex<Option<Shortcut>>);
+pub(crate) fn toggle_phonetic_keyboard_from_shortcut(app: &AppHandle) {
+    update_settings_from_tray(app, |s| {
+        s.phonetic_keyboard_enabled = !s.phonetic_keyboard_enabled;
+    });
+}
 
 struct TrayMenuHandles {
     toggle_dictation: MenuItem<Wry>,
@@ -203,33 +202,13 @@ fn save_settings(app: AppHandle, new_settings: AppSettings) -> Result<AppSetting
         .map_err(|err| format!("Failed to resolve app config dir: {err}"))?;
     let prev = settings::load_settings(&config_dir).ok();
 
-    let raw_dict = parse_shortcut_string(&new_settings.hotkey)?;
-    let raw_phon = parse_shortcut_string(&new_settings.phonetic_hotkey)?;
-    if raw_dict == raw_phon {
-        return Err(
-            "dictation shortcut and phonetic keyboard shortcut cannot be the same.".to_string(),
-        );
-    }
+    let shortcut_rollback = shortcuts::apply_shortcut_update(
+        &app,
+        &new_settings.hotkey,
+        &new_settings.phonetic_hotkey,
+    )?;
 
     let clean = new_settings.sanitized();
-
-    let prev_active_dict = app
-        .state::<ActiveDictationShortcut>()
-        .0
-        .lock()
-        .ok()
-        .and_then(|g| *g);
-    let prev_active_phon = app
-        .state::<ActivePhoneticShortcut>()
-        .0
-        .lock()
-        .ok()
-        .and_then(|g| *g);
-
-    let next_dict = parse_shortcut_string(&clean.hotkey)?;
-    let next_phon = parse_shortcut_string(&clean.phonetic_hotkey)?;
-    let dictation_hotkey_changed = prev_active_dict != Some(next_dict);
-    let phonetic_hotkey_changed = prev_active_phon != Some(next_phon);
 
     let phonetic_mgr = app.state::<PhoneticKeyboardManager>();
     let (prev_pause_in_code, prev_bangla_digits) = phonetic_mgr.current_config();
@@ -241,40 +220,11 @@ fn save_settings(app: AppHandle, new_settings: AppSettings) -> Result<AppSetting
         .is_none_or(|p| p.launch_on_login != clean.launch_on_login);
     let prev_launch_on_login = prev.as_ref().map(|p| p.launch_on_login).unwrap_or(false);
 
-    let rollback_shortcuts = |app: &AppHandle| {
-        if dictation_hotkey_changed {
-            let _ = apply_dictation_shortcut(app, prev_active_dict);
-        }
-        if phonetic_hotkey_changed {
-            let _ = apply_phonetic_shortcut(app, prev_active_phon);
-        }
-    };
-
-    // When both shortcuts change (including swapping them), unregister both first so they never collide.
-    if dictation_hotkey_changed && phonetic_hotkey_changed {
-        let _ = apply_dictation_shortcut(&app, None);
-        let _ = apply_phonetic_shortcut(&app, None);
-    }
-
-    if dictation_hotkey_changed {
-        if let Err(err) = apply_dictation_shortcut(&app, Some(next_dict)) {
-            rollback_shortcuts(&app);
-            return Err(err);
-        }
-    }
-
-    if phonetic_hotkey_changed {
-        if let Err(err) = apply_phonetic_shortcut(&app, Some(next_phon)) {
-            rollback_shortcuts(&app);
-            return Err(err);
-        }
-    }
-
     phonetic_mgr.sync_config(clean.phonetic_pause_in_code, clean.phonetic_bangla_digits);
     if phonetic_changed {
         if let Err(err) = phonetic_mgr.set_enabled(clean.phonetic_keyboard_enabled) {
             phonetic_mgr.sync_config(prev_pause_in_code, prev_bangla_digits);
-            rollback_shortcuts(&app);
+            shortcut_rollback.rollback(&app);
             return Err(err);
         }
     }
@@ -285,7 +235,7 @@ fn save_settings(app: AppHandle, new_settings: AppSettings) -> Result<AppSetting
                 let _ = phonetic_mgr.set_enabled(prev_phonetic_enabled);
             }
             phonetic_mgr.sync_config(prev_pause_in_code, prev_bangla_digits);
-            rollback_shortcuts(&app);
+            shortcut_rollback.rollback(&app);
             return Err(err);
         }
     }
@@ -300,7 +250,7 @@ fn save_settings(app: AppHandle, new_settings: AppSettings) -> Result<AppSetting
                 let _ = phonetic_mgr.set_enabled(prev_phonetic_enabled);
             }
             phonetic_mgr.sync_config(prev_pause_in_code, prev_bangla_digits);
-            rollback_shortcuts(&app);
+            shortcut_rollback.rollback(&app);
             return Err(err);
         }
     };
@@ -782,334 +732,6 @@ fn setup_tray(app: &tauri::App) -> tauri::Result<()> {
     Ok(())
 }
 
-pub(crate) fn parse_shortcut_string(raw: &str) -> Result<Shortcut, String> {
-    let trimmed = raw.trim();
-    if trimmed.is_empty() {
-        return Err("shortcut string cannot be empty".to_string());
-    }
-
-    let mut modifiers = Modifiers::empty();
-    let mut code: Option<Code> = None;
-
-    for token in trimmed.split('+').map(|part| part.trim()).filter(|p| !p.is_empty()) {
-        let lower = token.to_ascii_lowercase();
-        match lower.as_str() {
-            "ctrl" | "control" => modifiers |= Modifiers::CONTROL,
-            "alt" => modifiers |= Modifiers::ALT,
-            "shift" => modifiers |= Modifiers::SHIFT,
-            "super" | "win" | "meta" | "cmd" => modifiers |= Modifiers::SUPER,
-            other => {
-                let parsed = match other {
-                    "space" => Code::Space,
-                    "tab" => Code::Tab,
-                    "enter" | "return" => Code::Enter,
-                    "backspace" => Code::Backspace,
-                    "delete" | "del" => Code::Delete,
-                    "insert" | "ins" => Code::Insert,
-                    "home" => Code::Home,
-                    "end" => Code::End,
-                    "pageup" | "pgup" => Code::PageUp,
-                    "pagedown" | "pgdn" => Code::PageDown,
-                    "up" | "arrowup" => Code::ArrowUp,
-                    "down" | "arrowdown" => Code::ArrowDown,
-                    "left" | "arrowleft" => Code::ArrowLeft,
-                    "right" | "arrowright" => Code::ArrowRight,
-                    "pause" => Code::Pause,
-                    "scrolllock" => Code::ScrollLock,
-                    "printscreen" | "prtsc" => Code::PrintScreen,
-                    "capslock" => Code::CapsLock,
-                    "backquote" | "grave" | "`" => Code::Backquote,
-                    "minus" | "-" => Code::Minus,
-                    "equal" | "=" => Code::Equal,
-                    "bracketleft" | "[" => Code::BracketLeft,
-                    "bracketright" | "]" => Code::BracketRight,
-                    "backslash" | "\\" => Code::Backslash,
-                    "semicolon" | ";" => Code::Semicolon,
-                    "quote" | "'" => Code::Quote,
-                    "comma" | "," => Code::Comma,
-                    "period" | "." => Code::Period,
-                    "slash" | "/" => Code::Slash,
-                    "numpad0" => Code::Numpad0,
-                    "numpad1" => Code::Numpad1,
-                    "numpad2" => Code::Numpad2,
-                    "numpad3" => Code::Numpad3,
-                    "numpad4" => Code::Numpad4,
-                    "numpad5" => Code::Numpad5,
-                    "numpad6" => Code::Numpad6,
-                    "numpad7" => Code::Numpad7,
-                    "numpad8" => Code::Numpad8,
-                    "numpad9" => Code::Numpad9,
-                    "a" => Code::KeyA,
-                    "b" => Code::KeyB,
-                    "c" => Code::KeyC,
-                    "d" => Code::KeyD,
-                    "e" => Code::KeyE,
-                    "f" => Code::KeyF,
-                    "g" => Code::KeyG,
-                    "h" => Code::KeyH,
-                    "i" => Code::KeyI,
-                    "j" => Code::KeyJ,
-                    "k" => Code::KeyK,
-                    "l" => Code::KeyL,
-                    "m" => Code::KeyM,
-                    "n" => Code::KeyN,
-                    "o" => Code::KeyO,
-                    "p" => Code::KeyP,
-                    "q" => Code::KeyQ,
-                    "r" => Code::KeyR,
-                    "s" => Code::KeyS,
-                    "t" => Code::KeyT,
-                    "u" => Code::KeyU,
-                    "v" => Code::KeyV,
-                    "w" => Code::KeyW,
-                    "x" => Code::KeyX,
-                    "y" => Code::KeyY,
-                    "z" => Code::KeyZ,
-                    "0" => Code::Digit0,
-                    "1" => Code::Digit1,
-                    "2" => Code::Digit2,
-                    "3" => Code::Digit3,
-                    "4" => Code::Digit4,
-                    "5" => Code::Digit5,
-                    "6" => Code::Digit6,
-                    "7" => Code::Digit7,
-                    "8" => Code::Digit8,
-                    "9" => Code::Digit9,
-                    "f1" => Code::F1,
-                    "f2" => Code::F2,
-                    "f3" => Code::F3,
-                    "f4" => Code::F4,
-                    "f5" => Code::F5,
-                    "f6" => Code::F6,
-                    "f7" => Code::F7,
-                    "f8" => Code::F8,
-                    "f9" => Code::F9,
-                    "f10" => Code::F10,
-                    "f11" => Code::F11,
-                    "f12" => Code::F12,
-                    "f13" => Code::F13,
-                    "f14" => Code::F14,
-                    "f15" => Code::F15,
-                    "f16" => Code::F16,
-                    "f17" => Code::F17,
-                    "f18" => Code::F18,
-                    "f19" => Code::F19,
-                    "f20" => Code::F20,
-                    "f21" => Code::F21,
-                    "f22" => Code::F22,
-                    "f23" => Code::F23,
-                    "f24" => Code::F24,
-                    _ => return Err(format!("unsupported shortcut key '{token}'")),
-                };
-                if code.replace(parsed).is_some() {
-                    return Err(format!("multiple key tokens in shortcut '{raw}'"));
-                }
-            }
-        }
-    }
-
-    let key = code.ok_or_else(|| format!("shortcut '{raw}' is missing a trigger key"))?;
-    let mods = if modifiers.is_empty() {
-        None
-    } else {
-        Some(modifiers)
-    };
-    Ok(Shortcut::new(mods, key))
-}
-
-pub(crate) fn shortcut_code_to_win_vk(code: Code) -> Option<u16> {
-    let vk = match code {
-        Code::Space => 0x20,
-        Code::Tab => 0x09,
-        Code::Enter => 0x0D,
-        Code::Backspace => 0x08,
-        Code::Delete => 0x2E,
-        Code::Insert => 0x2D,
-        Code::Home => 0x24,
-        Code::End => 0x23,
-        Code::PageUp => 0x21,
-        Code::PageDown => 0x22,
-        Code::ArrowUp => 0x26,
-        Code::ArrowDown => 0x28,
-        Code::ArrowLeft => 0x25,
-        Code::ArrowRight => 0x27,
-        Code::Pause => 0x13,
-        Code::ScrollLock => 0x91,
-        Code::PrintScreen => 0x2C,
-        Code::CapsLock => 0x14,
-        Code::Backquote => 0xC0,
-        Code::Minus => 0xBD,
-        Code::Equal => 0xBB,
-        Code::BracketLeft => 0xDB,
-        Code::BracketRight => 0xDD,
-        Code::Backslash => 0xDC,
-        Code::Semicolon => 0xBA,
-        Code::Quote => 0xDE,
-        Code::Comma => 0xBC,
-        Code::Period => 0xBE,
-        Code::Slash => 0xBF,
-        Code::Numpad0 => 0x60,
-        Code::Numpad1 => 0x61,
-        Code::Numpad2 => 0x62,
-        Code::Numpad3 => 0x63,
-        Code::Numpad4 => 0x64,
-        Code::Numpad5 => 0x65,
-        Code::Numpad6 => 0x66,
-        Code::Numpad7 => 0x67,
-        Code::Numpad8 => 0x68,
-        Code::Numpad9 => 0x69,
-        Code::KeyA => b'A' as u16,
-        Code::KeyB => b'B' as u16,
-        Code::KeyC => b'C' as u16,
-        Code::KeyD => b'D' as u16,
-        Code::KeyE => b'E' as u16,
-        Code::KeyF => b'F' as u16,
-        Code::KeyG => b'G' as u16,
-        Code::KeyH => b'H' as u16,
-        Code::KeyI => b'I' as u16,
-        Code::KeyJ => b'J' as u16,
-        Code::KeyK => b'K' as u16,
-        Code::KeyL => b'L' as u16,
-        Code::KeyM => b'M' as u16,
-        Code::KeyN => b'N' as u16,
-        Code::KeyO => b'O' as u16,
-        Code::KeyP => b'P' as u16,
-        Code::KeyQ => b'Q' as u16,
-        Code::KeyR => b'R' as u16,
-        Code::KeyS => b'S' as u16,
-        Code::KeyT => b'T' as u16,
-        Code::KeyU => b'U' as u16,
-        Code::KeyV => b'V' as u16,
-        Code::KeyW => b'W' as u16,
-        Code::KeyX => b'X' as u16,
-        Code::KeyY => b'Y' as u16,
-        Code::KeyZ => b'Z' as u16,
-        Code::Digit0 => b'0' as u16,
-        Code::Digit1 => b'1' as u16,
-        Code::Digit2 => b'2' as u16,
-        Code::Digit3 => b'3' as u16,
-        Code::Digit4 => b'4' as u16,
-        Code::Digit5 => b'5' as u16,
-        Code::Digit6 => b'6' as u16,
-        Code::Digit7 => b'7' as u16,
-        Code::Digit8 => b'8' as u16,
-        Code::Digit9 => b'9' as u16,
-        Code::F1 => 0x70,
-        Code::F2 => 0x71,
-        Code::F3 => 0x72,
-        Code::F4 => 0x73,
-        Code::F5 => 0x74,
-        Code::F6 => 0x75,
-        Code::F7 => 0x76,
-        Code::F8 => 0x77,
-        Code::F9 => 0x78,
-        Code::F10 => 0x79,
-        Code::F11 => 0x7A,
-        Code::F12 => 0x7B,
-        Code::F13 => 0x7C,
-        Code::F14 => 0x7D,
-        Code::F15 => 0x7E,
-        Code::F16 => 0x7F,
-        Code::F17 => 0x80,
-        Code::F18 => 0x81,
-        Code::F19 => 0x82,
-        Code::F20 => 0x83,
-        Code::F21 => 0x84,
-        Code::F22 => 0x85,
-        Code::F23 => 0x86,
-        Code::F24 => 0x87,
-        _ => return None,
-    };
-    Some(vk)
-}
-
-fn bind_dictation_shortcut(app: &AppHandle, shortcut: Shortcut) -> Result<(), String> {
-    let trigger_vk = shortcut_code_to_win_vk(shortcut.key);
-    app.global_shortcut()
-        .on_shortcut(shortcut, move |app, _shortcut, event| {
-            if event.state == ShortcutState::Pressed {
-                dictation::handle_dictation_shortcut_pressed(app, trigger_vk);
-            }
-        })
-        .map_err(|err| format!("failed to register dictation hotkey: {err}"))
-}
-
-fn apply_dictation_shortcut(app: &AppHandle, target: Option<Shortcut>) -> Result<(), String> {
-    let state = app.state::<ActiveDictationShortcut>();
-    let mut guard = state
-        .0
-        .lock()
-        .map_err(|_| "dictation shortcut lock poisoned".to_string())?;
-    if *guard == target {
-        return Ok(());
-    }
-    let prev = guard.take();
-    if let Some(prev_shortcut) = prev {
-        let _ = app.global_shortcut().unregister(prev_shortcut);
-    }
-    if let Some(next_shortcut) = target {
-        if let Err(err) = bind_dictation_shortcut(app, next_shortcut) {
-            if let Some(prev_shortcut) = prev {
-                if bind_dictation_shortcut(app, prev_shortcut).is_ok() {
-                    *guard = Some(prev_shortcut);
-                }
-            }
-            return Err(err);
-        }
-        *guard = Some(next_shortcut);
-    }
-    Ok(())
-}
-
-fn register_dictation_hotkey(app: &AppHandle, hotkey_str: &str) -> Result<(), String> {
-    let parsed = parse_shortcut_string(hotkey_str)?;
-    apply_dictation_shortcut(app, Some(parsed))
-}
-
-fn bind_phonetic_shortcut(app: &AppHandle, shortcut: Shortcut) -> Result<(), String> {
-    app.global_shortcut()
-        .on_shortcut(shortcut, |app, _shortcut, event| {
-            if event.state == ShortcutState::Pressed {
-                update_settings_from_tray(app, |s| {
-                    s.phonetic_keyboard_enabled = !s.phonetic_keyboard_enabled;
-                });
-            }
-        })
-        .map_err(|err| format!("failed to register phonetic hotkey: {err}"))
-}
-
-fn apply_phonetic_shortcut(app: &AppHandle, target: Option<Shortcut>) -> Result<(), String> {
-    let state = app.state::<ActivePhoneticShortcut>();
-    let mut guard = state
-        .0
-        .lock()
-        .map_err(|_| "phonetic shortcut lock poisoned".to_string())?;
-    if *guard == target {
-        return Ok(());
-    }
-    let prev = guard.take();
-    if let Some(prev_shortcut) = prev {
-        let _ = app.global_shortcut().unregister(prev_shortcut);
-    }
-    if let Some(next_shortcut) = target {
-        if let Err(err) = bind_phonetic_shortcut(app, next_shortcut) {
-            if let Some(prev_shortcut) = prev {
-                if bind_phonetic_shortcut(app, prev_shortcut).is_ok() {
-                    *guard = Some(prev_shortcut);
-                }
-            }
-            return Err(err);
-        }
-        *guard = Some(next_shortcut);
-    }
-    Ok(())
-}
-
-fn register_phonetic_hotkey(app: &AppHandle, hotkey_str: &str) -> Result<(), String> {
-    let parsed = parse_shortcut_string(hotkey_str)?;
-    apply_phonetic_shortcut(app, Some(parsed))
-}
-
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     tauri::Builder::default()
@@ -1121,8 +743,7 @@ pub fn run() {
         .manage(WhisperWorkerManager::new())
         .manage(LlamaWorkerManager::new())
         .manage(PhoneticKeyboardManager::default())
-        .manage(ActiveDictationShortcut::default())
-        .manage(ActivePhoneticShortcut::default())
+        .manage(shortcuts::ActiveShortcuts::default())
         .manage(AppQuitting::default())
         .plugin(tauri_plugin_global_shortcut::Builder::new().build())
         .plugin(tauri_plugin_dialog::init())
@@ -1143,22 +764,32 @@ pub fn run() {
 
             dictation::position_hud_window(app.handle());
             setup_tray(app)?;
-            if let Err(err) = register_dictation_hotkey(app.handle(), &initial_settings.hotkey) {
+            if let Err(err) =
+                shortcuts::register_dictation_hotkey(app.handle(), &initial_settings.hotkey)
+            {
                 eprintln!(
                     "Warning: could not register dictation shortcut {}: {err}",
                     initial_settings.hotkey
                 );
                 if initial_settings.hotkey != DEFAULT_DICTATION_HOTKEY {
-                    let _ = register_dictation_hotkey(app.handle(), DEFAULT_DICTATION_HOTKEY);
+                    let _ = shortcuts::register_dictation_hotkey(
+                        app.handle(),
+                        DEFAULT_DICTATION_HOTKEY,
+                    );
                 }
             }
-            if let Err(err) = register_phonetic_hotkey(app.handle(), &initial_settings.phonetic_hotkey) {
+            if let Err(err) =
+                shortcuts::register_phonetic_hotkey(app.handle(), &initial_settings.phonetic_hotkey)
+            {
                 eprintln!(
                     "Warning: could not register phonetic shortcut {}: {err}",
                     initial_settings.phonetic_hotkey
                 );
                 if initial_settings.phonetic_hotkey != DEFAULT_PHONETIC_HOTKEY {
-                    let _ = register_phonetic_hotkey(app.handle(), DEFAULT_PHONETIC_HOTKEY);
+                    let _ = shortcuts::register_phonetic_hotkey(
+                        app.handle(),
+                        DEFAULT_PHONETIC_HOTKEY,
+                    );
                 }
             }
             app.state::<PhoneticKeyboardManager>().sync_config(
@@ -1215,64 +846,4 @@ pub fn run() {
                 shutdown_app_resources(app);
             }
         });
-}
-
-#[cfg(test)]
-mod shortcut_tests {
-    use super::*;
-
-    #[test]
-    fn parses_common_shortcut_strings() {
-        assert_eq!(
-            parse_shortcut_string("Ctrl+Alt+B").unwrap(),
-            Shortcut::new(Some(Modifiers::CONTROL | Modifiers::ALT), Code::KeyB)
-        );
-        assert_eq!(
-            parse_shortcut_string("ctrl + shift + b").unwrap(),
-            Shortcut::new(Some(Modifiers::CONTROL | Modifiers::SHIFT), Code::KeyB)
-        );
-        assert_eq!(
-            parse_shortcut_string("Alt+Shift+B").unwrap(),
-            Shortcut::new(Some(Modifiers::ALT | Modifiers::SHIFT), Code::KeyB)
-        );
-        assert_eq!(
-            parse_shortcut_string("F9").unwrap(),
-            Shortcut::new(None, Code::F9)
-        );
-        assert_eq!(
-            parse_shortcut_string("Ctrl+Alt+Space").unwrap(),
-            Shortcut::new(Some(Modifiers::CONTROL | Modifiers::ALT), Code::Space)
-        );
-        assert_eq!(
-            parse_shortcut_string("Pause").unwrap(),
-            Shortcut::new(None, Code::Pause)
-        );
-        assert_eq!(
-            parse_shortcut_string("Insert").unwrap(),
-            Shortcut::new(None, Code::Insert)
-        );
-        assert_eq!(
-            parse_shortcut_string("F24").unwrap(),
-            Shortcut::new(None, Code::F24)
-        );
-        assert_eq!(
-            parse_shortcut_string("Alt+Numpad0").unwrap(),
-            Shortcut::new(Some(Modifiers::ALT), Code::Numpad0)
-        );
-        assert_eq!(
-            parse_shortcut_string("Ctrl+Up").unwrap(),
-            Shortcut::new(Some(Modifiers::CONTROL), Code::ArrowUp)
-        );
-        assert_eq!(shortcut_code_to_win_vk(Code::Space), Some(0x20));
-        assert_eq!(shortcut_code_to_win_vk(Code::F9), Some(0x78));
-        assert_eq!(shortcut_code_to_win_vk(Code::Pause), Some(0x13));
-    }
-
-    #[test]
-    fn rejects_invalid_or_incomplete_shortcut_strings() {
-        assert!(parse_shortcut_string("").is_err());
-        assert!(parse_shortcut_string("Ctrl+Alt").is_err());
-        assert!(parse_shortcut_string("Ctrl+Alt+UnknownKey").is_err());
-        assert!(parse_shortcut_string("Ctrl+A+B").is_err());
-    }
 }
