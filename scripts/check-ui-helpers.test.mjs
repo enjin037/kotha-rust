@@ -4,6 +4,7 @@ import fs from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import {
+  BODY_FONT_PRESETS,
   STAGE_QUOTES,
   findMatchingTurnIndex,
   formatDurationSec,
@@ -13,6 +14,8 @@ import {
   normalizeTimestamp,
   parseTranscriptMarkdown,
   resolveActiveEngineBadge,
+  resolveBodyFontStack,
+  sanitizeCustomFontName,
   splitInterimWords,
 } from "../src/utils.ts";
 
@@ -259,6 +262,41 @@ test("App.css preserves logo, hero headline, and dock stage fonts while using mo
 
   assert.match(css, /\.dock-pill\s*\{[^}]*font-family:\s*var\(--font-display\)/s);
   assert.match(css, /\.editorial-headline\s*\{[^}]*font-family:\s*var\(--font-display\)/s);
+  assert.match(css, /\.editorial-subhead\s*\{[^}]*font-family:\s*var\(--font-display\)/s);
   assert.match(css, /\.dock-brand-en\s*\{[^}]*font-family:\s*var\(--font-brand-en\)/s);
   assert.match(css, /\.dock-brand-bn\s*\{[^}]*font-family:\s*var\(--font-brand-bn\)/s);
+  assert.match(css, /font-family:\s*"Space Grotesk"/);
+  assert.match(css, /font-family:\s*"Outfit"/);
+  assert.match(css, /font-family:\s*"Anek Bangla"/);
+  assert.match(css, /font-family:\s*"AlinurOisheeB1"/);
+});
+
+test("body font presets cover all 6 v0.6.0 options and sanitize custom font names against CSS injection", () => {
+  assert.equal(BODY_FONT_PRESETS.length, 6);
+  const ids = BODY_FONT_PRESETS.map((p) => p.id);
+  assert.deepEqual(ids, [
+    "jakarta-siliguri",
+    "grotesk-siliguri",
+    "outfit-anek",
+    "teknaf-oishee",
+    "nevera-oishee-b1",
+    "system",
+  ]);
+
+  assert.equal(sanitizeCustomFontName("  Inter  "), "Inter");
+  assert.equal(sanitizeCustomFontName('Inter"; background:red; /*'), "Inter backgroundred");
+  assert.equal(sanitizeCustomFontName("   "), null);
+  assert.equal(sanitizeCustomFontName(null), null);
+
+  const defaultStack = resolveBodyFontStack("jakarta-siliguri", null);
+  assert.match(defaultStack, /^"Plus Jakarta Sans", "Hind Siliguri"/);
+
+  const neveraStack = resolveBodyFontStack("nevera-oishee-b1", null);
+  assert.match(neveraStack, /^"Nevera", "AlinurOisheeB1"/);
+
+  const customStack = resolveBodyFontStack("outfit-anek", "JetBrains Mono");
+  assert.match(customStack, /^"JetBrains Mono", "Outfit", "Anek Bangla"/);
+
+  const unknownFallback = resolveBodyFontStack("nonexistent", null);
+  assert.equal(unknownFallback, defaultStack);
 });

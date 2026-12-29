@@ -16,7 +16,7 @@ import type {
   UpdateDownloadProgress,
   WorkerStatusInfo,
 } from "../types";
-import { STAGE_QUOTES, formatHotkeyLabel } from "../utils";
+import { BODY_FONT_PRESETS, STAGE_QUOTES, formatHotkeyLabel } from "../utils";
 import { FolderOpenIcon } from "./Icons";
 import { InfoBar } from "./InfoBar";
 
@@ -125,6 +125,18 @@ export function SettingsView({
   const [checkingUpdate, setCheckingUpdate] = useState<boolean>(false);
   const [updateResult, setUpdateResult] = useState<UpdateCheckResult | null>(null);
   const [updateDownloading, setUpdateDownloading] = useState<UpdateDownloadProgress | null>(null);
+  const [inputDevices, setInputDevices] = useState<string[]>([]);
+  const [customFontInput, setCustomFontInput] = useState<string>(settings.customBodyFont ?? "");
+
+  useEffect(() => {
+    setCustomFontInput(settings.customBodyFont ?? "");
+  }, [settings.customBodyFont]);
+
+  useEffect(() => {
+    invoke<string[]>("list_input_devices")
+      .then((devices) => setInputDevices(devices))
+      .catch(() => {});
+  }, []);
 
   useEffect(() => {
     if (hasApiKey) {
@@ -285,6 +297,24 @@ export function SettingsView({
     } finally {
       setCheckingUpdate(false);
     }
+  }
+
+  async function handleRefreshInputDevices() {
+    try {
+      const devices = await invoke<string[]>("list_input_devices");
+      setInputDevices(devices);
+    } catch (err) {
+      setError(String(err).toLowerCase());
+    }
+  }
+
+  async function handleSaveCustomFont(event: React.FormEvent) {
+    event.preventDefault();
+    const trimmed = customFontInput.trim();
+    await patchSettings(
+      { customBodyFont: trimmed ? trimmed : null },
+      trimmed ? `custom body font set to '${trimmed.toLowerCase()}'.` : "custom body font cleared.",
+    );
   }
 
   async function handleDownloadAndInstallUpdate() {
@@ -903,6 +933,127 @@ export function SettingsView({
               />
             </div>
           )}
+        </div>
+
+        {/* Row 5.5: Appearance & System (Body Font Picker, Microphone Picker, Launch on Login) */}
+        <div className="editorial-row">
+          <div className="editorial-row-main">
+            <div>
+              <div className="editorial-row-title">appearance &amp; system</div>
+              <div className="editorial-row-desc">
+                body font preset (logos, hero quotes &amp; dock stay locked), microphone device, and
+                windows login startup.
+              </div>
+            </div>
+            <div className="editorial-row-actions">
+              <button
+                type="button"
+                className={`tactile-chip chip-sm ${settings.launchOnLogin ? "is-active" : ""}`}
+                onClick={() =>
+                  patchSettings(
+                    { launchOnLogin: !settings.launchOnLogin },
+                    !settings.launchOnLogin
+                      ? "kotha will launch minimized to the tray on windows login."
+                      : "removed kotha from windows login startup.",
+                  )
+                }
+                disabled={saving}
+              >
+                launch on login · {settings.launchOnLogin ? "on" : "off"}
+              </button>
+            </div>
+          </div>
+
+          <div className="editorial-subrow">
+            <span className="mono-caption">body font</span>
+            <div className="editorial-row-actions" role="radiogroup" aria-label="body font preset">
+              {BODY_FONT_PRESETS.map((preset) => {
+                const isActive = settings.bodyFontPreset === preset.id;
+                return (
+                  <button
+                    key={preset.id}
+                    type="button"
+                    role="radio"
+                    aria-checked={isActive}
+                    className={`tactile-chip chip-sm ${isActive ? "is-active" : ""}`}
+                    onClick={() => patchSettings({ bodyFontPreset: preset.id })}
+                    disabled={saving}
+                  >
+                    {preset.label}
+                  </button>
+                );
+              })}
+            </div>
+          </div>
+
+          <form className="inline-disclosure" onSubmit={handleSaveCustomFont}>
+            <input
+              type="text"
+              className="editorial-input"
+              value={customFontInput}
+              onChange={(e) => setCustomFontInput(e.target.value)}
+              placeholder="optional installed windows font (e.g. inter, segoe ui)…"
+              aria-label="custom windows body font"
+            />
+            <button
+              type="submit"
+              className="tactile-chip chip-sm"
+              disabled={saving}
+            >
+              apply font
+            </button>
+            {settings.customBodyFont && (
+              <button
+                type="button"
+                className="tactile-chip chip-sm"
+                onClick={() => {
+                  setCustomFontInput("");
+                  patchSettings({ customBodyFont: null }, "custom body font cleared.");
+                }}
+                disabled={saving}
+              >
+                clear
+              </button>
+            )}
+          </form>
+
+          <div className="editorial-subrow">
+            <span className="mono-caption">microphone</span>
+            <div className="editorial-row-actions">
+              <select
+                className="editorial-select"
+                aria-label="microphone input device"
+                value={settings.inputDeviceName ?? ""}
+                onChange={(e) =>
+                  patchSettings({
+                    inputDeviceName: e.target.value ? e.target.value : null,
+                  })
+                }
+                disabled={saving}
+              >
+                <option value="">system default microphone</option>
+                {settings.inputDeviceName &&
+                  !inputDevices.includes(settings.inputDeviceName) && (
+                    <option value={settings.inputDeviceName}>
+                      {settings.inputDeviceName} (unplugged · falls back to default)
+                    </option>
+                  )}
+                {inputDevices.map((name) => (
+                  <option key={name} value={name}>
+                    {name}
+                  </option>
+                ))}
+              </select>
+              <button
+                type="button"
+                className="tactile-chip chip-sm"
+                onClick={handleRefreshInputDevices}
+                disabled={saving}
+              >
+                refresh
+              </button>
+            </div>
+          </div>
         </div>
 
         {/* Row 6: GitHub Releases Updates */}

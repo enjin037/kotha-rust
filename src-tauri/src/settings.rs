@@ -44,6 +44,29 @@ impl Default for OutputStyle {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum TriggerMode {
+    Toggle,
+    HoldToTalk,
+}
+
+impl Default for TriggerMode {
+    fn default() -> Self {
+        Self::Toggle
+    }
+}
+
+pub const DEFAULT_BODY_FONT_PRESET: &str = "jakarta-siliguri";
+pub const KNOWN_BODY_FONT_PRESETS: &[&str] = &[
+    "jakarta-siliguri",
+    "grotesk-siliguri",
+    "outfit-anek",
+    "teknaf-oishee",
+    "nevera-oishee-b1",
+    "system",
+];
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct AppSettings {
@@ -53,6 +76,10 @@ pub struct AppSettings {
     pub custom_vocabulary: Vec<String>,
     #[serde(default = "default_hotkey")]
     pub hotkey: String,
+    #[serde(default)]
+    pub trigger_mode: TriggerMode,
+    #[serde(default)]
+    pub auto_stop_on_pause: bool,
     #[serde(default = "default_true")]
     pub auto_paste: bool,
     #[serde(default = "default_true")]
@@ -71,10 +98,24 @@ pub struct AppSettings {
     pub active_vocab_packs: Vec<String>,
     #[serde(default)]
     pub battery_saver: bool,
+    #[serde(default = "default_true")]
+    pub english_spell_fix: bool,
     #[serde(default)]
     pub phonetic_keyboard_enabled: bool,
     #[serde(default = "default_phonetic_hotkey")]
     pub phonetic_hotkey: String,
+    #[serde(default = "default_true")]
+    pub phonetic_pause_in_code: bool,
+    #[serde(default = "default_true")]
+    pub phonetic_bangla_digits: bool,
+    #[serde(default = "default_body_font_preset")]
+    pub body_font_preset: String,
+    #[serde(default)]
+    pub custom_body_font: Option<String>,
+    #[serde(default)]
+    pub input_device_name: Option<String>,
+    #[serde(default)]
+    pub launch_on_login: bool,
     #[serde(default)]
     pub meeting_cloud: bool,
     #[serde(default = "default_true")]
@@ -85,14 +126,35 @@ pub struct AppSettings {
     pub meeting_output_dir: Option<String>,
 }
 
+pub const DEFAULT_DICTATION_HOTKEY: &str = "Ctrl+Alt+Space";
+
 fn default_hotkey() -> String {
-    "Ctrl+Alt+Space".to_string()
+    DEFAULT_DICTATION_HOTKEY.to_string()
 }
 
 pub const DEFAULT_PHONETIC_HOTKEY: &str = "Ctrl+Alt+B";
 
 fn default_phonetic_hotkey() -> String {
     DEFAULT_PHONETIC_HOTKEY.to_string()
+}
+
+fn default_body_font_preset() -> String {
+    DEFAULT_BODY_FONT_PRESET.to_string()
+}
+
+fn sanitize_custom_body_font(raw: Option<String>) -> Option<String> {
+    let raw = raw?;
+    let filtered: String = raw
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric() || matches!(c, ' ' | '_' | '-'))
+        .collect();
+    let collapsed = filtered.split_whitespace().collect::<Vec<_>>().join(" ");
+    let truncated: String = collapsed.chars().take(80).collect();
+    if truncated.is_empty() {
+        None
+    } else {
+        Some(truncated)
+    }
 }
 
 fn normalized_hotkey(raw: &str) -> String {
@@ -121,6 +183,8 @@ impl Default for AppSettings {
             mode: TranscriptionMode::Auto,
             custom_vocabulary: Vec::new(),
             hotkey: default_hotkey(),
+            trigger_mode: TriggerMode::Toggle,
+            auto_stop_on_pause: false,
             auto_paste: true,
             restore_clipboard: true,
             local_model_id: default_local_model_id(),
@@ -130,8 +194,15 @@ impl Default for AppSettings {
             cursor_mode_enabled: false,
             active_vocab_packs: Vec::new(),
             battery_saver: false,
+            english_spell_fix: true,
             phonetic_keyboard_enabled: false,
             phonetic_hotkey: default_phonetic_hotkey(),
+            phonetic_pause_in_code: true,
+            phonetic_bangla_digits: true,
+            body_font_preset: default_body_font_preset(),
+            custom_body_font: None,
+            input_device_name: None,
+            launch_on_login: false,
             meeting_cloud: false,
             meeting_diarize: true,
             meeting_polish: false,
@@ -174,14 +245,28 @@ impl AppSettings {
                 default_phonetic_hotkey()
             };
         }
-        if !crate::models::is_known_model_id(self.local_model_id.trim()) {
+        let trimmed_model_id = self.local_model_id.trim();
+        if trimmed_model_id.starts_with("custom:") && trimmed_model_id.len() > "custom:".len() {
+            self.local_model_id = trimmed_model_id.to_string();
+        } else if !crate::models::is_known_model_id(trimmed_model_id) {
             self.local_model_id = default_local_model_id();
         } else {
-            self.local_model_id = self.local_model_id.trim().to_string();
+            self.local_model_id = trimmed_model_id.to_string();
         }
         if self.worker_idle_unload_secs < 30 {
             self.worker_idle_unload_secs = 30;
         }
+        let preset_norm = self.body_font_preset.trim().to_ascii_lowercase();
+        if KNOWN_BODY_FONT_PRESETS.contains(&preset_norm.as_str()) {
+            self.body_font_preset = preset_norm;
+        } else {
+            self.body_font_preset = default_body_font_preset();
+        }
+        self.custom_body_font = sanitize_custom_body_font(self.custom_body_font);
+        self.input_device_name = self
+            .input_device_name
+            .map(|name| name.trim().to_string())
+            .filter(|name| !name.is_empty());
         self.meeting_output_dir = self
             .meeting_output_dir
             .map(|dir| dir.trim().to_string())
@@ -243,6 +328,8 @@ mod tests {
                 "Tauri".to_string(),
             ],
             hotkey: "Ctrl+Alt+Space".to_string(),
+            trigger_mode: TriggerMode::HoldToTalk,
+            auto_stop_on_pause: true,
             auto_paste: true,
             restore_clipboard: false,
             local_model_id: "large-v3-q5_0".to_string(),
@@ -257,8 +344,15 @@ mod tests {
                 "bd_proper_nouns".to_string(),
             ],
             battery_saver: true,
+            english_spell_fix: false,
             phonetic_keyboard_enabled: true,
             phonetic_hotkey: "Ctrl+Shift+B".to_string(),
+            phonetic_pause_in_code: false,
+            phonetic_bangla_digits: false,
+            body_font_preset: "outfit-anek".to_string(),
+            custom_body_font: Some("  Inter\"; color:red; ".to_string()),
+            input_device_name: Some("  USB Microphone  ".to_string()),
+            launch_on_login: true,
             meeting_cloud: true,
             meeting_diarize: false,
             meeting_polish: true,
@@ -267,6 +361,8 @@ mod tests {
 
         let saved = save_settings(&dir, input).expect("save should succeed");
         assert_eq!(saved.custom_vocabulary, vec!["কথা", "বিএনপি", "Tauri"]);
+        assert_eq!(saved.trigger_mode, TriggerMode::HoldToTalk);
+        assert!(saved.auto_stop_on_pause);
         assert!(saved.auto_paste);
         assert!(!saved.restore_clipboard);
         assert_eq!(saved.local_model_id, "large-v3-q5_0");
@@ -275,7 +371,14 @@ mod tests {
         assert!(saved.cursor_mode_enabled);
         assert_eq!(saved.active_vocab_packs, vec!["tech_dev", "bd_proper_nouns"]);
         assert!(saved.battery_saver);
+        assert!(!saved.english_spell_fix);
         assert!(saved.phonetic_keyboard_enabled);
+        assert!(!saved.phonetic_pause_in_code);
+        assert!(!saved.phonetic_bangla_digits);
+        assert_eq!(saved.body_font_preset, "outfit-anek");
+        assert_eq!(saved.custom_body_font.as_deref(), Some("Inter colorred"));
+        assert_eq!(saved.input_device_name.as_deref(), Some("USB Microphone"));
+        assert!(saved.launch_on_login);
         assert!(saved.meeting_cloud);
         assert!(!saved.meeting_diarize);
         assert!(saved.meeting_polish);
@@ -352,8 +455,33 @@ mod tests {
         assert!(loaded.meeting_diarize);
         assert!(!loaded.meeting_polish);
         assert_eq!(loaded.meeting_output_dir, None);
+        assert_eq!(loaded.trigger_mode, TriggerMode::Toggle);
+        assert!(!loaded.auto_stop_on_pause);
+        assert!(loaded.english_spell_fix);
+        assert!(loaded.phonetic_pause_in_code);
+        assert!(loaded.phonetic_bangla_digits);
+        assert_eq!(loaded.body_font_preset, DEFAULT_BODY_FONT_PRESET);
+        assert_eq!(loaded.custom_body_font, None);
+        assert_eq!(loaded.input_device_name, None);
+        assert!(!loaded.launch_on_login);
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn unknown_body_font_preset_and_blank_device_sanitize_cleanly() {
+        let cleaned = AppSettings {
+            body_font_preset: "comic-sans".to_string(),
+            custom_body_font: Some(";;;".to_string()),
+            input_device_name: Some("   ".to_string()),
+            local_model_id: "custom:my-bangla".to_string(),
+            ..AppSettings::default()
+        }
+        .sanitized();
+        assert_eq!(cleaned.body_font_preset, DEFAULT_BODY_FONT_PRESET);
+        assert_eq!(cleaned.custom_body_font, None);
+        assert_eq!(cleaned.input_device_name, None);
+        assert_eq!(cleaned.local_model_id, "custom:my-bangla");
     }
 
     #[test]

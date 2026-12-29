@@ -133,6 +133,48 @@ pub fn downmix_and_resample_to_mono(
     out
 }
 
+/// Return available WASAPI / OS audio input device names (default first, deduplicated).
+pub fn list_input_devices() -> Vec<String> {
+    let host = cpal::default_host();
+    let mut names: Vec<String> = Vec::new();
+    if let Some(default_dev) = host.default_input_device() {
+        if let Ok(name) = default_dev.name() {
+            let trimmed = name.trim();
+            if !trimmed.is_empty() {
+                names.push(trimmed.to_string());
+            }
+        }
+    }
+    if let Ok(devices) = host.input_devices() {
+        for dev in devices {
+            if let Ok(name) = dev.name() {
+                let trimmed = name.trim();
+                if !trimmed.is_empty() && !names.iter().any(|existing| existing == trimmed) {
+                    names.push(trimmed.to_string());
+                }
+            }
+        }
+    }
+    names
+}
+
+/// Resolve a user's preferred microphone against currently connected devices.
+/// Returns `None` when the preferred device is unset or unplugged so capture
+/// falls back cleanly to the Windows system default input device.
+pub fn select_input_device_name(preferred: Option<&str>, available: &[String]) -> Option<String> {
+    let target = preferred?.trim();
+    if target.is_empty() {
+        return None;
+    }
+    if let Some(exact) = available.iter().find(|name| name.as_str() == target) {
+        return Some(exact.clone());
+    }
+    available
+        .iter()
+        .find(|name| name.eq_ignore_ascii_case(target))
+        .cloned()
+}
+
 /// Handle to an active microphone capture thread.
 pub struct AudioRecorder {
     stop_flag: Arc<AtomicBool>,
@@ -141,10 +183,11 @@ pub struct AudioRecorder {
 }
 
 impl AudioRecorder {
-    /// Start capturing from the default input device, streaming 16 kHz PCM16 chunks
+    /// Start capturing from the preferred (or default) input device, streaming 16 kHz PCM16 chunks
     /// into `pcm_tx`, emitting ~20 Hz RMS levels via `level_cb`, and buffering the full
     /// 16 kHz mono recording in memory.
-    pub fn start(
+    pub fn start_with_device(
+        preferred_device: Option<&str>,
         pcm_tx: Option<UnboundedSender<Vec<u8>>>,
         level_cb: Option<Arc<dyn Fn(f32) + Send + Sync>>,
     ) -> Result<Self, String> {
@@ -154,13 +197,32 @@ impl AudioRecorder {
         let (ready_tx, ready_rx) = std::sync::mpsc::channel::<Result<(), String>>();
         let stop_clone = Arc::clone(&stop_flag);
         let recorded_clone = Arc::clone(&recorded_16k);
+        let preferred_owned = preferred_device
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty());
 
         let thread = thread::Builder::new()
             .name("kotha-audio-capture".to_string())
             .spawn(move || {
                 let host = cpal::default_host();
-                let Some(device) = host.default_input_device() else {
-                    let _ = ready_tx.send(Err("No default microphone input device found.".to_string()));
+                let selected_device = preferred_owned.as_deref().and_then(|target| {
+                    let devices: Vec<_> = host
+                        .input_devices()
+                        .ok()?
+                        .filter_map(|dev| {
+                            let name = dev.name().ok()?.trim().to_string();
+                            (!name.is_empty()).then_some((name, dev))
+                        })
+                        .collect();
+                    let names: Vec<String> = devices.iter().map(|(n, _)| n.clone()).collect();
+                    let matched = select_input_device_name(Some(target), &names)?;
+                    devices
+                        .into_iter()
+                        .find(|(name, _)| name == &matched)
+                        .map(|(_, dev)| dev)
+                });
+                let Some(device) = selected_device.or_else(|| host.default_input_device()) else {
+                    let _ = ready_tx.send(Err("No microphone input device found.".to_string()));
                     return;
                 };
 
@@ -394,5 +456,27 @@ mod tests {
         assert_eq!(emitted[0], 0.0);
         assert!(emitted[1] > 0.0 && emitted[1] < emitted[2]);
         assert!((emitted[3] - 1.0).abs() < 1e-6);
+    }
+
+    #[test]
+    fn resolves_preferred_microphone_or_falls_back_to_default_when_unplugged() {
+        let available = vec![
+            "Microphone Array (Realtek)".to_string(),
+            "Fifine K669 USB".to_string(),
+        ];
+        assert_eq!(
+            select_input_device_name(Some("Fifine K669 USB"), &available).as_deref(),
+            Some("Fifine K669 USB")
+        );
+        assert_eq!(
+            select_input_device_name(Some("  fifine k669 usb "), &available).as_deref(),
+            Some("Fifine K669 USB")
+        );
+        assert_eq!(
+            select_input_device_name(Some("Unplugged Headset"), &available),
+            None
+        );
+        assert_eq!(select_input_device_name(None, &available), None);
+        assert_eq!(select_input_device_name(Some("   "), &available), None);
     }
 }

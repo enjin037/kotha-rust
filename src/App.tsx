@@ -9,6 +9,7 @@ import { InfoBar } from "./components/InfoBar";
 import { MeetingsView } from "./components/MeetingsView";
 import { SettingsView } from "./components/SettingsView";
 import {
+  applyBodyFont,
   getResolvedTheme,
   persistThemeOverride,
   subscribeSystemAndStorageTheme,
@@ -43,6 +44,8 @@ const DEFAULT_SETTINGS: AppSettings = {
   mode: "auto",
   customVocabulary: [],
   hotkey: "Ctrl+Alt+Space",
+  triggerMode: "toggle",
+  autoStopOnPause: false,
   autoPaste: true,
   restoreClipboard: true,
   localModelId: "large-v3-turbo-q5_0",
@@ -52,8 +55,15 @@ const DEFAULT_SETTINGS: AppSettings = {
   cursorModeEnabled: false,
   activeVocabPacks: [],
   batterySaver: false,
+  englishSpellFix: true,
   phoneticKeyboardEnabled: false,
   phoneticHotkey: "Ctrl+Alt+B",
+  phoneticPauseInCode: true,
+  phoneticBanglaDigits: true,
+  bodyFontPreset: "jakarta-siliguri",
+  customBodyFont: null,
+  inputDeviceName: null,
+  launchOnLogin: false,
   meetingCloud: false,
   meetingDiarize: true,
   meetingPolish: false,
@@ -84,6 +94,10 @@ export default function App() {
   const fallbackTimerRef = useRef<number | null>(null);
 
   useEffect(() => subscribeSystemAndStorageTheme(setTheme), []);
+
+  useEffect(() => {
+    applyBodyFont(settings.bodyFontPreset, settings.customBodyFont);
+  }, [settings.bodyFontPreset, settings.customBodyFont]);
 
   useEffect(() => {
     const unlisteners: Array<() => void> = [];

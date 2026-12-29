@@ -1,5 +1,6 @@
 mod audio;
 mod audio_decode;
+mod autostart;
 mod diarization;
 mod dictation;
 mod dictation_policy;
@@ -218,9 +219,30 @@ fn save_settings(app: AppHandle, new_settings: AppSettings) -> Result<AppSetting
         }
     }
 
+    let launch_changed = prev
+        .as_ref()
+        .is_none_or(|p| p.launch_on_login != clean.launch_on_login);
+    let prev_launch_on_login = prev.as_ref().map(|p| p.launch_on_login).unwrap_or(false);
+    if launch_changed {
+        if let Err(err) = autostart::set_launch_on_login(clean.launch_on_login) {
+            if phonetic_changed {
+                let _ = phonetic_mgr.set_enabled(prev_phonetic_enabled);
+            }
+            if hotkey_changed {
+                if let Some(ref p) = prev {
+                    let _ = register_phonetic_hotkey(&app, &p.phonetic_hotkey);
+                }
+            }
+            return Err(err);
+        }
+    }
+
     let saved = match settings::save_settings(&config_dir, clean) {
         Ok(s) => s,
         Err(err) => {
+            if launch_changed {
+                let _ = autostart::set_launch_on_login(prev_launch_on_login);
+            }
             if phonetic_changed {
                 let _ = phonetic_mgr.set_enabled(prev_phonetic_enabled);
             }
@@ -248,6 +270,11 @@ fn save_settings(app: AppHandle, new_settings: AppSettings) -> Result<AppSetting
     sync_tray_menu(&app, &saved);
     let _ = app.emit(EVENT_SETTINGS_CHANGED, &saved);
     Ok(saved)
+}
+
+#[tauri::command]
+fn list_input_devices() -> Vec<String> {
+    audio::list_input_devices()
 }
 
 #[tauri::command]
@@ -821,6 +848,13 @@ pub fn run() {
                 .and_then(|dir| settings::load_settings(&dir).ok())
                 .unwrap_or_default();
 
+            let args: Vec<String> = std::env::args().collect();
+            if autostart::should_start_minimized(&args) {
+                if let Some(window) = app.get_webview_window("main") {
+                    let _ = window.hide();
+                }
+            }
+
             dictation::position_hud_window(app.handle());
             setup_tray(app)?;
             if let Err(err) = setup_global_hotkey(app) {
@@ -859,6 +893,7 @@ pub fn run() {
             toggle_dictation,
             get_settings,
             save_settings,
+            list_input_devices,
             has_api_key,
             set_api_key,
             clear_api_key,

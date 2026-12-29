@@ -471,7 +471,11 @@ fn start_dictation(app: &AppHandle) -> DictationStatus {
         );
     });
 
-    let recorder = match AudioRecorder::start(pcm_tx.clone(), Some(level_cb)) {
+    let recorder = match AudioRecorder::start_with_device(
+        app_settings.input_device_name.as_deref(),
+        pcm_tx.clone(),
+        Some(level_cb),
+    ) {
         Ok(rec) => rec,
         Err(err) => {
             if let Some(handle) = live_task {

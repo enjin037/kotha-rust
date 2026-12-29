@@ -24,6 +24,90 @@
 }
 
 @font-face {
+  font-family: "AlinurOisheeB1";
+  src: url("/fonts/LiAlinurOisheeB1Unicode-Regular.ttf") format("truetype");
+  font-weight: 400;
+  font-style: normal;
+  font-display: swap;
+  unicode-range: U+0964-0965, U+0980-09FF, U+200C-200D, U+25CC;
+}
+
+@font-face {
+  font-family: "Space Grotesk";
+  src: url("/fonts/SpaceGrotesk-400.woff2") format("woff2");
+  font-weight: 400;
+  font-style: normal;
+  font-display: swap;
+}
+
+@font-face {
+  font-family: "Space Grotesk";
+  src: url("/fonts/SpaceGrotesk-500.woff2") format("woff2");
+  font-weight: 500;
+  font-style: normal;
+  font-display: swap;
+}
+
+@font-face {
+  font-family: "Space Grotesk";
+  src: url("/fonts/SpaceGrotesk-600.woff2") format("woff2");
+  font-weight: 600;
+  font-style: normal;
+  font-display: swap;
+}
+
+@font-face {
+  font-family: "Outfit";
+  src: url("/fonts/Outfit-400.woff2") format("woff2");
+  font-weight: 400;
+  font-style: normal;
+  font-display: swap;
+}
+
+@font-face {
+  font-family: "Outfit";
+  src: url("/fonts/Outfit-500.woff2") format("woff2");
+  font-weight: 500;
+  font-style: normal;
+  font-display: swap;
+}
+
+@font-face {
+  font-family: "Outfit";
+  src: url("/fonts/Outfit-600.woff2") format("woff2");
+  font-weight: 600;
+  font-style: normal;
+  font-display: swap;
+}
+
+@font-face {
+  font-family: "Anek Bangla";
+  src: url("/fonts/AnekBangla-400.woff2") format("woff2");
+  font-weight: 400;
+  font-style: normal;
+  font-display: swap;
+  unicode-range: U+0964-0965, U+0980-09FF, U+200C-200D, U+25CC;
+}
+
+@font-face {
+  font-family: "Anek Bangla";
+  src: url("/fonts/AnekBangla-500.woff2") format("woff2");
+  font-weight: 500;
+  font-style: normal;
+  font-display: swap;
+  unicode-range: U+0964-0965, U+0980-09FF, U+200C-200D, U+25CC;
+}
+
+@font-face {
+  font-family: "Anek Bangla";
+  src: url("/fonts/AnekBangla-600.woff2") format("woff2");
+  font-weight: 600;
+  font-style: normal;
+  font-display: swap;
+  unicode-range: U+0964-0965, U+0980-09FF, U+200C-200D, U+25CC;
+}
+
+@font-face {
   font-family: "Plus Jakarta Sans";
   src: url("/fonts/PlusJakartaSans-400.woff2") format("woff2");
   font-weight: 400;
@@ -687,6 +771,7 @@ body,
 
 .editorial-subhead {
   margin: 0;
+  font-family: var(--font-display);
   font-size: clamp(19px, 2.3vw, 24px);
   font-weight: 400;
   line-height: 1.38;
@@ -1910,9 +1995,28 @@ body,
 }
 
 .editorial-input:focus,
-.editorial-textarea:focus {
+.editorial-textarea:focus,
+.editorial-select:focus {
   outline: none;
   border-color: var(--ink);
+}
+
+.editorial-select {
+  appearance: none;
+  background: var(--wash);
+  color: var(--ink);
+  border: 1px solid var(--border-subtle);
+  border-radius: 999px;
+  padding: 5px 14px;
+  font-family: var(--font-sans);
+  font-size: 12.5px;
+  max-width: 320px;
+  cursor: pointer;
+  transition: border-color 0.14s ease, background-color 0.14s ease;
+}
+
+.editorial-select:hover {
+  border-color: var(--border-hover);
 }
 
 .editorial-textarea {
