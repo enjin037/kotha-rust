@@ -45,15 +45,16 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
 
       - name: Install Vulkan SDK
-        uses: humbletim/setup-vulkan-sdk@v1.2.0
+        uses: humbletim/install-vulkan-sdk@v1.2
         with:
-          vulkan-version: 1.4.304.0
-          vulkan-components: Vulkan-Headers,Vulkan-Loader,shaderc
+          version: 1.4.304.0
+          cache: true
 
       - name: Run cargo test with portable Vulkan build env
         shell: pwsh
         run: |
           $env:CMAKE_TOOLCHAIN_FILE = ((Resolve-Path "scripts/vulkan-toolchain.cmake").Path -replace '\\', '/')
+          if (-not (Test-Path "D:\")) { $env:CARGO_TARGET_DIR = "C:/t/kotha" }
           if (Test-Path "C:\Program Files\LLVM\bin") { $env:LIBCLANG_PATH = "C:\Program Files\LLVM\bin" }
           Push-Location src-tauri
           cargo test
