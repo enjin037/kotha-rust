@@ -29,6 +29,7 @@ mod worker_runtime;
 use diarization::DiarizationStatus;
 use dictation::TRAY_ID;
 use dictation_pipeline::{DictationPipeline, DictationStatus};
+use dictation_policy::VocabPackInfo;
 use meeting_moments::MeetingMomentsResult;
 use meetings::{MeetingAudioProbe, MeetingJobRequest, MeetingJobResult};
 use models::{CustomLocalImportRequest, CustomUrlImportRequest, ModelCatalogEntry};
@@ -219,6 +220,11 @@ fn save_settings(
 #[tauri::command]
 fn list_input_devices() -> Vec<String> {
     audio::list_input_devices()
+}
+
+#[tauri::command]
+fn list_vocab_packs() -> Vec<VocabPackInfo> {
+    dictation_policy::list_vocab_packs()
 }
 
 #[tauri::command]
@@ -719,6 +725,7 @@ pub fn run() {
             get_settings,
             save_settings,
             list_input_devices,
+            list_vocab_packs,
             has_api_key,
             set_api_key,
             clear_api_key,

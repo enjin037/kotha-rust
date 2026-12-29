@@ -1,4 +1,4 @@
-import type { EngineKind, GpuBackend, TranscriptionMode } from "./types";
+import type { EngineKind, GpuBackend, TranscriptTurn, TranscriptionMode } from "./types.ts";
 
 export const DEFAULT_LOCAL_MODEL_ID = "large-v3-turbo-q5_0";
 
@@ -101,20 +101,6 @@ export function hasAsciiUppercase(text: string): boolean {
   return /[A-Z]/.test(text);
 }
 
-export interface TranscriptTurn {
-  index: number;
-  timestamp: string | null;
-  seconds: number | null;
-  speaker: string | null;
-  text: string;
-  rawLine: string;
-}
-
-export interface ParsedTranscript {
-  headerLines: string[];
-  turns: TranscriptTurn[];
-}
-
 /**
  * Normalize an `MM:SS` or `HH:MM:SS` timestamp string (optionally bracketed) into `HH:MM:SS`.
  */
@@ -158,87 +144,6 @@ export function timestampToSeconds(ts: string): number | null {
 }
 
 /**
- * Parse a Kotha Meeting Session Markdown transcript into compact header metadata and
- * structured clickable turns so timestamped jumps can scroll directly to the matching line.
- */
-export function parseTranscriptMarkdown(markdown: string): ParsedTranscript {
-  const headerLines: string[] = [];
-  const turns: TranscriptTurn[] = [];
-  let passedSeparator = false;
-
-  for (const rawLine of markdown.split(/\r?\n/)) {
-    const trimmed = rawLine.trim();
-    if (!trimmed) continue;
-
-    if (trimmed === "---") {
-      passedSeparator = true;
-      continue;
-    }
-
-    if (!passedSeparator && (trimmed.startsWith("#") || trimmed.startsWith("- **"))) {
-      headerLines.push(trimmed);
-      continue;
-    }
-
-    // Match **[HH:MM:SS] SPEAKER_XX:** text
-    const boldWithSpeaker = trimmed.match(/^\*\*\[(\d{1,2}:\d{2}(?::\d{2})?)\]\s+([^:*]+?):?\*\*:?\s*(.+)$/);
-    if (boldWithSpeaker) {
-      const ts = normalizeTimestamp(boldWithSpeaker[1]);
-      turns.push({
-        index: turns.length,
-        timestamp: ts,
-        seconds: timestampToSeconds(ts),
-        speaker: boldWithSpeaker[2].trim(),
-        text: boldWithSpeaker[3].trim(),
-        rawLine,
-      });
-      continue;
-    }
-
-    // Match **[HH:MM:SS]** text
-    const boldNoSpeaker = trimmed.match(/^\*\*\[(\d{1,2}:\d{2}(?::\d{2})?)\]\*\*:?\s*(.+)$/);
-    if (boldNoSpeaker) {
-      const ts = normalizeTimestamp(boldNoSpeaker[1]);
-      turns.push({
-        index: turns.length,
-        timestamp: ts,
-        seconds: timestampToSeconds(ts),
-        speaker: null,
-        text: boldNoSpeaker[2].trim(),
-        rawLine,
-      });
-      continue;
-    }
-
-    // Match plain [HH:MM:SS] Speaker: text or [HH:MM:SS] text
-    const plainMatch = trimmed.match(/^\[(\d{1,2}:\d{2}(?::\d{2})?)\]\s*(?:[-–—]\s*)?(?:([^:]{1,32}):\s+)?(.+)$/);
-    if (plainMatch) {
-      const ts = normalizeTimestamp(plainMatch[1]);
-      turns.push({
-        index: turns.length,
-        timestamp: ts,
-        seconds: timestampToSeconds(ts),
-        speaker: plainMatch[2]?.trim() || null,
-        text: plainMatch[3].trim(),
-        rawLine,
-      });
-      continue;
-    }
-
-    turns.push({
-      index: turns.length,
-      timestamp: null,
-      seconds: null,
-      speaker: null,
-      text: trimmed,
-      rawLine,
-    });
-  }
-
-  return { headerLines, turns };
-}
-
-/**
  * Locate the turn index matching a target timestamp (exact normalized match first,
  * falling back to the nearest timestamped turn in seconds).
  */
@@ -271,6 +176,11 @@ export function formatFileSizeLabel(bytes: number): string {
   if (bytes < 1024 * 1024) return `${Math.round(bytes / 1024)} kb`;
   if (bytes < 1024 * 1024 * 1024) return `${(bytes / (1024 * 1024)).toFixed(1)} mb`;
   return `${(bytes / (1024 * 1024 * 1024)).toFixed(2)} gb`;
+}
+
+export function formatMb(bytes: number): string {
+  if (!Number.isFinite(bytes) || bytes <= 0) return "0.0 mb";
+  return `${(bytes / (1024 * 1024)).toFixed(1)} mb`;
 }
 
 export function formatDurationSec(seconds: number): string {

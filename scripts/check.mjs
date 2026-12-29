@@ -33,6 +33,9 @@ run("Model-ID locality guardrail scan", process.execPath, ["scripts/check-model-
 run("UI helper unit tests", process.execPath, ["--test", "scripts/check-ui-helpers.test.mjs"], {
   cwd: REPO_ROOT,
 });
+run("KothaBridge unit tests", process.execPath, ["--test", "scripts/check-bridge.test.mjs"], {
+  cwd: REPO_ROOT,
+});
 
 const cargoEnv = {
   ...buildCargoEnv(),

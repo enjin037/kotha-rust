@@ -1,44 +1,31 @@
 import { useEffect, useRef, useState } from "react";
 import { listen } from "@tauri-apps/api/event";
-import type {
-  DictationAudioLevelPayload,
-  DictationCompletedPayload,
-  DictationStatus,
-  GpuBackend,
-  TranscriptionMode,
-} from "../types";
+import { useKothaBridge, useKothaSnapshot } from "../bridgeContext";
+import type { DictationAudioLevelPayload } from "../types";
 import { STAGE_QUOTES, formatHotkeyLabel } from "../utils";
 import { ArrowRightIcon, CheckIcon, CopyIcon } from "./Icons";
 import { InfoBar } from "./InfoBar";
 import { VoiceOrb } from "./VoiceOrb";
 
 interface DictationViewProps {
-  status: DictationStatus;
-  hotkey: string;
-  mode: TranscriptionMode;
-  gpuBackend: GpuBackend;
-  hasApiKey: boolean;
-  lastResult: DictationCompletedPayload | null;
-  completedSeq: number;
-  error: string | null;
-  onDismissError: () => void;
-  onToggle: () => void;
   onGoToSettings: () => void;
 }
 
-export function DictationView({
-  status,
-  hotkey,
-  mode,
-  gpuBackend,
-  hasApiKey,
-  lastResult,
-  completedSeq,
-  error,
-  onDismissError,
-  onToggle,
-  onGoToSettings,
-}: DictationViewProps) {
+export function DictationView({ onGoToSettings }: DictationViewProps) {
+  const bridge = useKothaBridge();
+  const {
+    status,
+    settings,
+    hasApiKey,
+    lastResult,
+    completedSeq,
+    dictationError: error,
+  } = useKothaSnapshot();
+  const { hotkey, mode, gpuBackend } = settings;
+  const onDismissError = () => bridge.clearDictationError();
+  const onToggle = () => {
+    void bridge.toggleDictation();
+  };
   const [copied, setCopied] = useState(false);
   const [audioLevel, setAudioLevel] = useState(0);
   const stageRef = useRef<HTMLDivElement | null>(null);

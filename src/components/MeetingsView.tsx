@@ -1,23 +1,13 @@
 import { useEffect, useMemo, useRef, useState } from "react";
-import { invoke } from "@tauri-apps/api/core";
-import { listen } from "@tauri-apps/api/event";
 import { getCurrentWebview } from "@tauri-apps/api/webview";
 import { open } from "@tauri-apps/plugin-dialog";
-import type {
-  AppSettings,
-  DiarizationDownloadPayload,
-  DiarizationStatus,
-  MeetingAudioProbe,
-  MeetingJobResult,
-  MeetingMomentsResult,
-  MeetingProgressEvent,
-} from "../types";
+import { useKothaBridge, useKothaSnapshot } from "../bridgeContext";
+import type { MeetingAudioProbe, MeetingJobResult, MeetingMomentsResult } from "../types";
 import {
   STAGE_QUOTES,
   findMatchingTurnIndex,
   formatDurationSec,
   formatFileSizeLabel,
-  parseTranscriptMarkdown,
 } from "../utils";
 import {
   ArrowRightIcon,
@@ -30,24 +20,15 @@ import {
 import { InfoBar } from "./InfoBar";
 
 interface MeetingsViewProps {
-  settings: AppSettings;
-  hasApiKey: boolean;
-  diarStatus: DiarizationStatus | null;
-  diarDownloading: DiarizationDownloadPayload | null;
-  onDownloadDiarization: () => Promise<void>;
   onGoToSettings: () => void;
 }
 
 const SPEAKER_PALETTE_SIZE = 5;
 
-export function MeetingsView({
-  settings,
-  hasApiKey,
-  diarStatus,
-  diarDownloading,
-  onDownloadDiarization,
-  onGoToSettings,
-}: MeetingsViewProps) {
+export function MeetingsView({ onGoToSettings }: MeetingsViewProps) {
+  const bridge = useKothaBridge();
+  const { settings, hasApiKey, diarStatus, diarDownloading, meetingProgress: progress } =
+    useKothaSnapshot();
   const [selectedPath, setSelectedPath] = useState<string | null>(null);
   const [isDragging, setIsDragging] = useState<boolean>(false);
   const [cloud, setCloud] = useState<boolean>(settings.meetingCloud);
@@ -59,7 +40,6 @@ export function MeetingsView({
   const [probeUnavailable, setProbeUnavailable] = useState<boolean>(false);
 
   const [running, setRunning] = useState<boolean>(false);
-  const [progress, setProgress] = useState<MeetingProgressEvent | null>(null);
   const [result, setResult] = useState<MeetingJobResult | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [copied, setCopied] = useState<boolean>(false);
@@ -95,6 +75,7 @@ export function MeetingsView({
   // Pre-transcribe metadata duration & VRAM probe whenever file or pipeline toggles change.
   useEffect(() => {
     if (!selectedPath) {
+      bridge.cancelMeetingProbe();
       setProbe(null);
       setProbing(false);
       setProbeUnavailable(false);
@@ -105,16 +86,12 @@ export function MeetingsView({
     setProbing(true);
     setProbeUnavailable(false);
 
-    invoke<MeetingAudioProbe>("probe_meeting_audio", {
-      audioPath: selectedPath,
-      cloud,
-      diarize,
-    })
-      .then((res) => {
-        if (!cancelled) {
-          setProbe(res);
-          setProbeUnavailable(false);
-        }
+    bridge
+      .probeMeetingAudio(selectedPath, cloud, diarize)
+      .then((outcome) => {
+        if (cancelled || outcome.cancelled) return;
+        setProbe(outcome.probe);
+        setProbeUnavailable(false);
       })
       .catch(() => {
         if (!cancelled) {
@@ -130,51 +107,43 @@ export function MeetingsView({
 
     return () => {
       cancelled = true;
+      bridge.cancelMeetingProbe();
     };
-  }, [selectedPath, cloud, diarize, settings.localModelId]);
+  }, [bridge, selectedPath, cloud, diarize, settings.localModelId, settings.gpuBackend]);
 
   useEffect(() => {
-    const unlisteners: Array<() => void> = [];
+    let unlistenDragDrop: (() => void) | null = null;
+    let disposed = false;
 
     async function setup() {
-      unlisteners.push(
-        await listen<MeetingProgressEvent>("meeting-progress", (event) => {
-          setProgress(event.payload);
-        }),
-      );
-
       const webview = getCurrentWebview();
-      unlisteners.push(
-        await webview.onDragDropEvent((event) => {
-          if (event.payload.type === "enter" || event.payload.type === "over") {
-            setIsDragging(true);
-          } else if (event.payload.type === "drop") {
-            setIsDragging(false);
-            const first = event.payload.paths[0];
-            if (first) {
-              setSelectedPath(first);
-              setProbe(null);
-              setError(null);
-            }
-          } else {
-            setIsDragging(false);
+      const fn = await webview.onDragDropEvent((event) => {
+        if (event.payload.type === "enter" || event.payload.type === "over") {
+          setIsDragging(true);
+        } else if (event.payload.type === "drop") {
+          setIsDragging(false);
+          const first = event.payload.paths[0];
+          if (first) {
+            setSelectedPath(first);
+            setProbe(null);
+            setError(null);
           }
-        }),
-      );
+        } else {
+          setIsDragging(false);
+        }
+      });
+      if (disposed) fn();
+      else unlistenDragDrop = fn;
     }
 
-    setup();
+    void setup();
     return () => {
-      for (const unlisten of unlisteners) {
-        unlisten();
-      }
+      disposed = true;
+      if (unlistenDragDrop) unlistenDragDrop();
     };
   }, []);
 
-  const parsedTranscript = useMemo(
-    () => (result ? parseTranscriptMarkdown(result.markdownPreview) : null),
-    [result],
-  );
+  const turns = result?.turns ?? [];
 
   const speakerColorMap = useMemo(() => {
     const map = new Map<string, number>();
@@ -206,7 +175,7 @@ export function MeetingsView({
   async function handleDownloadDiarization() {
     setError(null);
     try {
-      await onDownloadDiarization();
+      await bridge.downloadDiarization();
     } catch (err) {
       setError(String(err).toLowerCase());
     }
@@ -223,16 +192,13 @@ export function MeetingsView({
     setMoments(null);
     setActiveSpeaker(null);
     setHighlightedTurnIndex(null);
-    setProgress({ stage: "starting", detail: "starting meeting pipeline…", percent: null });
 
     try {
-      const res = await invoke<MeetingJobResult>("transcribe_meeting", {
-        request: {
-          audioPath: selectedPath,
-          cloud,
-          diarize,
-          polish,
-        },
+      const res = await bridge.transcribeMeeting({
+        audioPath: selectedPath,
+        cloud,
+        diarize,
+        polish,
       });
       setResult(res);
     } catch (err) {
@@ -247,9 +213,7 @@ export function MeetingsView({
     setExtractingMoments(true);
     setError(null);
     try {
-      const extracted = await invoke<MeetingMomentsResult>("extract_meeting_moments", {
-        markdown: result.markdownPreview,
-      });
+      const extracted = await bridge.extractMeetingMoments(result.markdownPreview);
       setMoments(extracted);
     } catch (err) {
       setError(String(err).toLowerCase());
@@ -270,8 +234,8 @@ export function MeetingsView({
   }
 
   function focusTurnIndex(targetIndex: number) {
-    if (!parsedTranscript || targetIndex < 0) return;
-    const targetTurn = parsedTranscript.turns[targetIndex];
+    if (turns.length === 0 || targetIndex < 0) return;
+    const targetTurn = turns[targetIndex];
     if (!targetTurn) return;
 
     const needsFilterReset =
@@ -308,8 +272,8 @@ export function MeetingsView({
   }
 
   function handleJumpToTimestamp(timestamp: string) {
-    if (!parsedTranscript) return;
-    const idx = findMatchingTurnIndex(parsedTranscript.turns, timestamp);
+    if (turns.length === 0) return;
+    const idx = findMatchingTurnIndex(turns, timestamp);
     if (idx >= 0) {
       focusTurnIndex(idx);
     }
@@ -321,13 +285,13 @@ export function MeetingsView({
 
   const fileName = selectedPath ? selectedPath.split(/[\\/]/).pop() : null;
   const visibleTurns = useMemo(() => {
-    if (!parsedTranscript) return [];
-    if (!activeSpeaker) return parsedTranscript.turns;
+    if (turns.length === 0) return [];
+    if (!activeSpeaker) return turns;
     const target = activeSpeaker.toLowerCase();
-    return parsedTranscript.turns.filter(
+    return turns.filter(
       (turn) => (turn.speaker?.toLowerCase() ?? "speaker") === target,
     );
-  }, [parsedTranscript, activeSpeaker]);
+  }, [turns, activeSpeaker]);
 
   return (
     <section className="editorial-section">
@@ -580,7 +544,7 @@ export function MeetingsView({
                   className={`tactile-chip chip-sm ${activeSpeaker === null ? "is-active" : ""}`}
                   onClick={() => setActiveSpeaker(null)}
                 >
-                  all · {parsedTranscript?.turns.length ?? 0}
+                  all · {turns.length}
                 </button>
                 {result.timeline.speakers.map((share, idx) => {
                   const colorIdx = idx % SPEAKER_PALETTE_SIZE;
@@ -718,7 +682,7 @@ export function MeetingsView({
             </div>
           )}
 
-          {parsedTranscript && parsedTranscript.turns.length > 0 ? (
+          {turns.length > 0 ? (
             <div className="transcript-turns" lang="bn">
               {visibleTurns.length > 0 ? (
                 visibleTurns.map((turn) => {

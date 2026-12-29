@@ -4,6 +4,7 @@ use crate::dictation_policy;
 use crate::gemini_gateway::{GeminiGateway, DEFAULT_UNARY_MODEL};
 use crate::models;
 use crate::secrets;
+use crate::settings::GpuBackend;
 use crate::settings_coordinator::SettingsCoordinator;
 use crate::whisper_worker::TimedSegment;
 use crate::worker_runtime::LocalWorkerRuntime;
@@ -74,6 +75,17 @@ pub fn format_vram_label(estimated_vram_mb: u32, cloud: bool, gpu_backend: &str)
     }
 }
 
+pub fn probe_vram_estimate(
+    model_id: &str,
+    cloud: bool,
+    diarize: bool,
+    gpu_backend: GpuBackend,
+) -> (u32, String) {
+    let estimated_vram_mb = estimate_meeting_vram_mb(model_id, cloud, diarize);
+    let vram_label = format_vram_label(estimated_vram_mb, cloud, gpu_backend.as_str());
+    (estimated_vram_mb, vram_label)
+}
+
 pub async fn probe_meeting_audio(
     app: AppHandle,
     audio_path: String,
@@ -98,8 +110,12 @@ pub async fn probe_meeting_audio(
     .await
     .map_err(|err| format!("audio probe task failed: {err}"))??;
 
-    let estimated_vram_mb = estimate_meeting_vram_mb(&app_settings.local_model_id, cloud, diarize);
-    let vram_label = format_vram_label(estimated_vram_mb, cloud, "vulkan");
+    let (estimated_vram_mb, vram_label) = probe_vram_estimate(
+        &app_settings.local_model_id,
+        cloud,
+        diarize,
+        app_settings.gpu_backend,
+    );
 
     Ok(MeetingAudioProbe {
         duration_sec,
@@ -137,6 +153,16 @@ pub struct MeetingSpeakerTimeline {
     pub spans: Vec<SpeakerTimelineSpan>,
 }
 
+#[derive(Debug, Clone, Serialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct TranscriptTurn {
+    pub index: usize,
+    pub timestamp: Option<String>,
+    pub seconds: Option<f64>,
+    pub speaker: Option<String>,
+    pub text: String,
+}
+
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct MeetingJobResult {
@@ -148,6 +174,7 @@ pub struct MeetingJobResult {
     pub segment_count: usize,
     pub mode: String,
     pub timeline: MeetingSpeakerTimeline,
+    pub turns: Vec<TranscriptTurn>,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -332,60 +359,164 @@ pub fn compute_speaker_timeline(turns: &[SpeakerTurn]) -> MeetingSpeakerTimeline
     }
 }
 
-/// Parse timestamped speaker turns from either local or Cloud Meeting Markdown transcripts
-/// (e.g. `**[00:12:34] SPEAKER_00:** ...`, `**[00:12:34]** ...`, or `[00:12:34] Speaker 1: ...`).
-pub fn parse_markdown_turns(markdown: &str) -> Vec<SpeakerTurn> {
+enum ParsedTranscriptLine {
+    Timed {
+        start_sec: f64,
+        speaker: String,
+        has_speaker: bool,
+        text: String,
+    },
+    Plain {
+        text: String,
+    },
+}
+
+/// Parse a meeting Markdown transcript into both timed `SpeakerTurn` records (for the
+/// speaker-share timeline) and structured `TranscriptTurn` entries (preserving non-timestamped
+/// prose/notes after `---` so mixed transcripts never silently drop lines in the UI).
+pub fn parse_transcript_turns_from_markdown(
+    markdown: &str,
+) -> (Vec<SpeakerTurn>, Vec<TranscriptTurn>) {
     let mut header_duration_sec: Option<f64> = None;
-    let mut raw_turns: Vec<(f64, String, String)> = Vec::new();
+    let mut passed_separator = false;
+    let mut entries: Vec<ParsedTranscriptLine> = Vec::new();
+    let mut timed_starts: Vec<f64> = Vec::new();
 
     for line in markdown.lines() {
         let trimmed = line.trim();
-        if trimmed.is_empty() || trimmed == "---" || trimmed.starts_with('#') {
+        if trimmed.is_empty() {
             continue;
         }
-        if let Some(rest) = trimmed.strip_prefix("- **Audio duration:**") {
-            if let Some(secs) = parse_timestamp_secs(rest) {
-                header_duration_sec = Some(secs);
+        if trimmed == "---" {
+            passed_separator = true;
+            continue;
+        }
+        if !passed_separator && (trimmed.starts_with('#') || trimmed.starts_with("- **")) {
+            if let Some(rest) = trimmed.strip_prefix("- **Audio duration:**") {
+                if let Some(secs) = parse_timestamp_secs(rest) {
+                    header_duration_sec = Some(secs);
+                }
             }
             continue;
         }
-        if trimmed.starts_with("- **") {
+        if trimmed.starts_with('#') || trimmed.starts_with("- **Audio duration:**") {
+            if let Some(rest) = trimmed.strip_prefix("- **Audio duration:**") {
+                if let Some(secs) = parse_timestamp_secs(rest) {
+                    header_duration_sec = Some(secs);
+                }
+            }
             continue;
         }
 
-        if let Some((start_sec, speaker, text)) = parse_timestamped_line(trimmed) {
-            raw_turns.push((start_sec, speaker, text));
+        if let Some((start_sec, speaker, has_speaker, text)) = parse_timestamped_line(trimmed) {
+            timed_starts.push(start_sec);
+            entries.push(ParsedTranscriptLine::Timed {
+                start_sec,
+                speaker,
+                has_speaker,
+                text,
+            });
+        } else if passed_separator || !trimmed.starts_with("- **") {
+            entries.push(ParsedTranscriptLine::Plain {
+                text: trimmed.to_string(),
+            });
         }
     }
 
-    if raw_turns.is_empty() {
-        return Vec::new();
+    let mut speaker_turns: Vec<SpeakerTurn> = Vec::with_capacity(timed_starts.len());
+    let mut transcript_turns: Vec<TranscriptTurn> = Vec::with_capacity(entries.len());
+    let mut timed_idx = 0usize;
+
+    for entry in entries {
+        match entry {
+            ParsedTranscriptLine::Timed {
+                start_sec,
+                speaker,
+                has_speaker,
+                text,
+            } => {
+                let next_start = timed_starts.get(timed_idx + 1).copied();
+                timed_idx += 1;
+                let word_est = ((text.split_whitespace().count() as f64) / 2.5).clamp(2.0, 45.0);
+                let end_sec = match next_start {
+                    Some(ns) if ns > start_sec => ns,
+                    _ => match header_duration_sec {
+                        Some(total) if total > start_sec => total,
+                        _ => start_sec + word_est,
+                    },
+                };
+                speaker_turns.push(SpeakerTurn {
+                    speaker: speaker.clone(),
+                    start_sec,
+                    end_sec,
+                    texts: vec![text.clone()],
+                });
+                let seconds = if start_sec.is_finite() && start_sec >= 0.0 {
+                    Some(round_decimals(start_sec, 2))
+                } else {
+                    None
+                };
+                transcript_turns.push(TranscriptTurn {
+                    index: transcript_turns.len(),
+                    timestamp: Some(format_timestamp(start_sec)),
+                    seconds,
+                    speaker: if has_speaker && !speaker.trim().is_empty() {
+                        Some(speaker.trim().to_string())
+                    } else {
+                        None
+                    },
+                    text,
+                });
+            }
+            ParsedTranscriptLine::Plain { text } => {
+                transcript_turns.push(TranscriptTurn {
+                    index: transcript_turns.len(),
+                    timestamp: None,
+                    seconds: None,
+                    speaker: None,
+                    text,
+                });
+            }
+        }
     }
 
-    let mut turns = Vec::with_capacity(raw_turns.len());
-    for i in 0..raw_turns.len() {
-        let (start_sec, speaker, text) = &raw_turns[i];
-        let next_start = raw_turns.get(i + 1).map(|t| t.0);
-        let word_est = ((text.split_whitespace().count() as f64) / 2.5).clamp(2.0, 45.0);
-        let end_sec = match next_start {
-            Some(ns) if ns > *start_sec => ns,
-            _ => match header_duration_sec {
-                Some(total) if total > *start_sec => total,
-                _ => *start_sec + word_est,
-            },
-        };
-        turns.push(SpeakerTurn {
-            speaker: speaker.clone(),
-            start_sec: *start_sec,
-            end_sec,
-            texts: vec![text.clone()],
-        });
-    }
-
-    turns
+    (speaker_turns, transcript_turns)
 }
 
-fn parse_timestamped_line(line: &str) -> Option<(f64, String, String)> {
+/// Convert local grouped `SpeakerTurn` records into structured frontend `TranscriptTurn` entries.
+pub fn build_transcript_turns(turns: &[SpeakerTurn], diarized: bool) -> Vec<TranscriptTurn> {
+    turns
+        .iter()
+        .enumerate()
+        .map(|(index, turn)| {
+            let seconds = if turn.start_sec.is_finite() && turn.start_sec >= 0.0 {
+                Some(round_decimals(turn.start_sec, 2))
+            } else {
+                None
+            };
+            let speaker = if diarized && !turn.speaker.trim().is_empty() {
+                Some(turn.speaker.trim().to_string())
+            } else {
+                None
+            };
+            TranscriptTurn {
+                index,
+                timestamp: Some(format_timestamp(turn.start_sec)),
+                seconds,
+                speaker,
+                text: turn.texts.join(" "),
+            }
+        })
+        .collect()
+}
+
+/// Parse timestamped speaker turns from either local or Cloud Meeting Markdown transcripts
+/// (e.g. `**[00:12:34] SPEAKER_00:** ...`, `**[00:12:34]** ...`, or `[00:12:34] Speaker 1: ...`).
+pub fn parse_markdown_turns(markdown: &str) -> Vec<SpeakerTurn> {
+    parse_transcript_turns_from_markdown(markdown).0
+}
+
+fn parse_timestamped_line(line: &str) -> Option<(f64, String, bool, String)> {
     // Strip optional leading bold markers `**`
     let s = line.strip_prefix("**").unwrap_or(line).trim_start();
     let after_open = s.strip_prefix('[')?;
@@ -400,7 +531,7 @@ fn parse_timestamped_line(line: &str) -> Option<(f64, String, String)> {
         if text.is_empty() {
             return None;
         }
-        return Some((start_sec, "SPEAKER".to_string(), text.to_string()));
+        return Some((start_sec, "SPEAKER".to_string(), false, text.to_string()));
     }
 
     // Handle `**[00:00:00] SPEAKER_00:** text`
@@ -408,15 +539,15 @@ fn parse_timestamped_line(line: &str) -> Option<(f64, String, String)> {
         let prefix = rest[..bold_end].trim();
         let after_bold = rest[bold_end + 2..].trim_start_matches(':').trim();
         let speaker_clean = prefix.trim_end_matches(':').trim();
-        let speaker = if speaker_clean.is_empty() {
-            "SPEAKER".to_string()
+        let (speaker, has_speaker) = if speaker_clean.is_empty() {
+            ("SPEAKER".to_string(), false)
         } else {
-            speaker_clean.to_string()
+            (speaker_clean.to_string(), true)
         };
         if after_bold.is_empty() {
             return None;
         }
-        return Some((start_sec, speaker, after_bold.to_string()));
+        return Some((start_sec, speaker, has_speaker, after_bold.to_string()));
     }
 
     // Handle plain `[00:00:00] Speaker 1: text` or `[00:00:00] text`
@@ -425,14 +556,14 @@ fn parse_timestamped_line(line: &str) -> Option<(f64, String, String)> {
         let candidate = rest[..colon_idx].trim();
         let after = rest[colon_idx + 1..].trim();
         if !candidate.is_empty() && candidate.len() <= 32 && !after.is_empty() {
-            return Some((start_sec, candidate.to_string(), after.to_string()));
+            return Some((start_sec, candidate.to_string(), true, after.to_string()));
         }
     }
 
     if rest.is_empty() {
         None
     } else {
-        Some((start_sec, "SPEAKER".to_string(), rest.to_string()))
+        Some((start_sec, "SPEAKER".to_string(), false, rest.to_string()))
     }
 }
 
@@ -696,7 +827,8 @@ pub async fn run_meeting_job(
     }
     let (out_path, polished_out_path) =
         resolve_meeting_output_paths(&audio_path, app_settings.meeting_output_dir.as_deref());
-    let (markdown, speaker_count, segment_count, mode_label, timeline) = if req.cloud {
+    let (markdown, speaker_count, segment_count, mode_label, timeline, mut structured_turns) =
+        if req.cloud {
         let api_key = secrets::get_gemini_api_key()?.ok_or_else(|| {
             "Cloud Meeting Mode requires a Gemini API key. Save one in Settings first.".to_string()
         })?;
@@ -714,11 +846,18 @@ pub async fn run_meeting_job(
             DEFAULT_UNARY_MODEL,
             started.elapsed().as_secs_f64(),
         );
-        let parsed_turns = parse_markdown_turns(&md);
+        let (parsed_turns, structured) = parse_transcript_turns_from_markdown(&md);
         let tl = compute_speaker_timeline(&parsed_turns);
         let spk_count = tl.speakers.len();
         let seg_count = parsed_turns.len().max(1);
-        (md, spk_count, seg_count, format!("cloud ({DEFAULT_UNARY_MODEL})"), tl)
+        (
+            md,
+            spk_count,
+            seg_count,
+            format!("cloud ({DEFAULT_UNARY_MODEL})"),
+            tl,
+            structured,
+        )
     } else {
         let local_model =
             models::resolve_meeting_model(&data_dir, &app_settings.local_model_id)?;
@@ -747,7 +886,10 @@ pub async fn run_meeting_job(
         emit_progress(
             &app,
             "transcribing",
-            format!("transcribing {duration_str} locally on vulkan gpu…"),
+            format!(
+                "transcribing {duration_str} locally on {} gpu…",
+                app_settings.gpu_backend.as_str()
+            ),
             Some(10),
         );
 
@@ -818,6 +960,7 @@ pub async fn run_meeting_job(
         let seg_count = segments.len();
         let turns = group_speaker_turns(&segments, diarized_ok);
         let tl = compute_speaker_timeline(&turns);
+        let structured = build_transcript_turns(&turns, diarized_ok);
         let model_label = format!("whisper-rs ({device}) / {}", app_settings.local_model_id);
         let (md, speakers) = render_local_markdown(
             &audio_path,
@@ -826,7 +969,14 @@ pub async fn run_meeting_job(
             diarized_ok,
             started.elapsed().as_secs_f64(),
         );
-        (md, speakers, seg_count, format!("local ({})", device.to_lowercase()), tl)
+        (
+            md,
+            speakers,
+            seg_count,
+            format!("local ({})", device.to_lowercase()),
+            tl,
+            structured,
+        )
     };
 
     fs::write(&out_path, &markdown)
@@ -841,6 +991,8 @@ pub async fn run_meeting_job(
             fs::write(&polished_out_path, &polished)
                 .map_err(|err| format!("Failed writing polished transcript: {err}"))?;
             polished_path = Some(polished_out_path.display().to_string());
+            let (_, polished_turns) = parse_transcript_turns_from_markdown(&polished);
+            structured_turns = polished_turns;
             final_preview = polished;
         }
     }
@@ -856,6 +1008,7 @@ pub async fn run_meeting_job(
         segment_count,
         mode: mode_label,
         timeline,
+        turns: structured_turns,
     })
 }
 
@@ -969,6 +1122,16 @@ mod tests {
         let local_label = format_vram_label(large_base, false, "Vulkan");
         assert!(local_label.contains("vram · vulkan"));
         assert!(!local_label.chars().any(|c| c.is_ascii_uppercase()));
+
+        let (cuda_mb, cuda_label) =
+            probe_vram_estimate("large-v3-turbo-q5_0", false, true, GpuBackend::Cuda);
+        assert_eq!(cuda_mb, turbo_diar);
+        assert!(cuda_label.ends_with("vram · cuda"));
+
+        let (vulkan_mb, vulkan_label) =
+            probe_vram_estimate("large-v3-turbo-q5_0", false, false, GpuBackend::Vulkan);
+        assert_eq!(vulkan_mb, turbo_base);
+        assert!(vulkan_label.ends_with("vram · vulkan"));
     }
 
     #[test]
@@ -1051,5 +1214,48 @@ mod tests {
         assert_eq!(timeline.speakers[0].share_percent, 50.0);
         assert_eq!(timeline.speakers[1].speaker, "SPEAKER_01");
         assert_eq!(timeline.speakers[1].share_percent, 50.0);
+    }
+
+    #[test]
+    fn builds_structured_transcript_turns_preserving_optional_speakers_and_prose() {
+        let md = "\
+# Meeting Transcript: weekly_sync
+
+- **Source file:** `weekly_sync.m4a`
+
+---
+
+**[00:00:05] SPEAKER_00:** আসসালামু আলাইকুম, sprint review শুরু করি।
+
+**[00:01:15] SPEAKER_01:** api migration friday এর মধ্যে deploy করবো।
+
+**[00:03:00]** closing summary note without speaker.
+
+- Follow-up: check release installer checksums.
+";
+        let (timed, turns) = parse_transcript_turns_from_markdown(md);
+        assert_eq!(timed.len(), 3);
+        assert_eq!(turns.len(), 4);
+        assert_eq!(turns[0].index, 0);
+        assert_eq!(turns[0].timestamp.as_deref(), Some("00:00:05"));
+        assert_eq!(turns[0].seconds, Some(5.0));
+        assert_eq!(turns[0].speaker.as_deref(), Some("SPEAKER_00"));
+        assert_eq!(turns[1].index, 1);
+        assert_eq!(turns[1].speaker.as_deref(), Some("SPEAKER_01"));
+        assert_eq!(turns[2].index, 2);
+        assert_eq!(turns[2].timestamp.as_deref(), Some("00:03:00"));
+        assert_eq!(turns[2].speaker, None);
+        assert_eq!(turns[2].text, "closing summary note without speaker.");
+        assert_eq!(turns[3].index, 3);
+        assert_eq!(turns[3].timestamp, None);
+        assert_eq!(turns[3].seconds, None);
+        assert_eq!(turns[3].speaker, None);
+        assert_eq!(turns[3].text, "- Follow-up: check release installer checksums.");
+
+        // Non-diarized local turns must omit speaker labels on TranscriptTurn.
+        let local_turns = build_transcript_turns(&timed[..1], false);
+        assert_eq!(local_turns[0].speaker, None);
+        let diarized_turns = build_transcript_turns(&timed[..1], true);
+        assert_eq!(diarized_turns[0].speaker.as_deref(), Some("SPEAKER_00"));
     }
 }
