@@ -1,8 +1,8 @@
-use futures_util::StreamExt;
+use crate::downloader::{
+    resolve_github_token, ArtifactDownloader, DownloadOptions, DEFAULT_USER_AGENT,
+};
 use serde::Serialize;
 use serde_json::Value;
-use std::fs::{self, File};
-use std::io::Write;
 use std::path::PathBuf;
 use std::process::{Command, Stdio};
 use std::time::Duration;
@@ -189,36 +189,6 @@ fn format_404_release_error(authenticated: bool) -> String {
     }
 }
 
-pub(crate) fn resolve_github_token() -> Option<String> {
-    for var in ["GITHUB_TOKEN", "GH_TOKEN"] {
-        if let Ok(val) = std::env::var(var) {
-            let trimmed = val.trim();
-            if !trimmed.is_empty() {
-                return Some(trimmed.to_string());
-            }
-        }
-    }
-
-    let mut cmd = Command::new("gh");
-    cmd.args(["auth", "token"])
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::null());
-    #[cfg(windows)]
-    cmd.creation_flags(CREATE_NO_WINDOW);
-
-    let output = cmd.output().ok()?;
-    if !output.status.success() {
-        return None;
-    }
-    let token = String::from_utf8_lossy(&output.stdout).trim().to_string();
-    if token.is_empty() {
-        None
-    } else {
-        Some(token)
-    }
-}
-
 pub fn validate_download_url(url: &str) -> Result<(), String> {
     let trimmed = url.trim();
     if !trimmed.starts_with("https://") {
@@ -262,7 +232,7 @@ pub async fn check_for_updates(current_version: &str) -> Result<UpdateCheckResul
 
     let client = reqwest::Client::builder()
         .timeout(Duration::from_secs(15))
-        .user_agent(format!("kotha/{current_version}"))
+        .user_agent(DEFAULT_USER_AGENT)
         .build()
         .map_err(|err| format!("failed to build update check client: {err}"))?;
 
@@ -295,7 +265,6 @@ pub async fn check_for_updates(current_version: &str) -> Result<UpdateCheckResul
 }
 
 pub async fn download_and_launch_update<F>(
-    current_version: &str,
     url: &str,
     filename: &str,
     on_progress: F,
@@ -307,101 +276,24 @@ where
     let safe_name = sanitize_installer_filename(filename)?;
 
     let updates_dir = std::env::temp_dir().join("kotha-updates");
-    fs::create_dir_all(&updates_dir).map_err(|err| {
-        format!(
-            "failed to create updates temp dir {}: {err}",
-            updates_dir.display()
-        )
-    })?;
-
     let final_path = updates_dir.join(&safe_name);
-    let part_path = updates_dir.join(format!("{safe_name}.part"));
 
-    let redirect_policy = reqwest::redirect::Policy::custom(|attempt| {
-        if attempt.previous().len() >= 5 {
-            attempt.error("too many redirects while downloading update")
-        } else if let Err(msg) = validate_download_url(attempt.url().as_str()) {
-            attempt.error(msg)
-        } else {
-            attempt.follow()
-        }
-    });
+    let opts = DownloadOptions::default()
+        .with_url_allowlist(validate_download_url)
+        .with_github_release_auth(true)
+        .with_context_label("update installer download");
 
-    let client = reqwest::Client::builder()
-        .user_agent(format!("kotha/{current_version}"))
-        .redirect(redirect_policy)
-        .build()
-        .map_err(|err| format!("failed to build update download client: {err}"))?;
-
-    let mut req = client.get(url);
-    if url.starts_with("https://api.github.com/") {
-        req = req.header("Accept", "application/octet-stream");
-        if let Some(tok) = resolve_github_token() {
-            req = req.header("Authorization", format!("Bearer {tok}"));
-        }
-    }
-
-    let resp = req
-        .send()
-        .await
-        .map_err(|err| format!("failed downloading update installer: {err}"))?;
-
-    validate_download_url(resp.url().as_str())?;
-
-    if !resp.status().is_success() {
-        return Err(format!(
-            "update download failed with http {}.",
-            resp.status()
-        ));
-    }
-
-    let total_bytes = resp.content_length();
-    let mut file = File::create(&part_path)
-        .map_err(|err| format!("failed creating {}: {err}", part_path.display()))?;
-
-    let mut stream = resp.bytes_stream();
-    let mut downloaded: u64 = 0;
-    let mut last_percent: Option<u8> = None;
-
-    while let Some(chunk_res) = stream.next().await {
-        let chunk = chunk_res.map_err(|err| format!("update download stream error: {err}"))?;
-        file.write_all(&chunk)
-            .map_err(|err| format!("failed writing update installer: {err}"))?;
-        downloaded = downloaded.saturating_add(chunk.len() as u64);
-
-        let percent = total_bytes
-            .filter(|&t| t > 0)
-            .map(|t| ((downloaded.saturating_mul(100)) / t).min(100) as u8);
-
-        if percent != last_percent || downloaded == total_bytes.unwrap_or(0) {
-            last_percent = percent;
+    let name_for_progress = safe_name.clone();
+    ArtifactDownloader::shared()
+        .download_to_file(url, &final_path, opts, move |p| {
             on_progress(UpdateDownloadProgress {
-                filename: safe_name.clone(),
-                downloaded_bytes: downloaded,
-                total_bytes,
-                percent,
+                filename: name_for_progress.clone(),
+                downloaded_bytes: p.downloaded_bytes,
+                total_bytes: p.total_bytes,
+                percent: p.percent,
             });
-        }
-    }
-
-    file.flush()
-        .map_err(|err| format!("failed flushing update installer: {err}"))?;
-    drop(file);
-
-    if downloaded == 0 {
-        let _ = fs::remove_file(&part_path);
-        return Err("downloaded update installer was empty.".to_string());
-    }
-
-    if final_path.exists() {
-        let _ = fs::remove_file(&final_path);
-    }
-    fs::rename(&part_path, &final_path).map_err(|err| {
-        format!(
-            "failed finalizing update installer {}: {err}",
-            final_path.display()
-        )
-    })?;
+        })
+        .await?;
 
     #[cfg(windows)]
     {

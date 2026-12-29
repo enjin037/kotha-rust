@@ -4,6 +4,8 @@ mod autostart;
 mod diarization;
 mod dictation;
 mod dictation_policy;
+mod downloader;
+mod gemini_gateway;
 mod gemini_live;
 mod gemini_unary;
 mod llama_worker;
@@ -22,10 +24,10 @@ mod state;
 mod updater;
 mod vad;
 mod whisper_worker;
+mod worker_runtime;
 
 use diarization::DiarizationStatus;
 use dictation::{DictationController, TRAY_ID};
-use llama_worker::LlamaWorkerManager;
 use meeting_moments::MeetingMomentsResult;
 use meetings::{MeetingAudioProbe, MeetingJobRequest, MeetingJobResult};
 use models::{CustomLocalImportRequest, CustomUrlImportRequest, ModelCatalogEntry};
@@ -44,7 +46,7 @@ use tauri::{
 };
 use tauri_plugin_global_shortcut::GlobalShortcutExt;
 use updater::{UpdateCheckResult, EVENT_UPDATE_DOWNLOAD_PROGRESS};
-use whisper_worker::{WhisperWorkerManager, WorkerStatusInfo};
+use worker_runtime::{LocalWorkerRuntime, WorkerStatusInfo};
 
 const EVENT_MODEL_DOWNLOAD_PROGRESS: &str = "model-download-progress";
 const EVENT_DIARIZATION_DOWNLOAD_PROGRESS: &str = "diarization-download-progress";
@@ -57,8 +59,7 @@ struct AppQuitting(AtomicBool);
 fn shutdown_app_resources(app: &AppHandle) {
     dictation::abort_dictation(app);
     app.state::<PhoneticKeyboardManager>().shutdown();
-    app.state::<WhisperWorkerManager>().unload();
-    app.state::<LlamaWorkerManager>().unload();
+    app.state::<LocalWorkerRuntime>().unload_all();
     let _ = app.global_shortcut().unregister_all();
 }
 
@@ -259,11 +260,9 @@ fn save_settings(app: AppHandle, new_settings: AppSettings) -> Result<AppSetting
         .as_ref()
         .is_some_and(|p| p.gpu_backend != saved.gpu_backend)
     {
-        app.state::<LlamaWorkerManager>().unload();
-        let status = combined_worker_status(
-            app.state::<WhisperWorkerManager>().inner(),
-            app.state::<LlamaWorkerManager>().inner(),
-        );
+        let status = app
+            .state::<LocalWorkerRuntime>()
+            .evict_for_backend_switch();
         let _ = app.emit(EVENT_WORKER_STATUS_CHANGED, status);
     }
 
@@ -377,48 +376,15 @@ async fn download_custom_url_model(
     Ok((record.id, models::list_models(&data_dir, backend)))
 }
 
-fn combined_worker_status(
-    whisper: &WhisperWorkerManager,
-    llama: &LlamaWorkerManager,
-) -> WorkerStatusInfo {
-    let w = whisper.status();
-    let l = llama.status();
-    match (w.running, l.running) {
-        (true, true) => WorkerStatusInfo {
-            running: true,
-            device: Some("vulkan · whisper + llama".to_string()),
-            model_path: l.model_path.or(w.model_path),
-        },
-        (true, false) => w,
-        (false, true) => l,
-        (false, false) => WorkerStatusInfo {
-            running: false,
-            device: None,
-            model_path: None,
-        },
-    }
+#[tauri::command]
+fn get_worker_status(runtime: State<'_, LocalWorkerRuntime>) -> WorkerStatusInfo {
+    runtime.status()
 }
 
 #[tauri::command]
-fn get_worker_status(
-    whisper: State<'_, WhisperWorkerManager>,
-    llama: State<'_, LlamaWorkerManager>,
-) -> WorkerStatusInfo {
-    combined_worker_status(whisper.inner(), llama.inner())
-}
-
-#[tauri::command]
-fn unload_local_worker(
-    whisper: State<'_, WhisperWorkerManager>,
-    llama: State<'_, LlamaWorkerManager>,
-) -> WorkerStatusInfo {
-    whisper.unload();
-    llama.unload();
-    WorkerStatusInfo {
-        running: false,
-        device: None,
-        model_path: None,
-    }
+fn unload_local_worker(runtime: State<'_, LocalWorkerRuntime>) -> WorkerStatusInfo {
+    runtime.unload_all();
+    runtime.status()
 }
 
 #[tauri::command]
@@ -485,16 +451,10 @@ async fn download_and_launch_update(
     download_url: String,
     filename: String,
 ) -> Result<String, String> {
-    let current_version = app.package_info().version.to_string();
     let app_for_progress = app.clone();
-    let launched = updater::download_and_launch_update(
-        &current_version,
-        &download_url,
-        &filename,
-        move |progress| {
-            let _ = app_for_progress.emit(EVENT_UPDATE_DOWNLOAD_PROGRESS, progress);
-        },
-    )
+    let launched = updater::download_and_launch_update(&download_url, &filename, move |progress| {
+        let _ = app_for_progress.emit(EVENT_UPDATE_DOWNLOAD_PROGRESS, progress);
+    })
     .await?;
     Ok(launched.display().to_string())
 }
@@ -504,10 +464,9 @@ fn spawn_worker_idle_watchdog(app: AppHandle) {
         let mut interval = tokio::time::interval(Duration::from_secs(15));
         loop {
             interval.tick().await;
-            let whisper = app.state::<WhisperWorkerManager>().inner().clone();
-            let llama = app.state::<LlamaWorkerManager>().inner().clone();
-            // Zero disk I/O and zero blocking-thread spawns while both local GPU workers are already unloaded.
-            if !whisper.status().running && !llama.status().running {
+            let runtime = app.state::<LocalWorkerRuntime>().inner().clone();
+            // Zero disk I/O and zero blocking-thread spawns while local GPU workers are already unloaded.
+            if !runtime.status().running {
                 continue;
             }
 
@@ -519,20 +478,16 @@ fn spawn_worker_idle_watchdog(app: AppHandle) {
                 .map(|s| s.worker_idle_unload_secs)
                 .unwrap_or(300);
 
-            let whisper_for_status = whisper.clone();
-            let llama_for_status = llama.clone();
+            let runtime_for_status = runtime.clone();
             let unloaded_any = tauri::async_runtime::spawn_blocking(move || {
                 let timeout = Duration::from_secs(idle_secs);
-                let w_unloaded = whisper.unload_if_idle(timeout);
-                let l_unloaded = llama.unload_if_idle(timeout);
-                w_unloaded || l_unloaded
+                runtime.unload_if_idle(timeout)
             })
             .await
             .unwrap_or(false);
 
             if unloaded_any {
-                let status = combined_worker_status(&whisper_for_status, &llama_for_status);
-                let _ = app.emit(EVENT_WORKER_STATUS_CHANGED, status);
+                let _ = app.emit(EVENT_WORKER_STATUS_CHANGED, runtime_for_status.status());
             }
         }
     });
@@ -691,16 +646,9 @@ fn setup_tray(app: &tauri::App) -> tauri::Result<()> {
                 });
             }
             "unload_worker" => {
-                app.state::<WhisperWorkerManager>().unload();
-                app.state::<LlamaWorkerManager>().unload();
-                let _ = app.emit(
-                    EVENT_WORKER_STATUS_CHANGED,
-                    WorkerStatusInfo {
-                        running: false,
-                        device: None,
-                        model_path: None,
-                    },
-                );
+                let runtime = app.state::<LocalWorkerRuntime>();
+                runtime.unload_all();
+                let _ = app.emit(EVENT_WORKER_STATUS_CHANGED, runtime.status());
             }
             "quit" => {
                 app.state::<AppQuitting>().0.store(true, Ordering::Release);
@@ -740,8 +688,7 @@ pub fn run() {
         }))
         .manage(DictationState::default())
         .manage(DictationController::default())
-        .manage(WhisperWorkerManager::new())
-        .manage(LlamaWorkerManager::new())
+        .manage(LocalWorkerRuntime::new())
         .manage(PhoneticKeyboardManager::default())
         .manage(shortcuts::ActiveShortcuts::default())
         .manage(AppQuitting::default())

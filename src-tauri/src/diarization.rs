@@ -1,13 +1,12 @@
+use crate::downloader::{ArtifactDownloader, DownloadOptions};
 use crate::whisper_worker::TimedSegment;
-use futures_util::StreamExt;
 use serde::Serialize;
 use sherpa_onnx::{
     FastClusteringConfig, OfflineSpeakerDiarization, OfflineSpeakerDiarizationConfig,
     OfflineSpeakerSegmentationModelConfig, OfflineSpeakerSegmentationPyannoteModelConfig,
     SpeakerEmbeddingExtractorConfig,
 };
-use std::fs::{self, File};
-use std::io::Write;
+use std::fs;
 use std::path::{Path, PathBuf};
 
 const SEG_FILENAME: &str = "pyannote-segmentation-3.0.onnx";
@@ -55,55 +54,16 @@ pub fn diarization_status(data_dir: &Path) -> DiarizationStatus {
 
 async fn download_file<F>(url: &str, dest: &Path, on_percent: F) -> Result<(), String>
 where
-    F: Fn(u8),
+    F: Fn(u8) + Send + Sync,
 {
-    if let Some(parent) = dest.parent() {
-        fs::create_dir_all(parent)
-            .map_err(|err| format!("Failed creating diarization dir: {err}"))?;
-    }
-    let part = dest.with_extension("onnx.part");
-    let client = reqwest::Client::builder()
-        .user_agent("Kotha/0.4")
-        .build()
-        .map_err(|err| format!("Failed building HTTP client: {err}"))?;
-
-    let resp = client
-        .get(url)
-        .send()
-        .await
-        .map_err(|err| format!("Failed downloading {url}: {err}"))?;
-    if !resp.status().is_success() {
-        return Err(format!("Download {url} failed with HTTP {}", resp.status()));
-    }
-
-    let total = resp.content_length();
-    let mut file =
-        File::create(&part).map_err(|err| format!("Failed creating {}: {err}", part.display()))?;
-    let mut stream = resp.bytes_stream();
-    let mut downloaded: u64 = 0;
-    let mut last_pct: Option<u8> = None;
-
-    while let Some(chunk_res) = stream.next().await {
-        let chunk = chunk_res.map_err(|err| format!("Download stream error: {err}"))?;
-        file.write_all(&chunk)
-            .map_err(|err| format!("Write error: {err}"))?;
-        downloaded += chunk.len() as u64;
-        if let Some(t) = total.filter(|&v| v > 0) {
-            let pct = ((downloaded.saturating_mul(100)) / t).min(100) as u8;
-            if Some(pct) != last_pct {
-                last_pct = Some(pct);
+    let opts = DownloadOptions::default().with_context_label("diarization model download");
+    ArtifactDownloader::shared()
+        .download_to_file(url, dest, opts, |p| {
+            if let Some(pct) = p.percent {
                 on_percent(pct);
             }
-        }
-    }
-    file.flush().map_err(|err| format!("Flush error: {err}"))?;
-    drop(file);
-
-    if dest.exists() {
-        let _ = fs::remove_file(dest);
-    }
-    fs::rename(&part, dest)
-        .map_err(|err| format!("Failed finalizing {}: {err}", dest.display()))?;
+        })
+        .await?;
     Ok(())
 }
 

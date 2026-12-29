@@ -1,34 +1,21 @@
 use crate::audio_decode;
 use crate::diarization;
 use crate::dictation_policy;
-use crate::gemini_unary::{extract_interaction_text, DEFAULT_UNARY_MODEL};
+use crate::gemini_gateway::{GeminiGateway, DEFAULT_UNARY_MODEL};
 use crate::models;
 use crate::secrets;
 use crate::settings;
-use crate::llama_worker::LlamaWorkerManager;
-use crate::whisper_worker::{TimedSegment, WhisperWorkerManager};
+use crate::whisper_worker::TimedSegment;
+use crate::worker_runtime::LocalWorkerRuntime;
 use chrono::Local;
 use serde::{Deserialize, Serialize};
-use serde_json::{json, Value};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::time::{Duration, Instant};
+use std::time::Instant;
 use tauri::{AppHandle, Emitter, Manager};
 
 pub const EVENT_MEETING_PROGRESS: &str = "meeting-progress";
-
-const INTERACTIONS_URL: &str = "https://generativelanguage.googleapis.com/v1beta/interactions";
-const FILES_UPLOAD_URL: &str = "https://generativelanguage.googleapis.com/upload/v1beta/files";
-const FILES_BASE_URL: &str = "https://generativelanguage.googleapis.com/v1beta";
-const DEFAULT_POLISH_MODEL: &str = "gemini-helium";
-
-const POLISH_PROMPT: &str = "\
-You are cleaning up an automated Bengali + English meeting transcript. \
-Fix Bengali/Banglish speech recognition errors into natural Mixed-Script Output \
-(Bengali words in বাংলা script, English/technical terms in English). \
-STRICT RULES: Keep every timestamp (e.g. **[00:12:34] SPEAKER_00:**) and speaker label verbatim. \
-Do NOT summarize, omit, or merge speaker turns. Return ONLY the cleaned Markdown lines.";
 
 #[derive(Debug, Clone, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -620,19 +607,6 @@ pub fn split_markdown_chunks(body: &str, max_chunk_chars: usize) -> Vec<String> 
     chunks
 }
 
-fn strip_markdown_fence(text: &str) -> String {
-    let trimmed = text.trim();
-    if let Some(rest) = trimmed.strip_prefix("```") {
-        if let Some(newline_idx) = rest.find('\n') {
-            let body = &rest[newline_idx + 1..];
-            if let Some(stripped) = body.strip_suffix("```") {
-                return stripped.trim().to_string();
-            }
-        }
-    }
-    trimmed.to_string()
-}
-
 fn mime_type_for_path(path: &Path) -> &'static str {
     match path
         .extension()
@@ -662,29 +636,6 @@ fn emit_progress(app: &AppHandle, stage: &str, detail: impl Into<String>, percen
     );
 }
 
-async fn delete_uploaded_file_best_effort(client: &reqwest::Client, api_key: &str, file_name: &str) {
-    let url = format!("{FILES_BASE_URL}/{file_name}");
-    match client
-        .delete(&url)
-        .header("x-goog-api-key", api_key)
-        .send()
-        .await
-    {
-        Ok(resp) if resp.status().is_success() => {
-            eprintln!("[Kotha Cloud Meeting] Deleted uploaded file {file_name}.");
-        }
-        Ok(resp) => {
-            eprintln!(
-                "[Kotha Cloud Meeting] Warning: delete {file_name} returned HTTP {}.",
-                resp.status()
-            );
-        }
-        Err(err) => {
-            eprintln!("[Kotha Cloud Meeting] Warning: delete {file_name} failed: {err}");
-        }
-    }
-}
-
 async fn transcribe_meeting_cloud(
     app: &AppHandle,
     audio_path: &Path,
@@ -692,209 +643,22 @@ async fn transcribe_meeting_cloud(
     custom_vocabulary: &[String],
     diarize: bool,
 ) -> Result<String, String> {
-    let client = reqwest::Client::builder()
-        .timeout(Duration::from_secs(300))
-        .build()
-        .map_err(|err| format!("Failed creating HTTP client: {err}"))?;
-
-    emit_progress(
-        app,
-        "uploading",
-        "uploading audio to gemini files api (will be auto-deleted after transcription)…",
-        Some(10),
-    );
-
     let file_bytes = fs::read(audio_path)
         .map_err(|err| format!("Failed reading {}: {err}", audio_path.display()))?;
     let mime = mime_type_for_path(audio_path);
-
-    let upload_resp = client
-        .post(FILES_UPLOAD_URL)
-        .query(&[("uploadType", "media")])
-        .header("x-goog-api-key", api_key)
-        .header("X-Goog-Upload-Protocol", "raw")
-        .header("Content-Type", mime)
-        .body(file_bytes)
-        .send()
-        .await
-        .map_err(|err| format!("Gemini Files API upload failed: {err}"))?;
-
-    let upload_status = upload_resp.status();
-    let upload_text = upload_resp
-        .text()
-        .await
-        .map_err(|err| format!("Failed reading upload response: {err}"))?;
-    if !upload_status.is_success() {
-        return Err(format!("Files API upload HTTP {upload_status}: {upload_text}"));
-    }
-
-    let upload_json: Value = serde_json::from_str(&upload_text)
-        .map_err(|err| format!("Invalid Files API JSON: {err}"))?;
-    let file_obj = upload_json.get("file").unwrap_or(&upload_json);
-    let file_name = file_obj
-        .get("name")
-        .and_then(|v| v.as_str())
-        .map(str::to_string);
-
-    // Run transcription and ALWAYS delete the uploaded file afterward (try/finally guarantee).
-    let outcome = async {
-        let file_uri = file_obj
-            .get("uri")
-            .and_then(|v| v.as_str())
-            .ok_or_else(|| "Files API response missing file.uri.".to_string())?
-            .to_string();
-
-        emit_progress(
-            app,
-            "transcribing",
-            "starting background transcription on gemini-transcribe-1…",
-            Some(25),
-        );
-
-        let transcription_cfg = if diarize {
-            // Verbatim mode is required for speaker diarization (and does not accept custom_vocabulary).
-            json!({
-                "mode": {
-                    "type": "verbatim",
-                    "diarization_mode": "speaker"
-                }
-            })
-        } else {
-            let mut cfg = json!({ "mode": "smart" });
-            if !custom_vocabulary.is_empty() {
-                let capped: Vec<&String> = custom_vocabulary.iter().take(1000).collect();
-                cfg["custom_vocabulary"] = json!(capped);
-            }
-            cfg
-        };
-
-        let create_payload = json!({
-            "model": DEFAULT_UNARY_MODEL,
-            "input": [{
-                "type": "audio",
-                "uri": file_uri,
-                "mime_type": mime
-            }],
-            "generation_config": {
-                "transcription_config": transcription_cfg
+    let app_for_progress = app.clone();
+    GeminiGateway::shared()
+        .transcribe_meeting_audio(
+            api_key,
+            file_bytes,
+            mime,
+            custom_vocabulary,
+            diarize,
+            move |stage, detail, percent| {
+                emit_progress(&app_for_progress, stage, detail, percent);
             },
-            "background": true,
-            "store": true
-        });
-
-        let create_resp = client
-            .post(INTERACTIONS_URL)
-            .header("x-goog-api-key", api_key)
-            .json(&create_payload)
-            .send()
-            .await
-            .map_err(|err| format!("Create background interaction failed: {err}"))?;
-        let create_status = create_resp.status();
-        let create_text = create_resp
-            .text()
-            .await
-            .map_err(|err| format!("Failed reading interaction response: {err}"))?;
-        if !create_status.is_success() {
-            return Err(format!(
-                "Cloud transcription HTTP {create_status}: {create_text}"
-            ));
-        }
-
-        let mut interaction: Value = serde_json::from_str(&create_text)
-            .map_err(|err| format!("Invalid interaction JSON: {err}"))?;
-        let interaction_id = interaction
-            .get("id")
-            .and_then(|v| v.as_str())
-            .ok_or_else(|| "Interaction response missing id.".to_string())?
-            .to_string();
-
-        let started = Instant::now();
-        let max_wait = Duration::from_secs(3600);
-        let mut poll_count: u32 = 0;
-
-        loop {
-            let status = interaction
-                .get("status")
-                .and_then(|v| v.as_str())
-                .unwrap_or("");
-            if status == "completed" {
-                return Ok(extract_interaction_text(&interaction));
-            }
-            if status == "failed" || status == "cancelled" {
-                return Err(format!(
-                    "Cloud transcription {status}: {}",
-                    interaction
-                        .get("errors")
-                        .map(|v| v.to_string())
-                        .unwrap_or(interaction_id)
-                ));
-            }
-            if started.elapsed() >= max_wait {
-                return Err("Cloud transcription timed out after 60 minutes.".to_string());
-            }
-
-            poll_count += 1;
-            let pct = (30 + (poll_count * 2).min(60)) as u8;
-            emit_progress(
-                app,
-                "transcribing",
-                format!("transcribing in gemini cloud (status: {status}, poll #{poll_count})…"),
-                Some(pct),
-            );
-
-            tokio::time::sleep(Duration::from_secs(5)).await;
-
-            let poll_url = format!("{INTERACTIONS_URL}/{interaction_id}");
-            let mut consecutive_poll_errors = 0u32;
-            loop {
-                match client
-                    .get(&poll_url)
-                    .header("x-goog-api-key", api_key)
-                    .send()
-                    .await
-                {
-                    Ok(poll_resp) if poll_resp.status().is_success() => {
-                        let poll_text = poll_resp
-                            .text()
-                            .await
-                            .map_err(|err| format!("Failed reading poll response: {err}"))?;
-                        interaction = serde_json::from_str(&poll_text)
-                            .map_err(|err| format!("Invalid poll JSON: {err}"))?;
-                        break;
-                    }
-                    Ok(poll_resp) => {
-                        consecutive_poll_errors += 1;
-                        let st = poll_resp.status();
-                        if consecutive_poll_errors >= 5 || !st.is_server_error() {
-                            let body = poll_resp.text().await.unwrap_or_default();
-                            return Err(format!("Cloud poll HTTP {st}: {body}"));
-                        }
-                        tokio::time::sleep(Duration::from_secs(5)).await;
-                    }
-                    Err(err) => {
-                        consecutive_poll_errors += 1;
-                        if consecutive_poll_errors >= 5 {
-                            return Err(format!("Polling interaction failed after retries: {err}"));
-                        }
-                        tokio::time::sleep(Duration::from_secs(5)).await;
-                    }
-                }
-            }
-        }
-    }
-    .await;
-
-    if let Some(name) = file_name {
-        emit_progress(
-            app,
-            "cleanup",
-            "deleting uploaded audio file from gemini files api…",
-            Some(95),
-        );
-        delete_uploaded_file_best_effort(&client, api_key, &name).await;
-    }
-
-    outcome
+        )
+        .await
 }
 
 async fn polish_markdown_with_gemini(
@@ -902,77 +666,12 @@ async fn polish_markdown_with_gemini(
     markdown_text: &str,
     api_key: &str,
 ) -> Result<String, String> {
-    let separator = "\n---\n";
-    let (prefix, body) = if let Some((head, rest)) = markdown_text.split_once(separator) {
-        (format!("{head}{separator}\n"), rest)
-    } else {
-        (String::new(), markdown_text)
-    };
-
-    let chunks = split_markdown_chunks(body, 8000);
-    if chunks.is_empty() {
-        return Ok(markdown_text.to_string());
-    }
-
-    let client = reqwest::Client::builder()
-        .timeout(Duration::from_secs(60))
-        .build()
-        .map_err(|err| format!("Failed building polish client: {err}"))?;
-
-    let total = chunks.len();
-    let mut polished = Vec::with_capacity(total);
-    let mut succeeded_chunks: usize = 0;
-
-    for (idx, chunk) in chunks.iter().enumerate() {
-        let pct = (((idx + 1) * 100) / total) as u8;
-        emit_progress(
-            app,
-            "polishing",
-            format!("polishing transcript chunk {}/{total} ({DEFAULT_POLISH_MODEL})…", idx + 1),
-            Some(pct),
-        );
-
-        let payload = json!({
-            "model": DEFAULT_POLISH_MODEL,
-            "input": format!("{POLISH_PROMPT}\n\n{chunk}"),
-            "store": false
-        });
-
-        let cleaned = match client
-            .post(INTERACTIONS_URL)
-            .header("x-goog-api-key", api_key)
-            .json(&payload)
-            .send()
-            .await
-        {
-            Ok(resp) if resp.status().is_success() => {
-                if let Ok(text) = resp.text().await {
-                    if let Ok(val) = serde_json::from_str::<Value>(&text) {
-                        let out = strip_markdown_fence(&extract_interaction_text(&val));
-                        if out.is_empty() {
-                            chunk.clone()
-                        } else {
-                            succeeded_chunks += 1;
-                            out
-                        }
-                    } else {
-                        chunk.clone()
-                    }
-                } else {
-                    chunk.clone()
-                }
-            }
-            _ => chunk.clone(),
-        };
-
-        polished.push(cleaned);
-    }
-
-    if succeeded_chunks == 0 {
-        return Err("Transcript polish failed on every chunk (gemini-helium unreachable or returned an error). Raw .md transcript was still saved.".to_string());
-    }
-
-    Ok(format!("{prefix}{}\n", polished.join("\n\n")))
+    let app_for_progress = app.clone();
+    GeminiGateway::shared()
+        .polish_markdown(api_key, markdown_text, move |stage, detail, percent| {
+            emit_progress(&app_for_progress, stage, detail, percent);
+        })
+        .await
 }
 
 pub async fn run_meeting_job(
@@ -1060,14 +759,12 @@ pub async fn run_meeting_job(
             Some(10),
         );
 
-        // Mutual exclusion on 6 GB VRAM: unload llama-server before local Whisper meeting transcription.
-        app.state::<LlamaWorkerManager>().unload();
-        let worker_mgr = app.state::<WhisperWorkerManager>().inner().clone();
+        let runtime = app.state::<LocalWorkerRuntime>().inner().clone();
         let samples_for_whisper = samples_16k.clone();
         let prompt = local_model.build_initial_prompt(&merged_vocabulary);
         let app_for_progress = app.clone();
         let (mut segments, device) = tauri::async_runtime::spawn_blocking(move || {
-            worker_mgr.transcribe_meeting_segments(
+            runtime.transcribe_meeting_segments(
                 &local_model,
                 &samples_for_whisper,
                 prompt.as_deref(),

@@ -4,7 +4,7 @@ use crate::dictation_policy::{
 };
 use crate::gemini_live::{self, DEFAULT_LIVE_MODEL};
 use crate::gemini_unary::{self, DEFAULT_UNARY_MODEL};
-use crate::llama_worker::{Gemma4AudioRequest, LlamaWorkerManager};
+use crate::llama_worker::Gemma4AudioRequest;
 use crate::models::{self, ModelEngine, ResolvedLocalModel};
 use crate::paste;
 use crate::romanize;
@@ -16,7 +16,7 @@ use crate::vad::{
     compute_rms, is_whisper_hallucination, stitch_chunk_texts, trim_silence_16k, LocalVadChunker,
     SilenceAutoStopTracker,
 };
-use crate::whisper_worker::WhisperWorkerManager;
+use crate::worker_runtime::LocalWorkerRuntime;
 use serde::Serialize;
 use std::sync::{
     atomic::{AtomicBool, Ordering},
@@ -174,7 +174,7 @@ impl ActiveSession {
 
 async fn decode_and_emit_local_chunk(
     chunk: Vec<f32>,
-    whisper_mgr: &WhisperWorkerManager,
+    runtime: &LocalWorkerRuntime,
     local_model: &ResolvedLocalModel,
     initial_prompt: Option<&str>,
     language_override: Option<&'static str>,
@@ -185,11 +185,11 @@ async fn decode_and_emit_local_chunk(
     // Compute RMS over trimmed voiced speech (excluding 900 ms pre-roll + silence hangover)
     // so genuine short utterances like "Thank you." are never misclassified as silence hallucinations.
     let voiced_rms = compute_rms(&trim_silence_16k(&chunk));
-    let mgr = whisper_mgr.clone();
+    let rt = runtime.clone();
     let model = local_model.clone();
     let prompt = initial_prompt.map(str::to_string);
     let (text, device) = tauri::async_runtime::spawn_blocking(move || {
-        mgr.transcribe(&model, &chunk, prompt.as_deref(), language_override)
+        rt.transcribe_whisper(&model, &chunk, prompt.as_deref(), language_override)
     })
     .await
     .map_err(|err| format!("local chunk worker join error: {err}"))??;
@@ -208,16 +208,12 @@ async fn decode_and_emit_local_chunk(
 
 async fn run_local_whisper_chunked_session(
     mut f32_rx: mpsc::UnboundedReceiver<Vec<f32>>,
-    whisper_mgr: WhisperWorkerManager,
-    llama_mgr: LlamaWorkerManager,
+    runtime: LocalWorkerRuntime,
     local_model: ResolvedLocalModel,
     initial_prompt: Option<String>,
     language_override: Option<&'static str>,
     app: AppHandle,
 ) -> Result<LocalChunkOutcome, String> {
-    // 6 GB VRAM mutual exclusion: unload llama-server before running Whisper chunks.
-    llama_mgr.unload();
-
     let mut chunker = LocalVadChunker::new();
     let mut decoded_chunks: Vec<String> = Vec::new();
     let mut active_device = String::new();
@@ -228,7 +224,7 @@ async fn run_local_whisper_chunked_session(
             decoded_any_chunk = true;
             decode_and_emit_local_chunk(
                 chunk,
-                &whisper_mgr,
+                &runtime,
                 &local_model,
                 initial_prompt.as_deref(),
                 language_override,
@@ -244,7 +240,7 @@ async fn run_local_whisper_chunked_session(
         decoded_any_chunk = true;
         decode_and_emit_local_chunk(
             tail,
-            &whisper_mgr,
+            &runtime,
             &local_model,
             initial_prompt.as_deref(),
             language_override,
@@ -476,8 +472,7 @@ fn prewarm_local_worker(
     gpu_backend: crate::settings::GpuBackend,
 ) {
     let model = local_model.clone();
-    let whisper_mgr = app.state::<WhisperWorkerManager>().inner().clone();
-    let llama_mgr = app.state::<LlamaWorkerManager>().inner().clone();
+    let runtime = app.state::<LocalWorkerRuntime>().inner().clone();
     let data_dir = match app.path().app_data_dir() {
         Ok(d) => d,
         Err(_) => return,
@@ -486,18 +481,16 @@ fn prewarm_local_worker(
     tauri::async_runtime::spawn(async move {
         match model.inference.engine {
             ModelEngine::Whisper => {
-                llama_mgr.unload();
                 let path = model.path.clone();
                 let _ = tauri::async_runtime::spawn_blocking(move || {
-                    whisper_mgr.prewarm(&path);
+                    runtime.prewarm_whisper(&path);
                 })
                 .await;
             }
             ModelEngine::Gemma4Audio => {
-                whisper_mgr.unload();
                 if let Some((model_path, mmproj_path)) = model.gemma4_paths() {
-                    llama_mgr
-                        .prewarm(&data_dir, gpu_backend, model_path, Some(mmproj_path))
+                    runtime
+                        .prewarm_llama(&data_dir, gpu_backend, model_path, Some(mmproj_path))
                         .await;
                 }
             }
@@ -665,8 +658,7 @@ fn start_dictation(app: &AppHandle, hold_trigger_vk: Option<u16>) -> DictationSt
         if let Some(ref model) = local_model {
             if model.inference.engine == ModelEngine::Whisper {
                 let (tx, rx) = mpsc::unbounded_channel::<Vec<f32>>();
-                let whisper_mgr = app.state::<WhisperWorkerManager>().inner().clone();
-                let llama_mgr = app.state::<LlamaWorkerManager>().inner().clone();
+                let runtime = app.state::<LocalWorkerRuntime>().inner().clone();
                 let model_clone = model.clone();
                 let prompt = model.build_initial_prompt(&plan.merged_vocabulary);
                 let lang_override =
@@ -674,8 +666,7 @@ fn start_dictation(app: &AppHandle, hold_trigger_vk: Option<u16>) -> DictationSt
                 let app_for_local = app.clone();
                 let task = tauri::async_runtime::spawn(run_local_whisper_chunked_session(
                     rx,
-                    whisper_mgr,
-                    llama_mgr,
+                    runtime,
                     model_clone,
                     prompt,
                     lang_override,
@@ -939,23 +930,20 @@ fn stop_dictation(app: &AppHandle) -> DictationStatus {
             let local_t0 = Instant::now();
             if let Some(local_model) = session.local_model.clone() {
                 let trimmed_audio = trim_silence_16k(&recorded);
-                let whisper_mgr = app_handle.state::<WhisperWorkerManager>().inner().clone();
-                let llama_mgr = app_handle.state::<LlamaWorkerManager>().inner().clone();
+                let runtime = app_handle.state::<LocalWorkerRuntime>().inner().clone();
                 let gpu_backend = session.settings.gpu_backend;
                 let whisper_lang_override =
                     (session.plan.output_style == OutputStyle::CleanBangla).then_some("bn");
 
                 match local_model.inference.engine {
                     ModelEngine::Whisper => {
-                        // Mutual exclusion on 6 GB VRAM: unload llama-server before running Whisper.
-                        llama_mgr.unload();
                         let chunk_rms = compute_rms(&trimmed_audio);
                         let audio_for_local = trimmed_audio.clone();
                         let prompt =
                             local_model.build_initial_prompt(&session.plan.merged_vocabulary);
 
                         let local_res = tauri::async_runtime::spawn_blocking(move || {
-                            whisper_mgr.transcribe(
+                            runtime.transcribe_whisper(
                                 &local_model,
                                 &audio_for_local,
                                 prompt.as_deref(),
@@ -981,8 +969,6 @@ fn stop_dictation(app: &AppHandle) -> DictationStatus {
                         }
                     }
                     ModelEngine::Gemma4Audio => {
-                        // Mutual exclusion on 6 GB VRAM: unload Whisper before loading Gemma 4 E2B-it (~4.2 GB).
-                        whisper_mgr.unload();
                         match (
                             app_handle.path().app_data_dir(),
                             local_model.gemma4_paths(),
@@ -990,7 +976,7 @@ fn stop_dictation(app: &AppHandle) -> DictationStatus {
                             (Ok(data_dir), Some((model_path, mmproj_path))) => {
                                 let wav_bytes =
                                     encode_wav_pcm16_mono(&trimmed_audio, TARGET_SAMPLE_RATE);
-                                match llama_mgr
+                                match runtime
                                     .transcribe_gemma4_audio(Gemma4AudioRequest {
                                         data_dir: &data_dir,
                                         backend: gpu_backend,

@@ -1,13 +1,10 @@
-use crate::gemini_unary::extract_interaction_text;
+use crate::gemini_gateway::{strip_code_fence, GeminiGateway, DEFAULT_FORMAT_MODEL};
 use crate::meetings::{format_timestamp, normalize_timestamp_str, parse_markdown_turns};
 use crate::secrets;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
-use std::time::Duration;
 
-const INTERACTIONS_URL: &str = "https://generativelanguage.googleapis.com/v1beta/interactions";
-const MOMENTS_MODEL: &str = "gemini-helium";
-const MOMENTS_TIMEOUT_SECS: u64 = 30;
+const MOMENTS_MODEL: &str = DEFAULT_FORMAT_MODEL;
 const MAX_PROMPT_CHARS: usize = 60_000;
 
 const MOMENTS_INSTRUCTIONS: &str = "\
@@ -87,19 +84,6 @@ fn truncate_chars(text: &str, max_chars: usize) -> String {
     }
 }
 
-fn strip_json_fence(raw: &str) -> &str {
-    let trimmed = raw.trim();
-    if let Some(rest) = trimmed.strip_prefix("```") {
-        if let Some(newline_idx) = rest.find('\n') {
-            let body = &rest[newline_idx + 1..];
-            if let Some(stripped) = body.strip_suffix("```") {
-                return stripped.trim();
-            }
-        }
-    }
-    trimmed
-}
-
 fn clean_opt_str(value: Option<String>) -> Option<String> {
     value
         .map(|s| s.trim().to_string())
@@ -171,7 +155,7 @@ pub fn build_moments_request_body(markdown: &str) -> Value {
 
 /// Parse and normalize structured JSON returned by Gemini Meeting Moments extraction.
 pub fn parse_moments_json(raw: &str) -> Result<MeetingMomentsResult, String> {
-    let cleaned = strip_json_fence(raw);
+    let cleaned = strip_code_fence(raw);
     let payload: RawMomentsPayload = serde_json::from_str(cleaned)
         .map_err(|err| format!("failed parsing meeting moments json: {err}"))?;
 
@@ -382,70 +366,13 @@ pub fn extract_moments_heuristic(markdown: &str) -> MeetingMomentsResult {
     }
 }
 
-/// Extract structured Meeting Moments using `gemini-helium` over `v1beta/interactions`
-/// with a strict 30-second timeout and `store: false`.
-pub async fn extract_moments_via_gemini(
-    api_key: &str,
-    markdown: &str,
-) -> Result<MeetingMomentsResult, String> {
-    let client = reqwest::Client::builder()
-        .timeout(Duration::from_secs(MOMENTS_TIMEOUT_SECS))
-        .build()
-        .map_err(|err| format!("failed creating moments http client: {err}"))?;
-
-    let payload = build_moments_request_body(markdown);
-    let response = client
-        .post(INTERACTIONS_URL)
-        .header("x-goog-api-key", api_key)
-        .json(&payload)
-        .send()
-        .await
-        .map_err(|err| format!("gemini meeting moments request failed: {err}"))?;
-
-    let status = response.status();
-    let body_text = response
-        .text()
-        .await
-        .map_err(|err| format!("failed reading gemini meeting moments response: {err}"))?;
-
-    if !status.is_success() {
-        return Err(format!("gemini meeting moments http {status}: {body_text}"));
-    }
-
-    let json_body: Value = serde_json::from_str(&body_text)
-        .map_err(|err| format!("invalid gemini meeting moments json: {err}"))?;
-    let raw_text = extract_interaction_text(&json_body);
-    if raw_text.is_empty() {
-        return Err("gemini returned an empty meeting moments response.".to_string());
-    }
-
-    let parsed = parse_moments_json(&raw_text)?;
-    if parsed.action_items.is_empty() && parsed.decisions.is_empty() && parsed.jumps.is_empty() {
-        return Err("gemini returned zero meeting moments.".to_string());
-    }
-
-    Ok(parsed)
-}
-
 /// Extract Meeting Moments using Gemini when an API key is configured,
 /// falling back cleanly to the deterministic offline heuristic if no key exists or Gemini fails.
 pub async fn extract_meeting_moments(markdown: &str) -> Result<MeetingMomentsResult, String> {
-    if markdown.trim().is_empty() {
-        return Err("transcript is empty.".to_string());
-    }
-
-    if let Ok(Some(api_key)) = secrets::get_gemini_api_key() {
-        match extract_moments_via_gemini(&api_key, markdown).await {
-            Ok(result) => return Ok(result),
-            Err(err) => {
-                eprintln!(
-                    "[Kotha Moments] Gemini extraction failed ({err}); falling back to local heuristic."
-                );
-            }
-        }
-    }
-
-    Ok(extract_moments_heuristic(markdown))
+    let api_key = secrets::get_gemini_api_key().ok().flatten();
+    GeminiGateway::shared()
+        .extract_meeting_moments(api_key.as_deref(), markdown)
+        .await
 }
 
 #[cfg(test)]
