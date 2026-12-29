@@ -183,6 +183,15 @@ const CODE_SWITCH_INFERENCE: ModelInferenceProfile = ModelInferenceProfile {
     default_prompt: Some("English and বাংলা mixed speech."),
 };
 
+const CODE_SWITCH_DICTATION_INFERENCE: ModelInferenceProfile = ModelInferenceProfile {
+    role: ModelRole::CodeSwitch,
+    engine: ModelEngine::Whisper,
+    language: None,
+    supports_timestamps: false,
+    normalize_nfc: true,
+    default_prompt: Some("English and বাংলা mixed speech."),
+};
+
 const BENGALIAI_INFERENCE: ModelInferenceProfile = ModelInferenceProfile {
     role: ModelRole::BanglaOnly,
     engine: ModelEngine::Whisper,
@@ -213,6 +222,11 @@ const GEMMA4_AUDIO_INFERENCE: ModelInferenceProfile = ModelInferenceProfile {
 const TURBO_Q5_ARTIFACTS: &[ArtifactSpec] = &[ArtifactSpec {
     filename: "ggml-large-v3-turbo-q5_0.bin",
     url: "https://huggingface.co/ggerganov/whisper.cpp/resolve/main/ggml-large-v3-turbo-q5_0.bin",
+}];
+
+const BN_EN_CS_Q8_ARTIFACTS: &[ArtifactSpec] = &[ArtifactSpec {
+    filename: "ggml-whisper-medium-bn-en-cs-q8_0.bin",
+    url: "https://github.com/enjin037/kotha-rust/releases/download/v0.6.0/ggml-whisper-medium-bn-en-cs-q8_0.bin",
 }];
 
 const LARGE_V3_Q5_ARTIFACTS: &[ArtifactSpec] = &[ArtifactSpec {
@@ -262,6 +276,17 @@ const CATALOG: &[CatalogSpec] = &[
         heavy_on_battery: false,
         artifacts: TURBO_Q5_ARTIFACTS,
         inference: CODE_SWITCH_INFERENCE,
+    },
+    CatalogSpec {
+        id: "whisper-medium-bn-en-cs-q8_0",
+        name: "whisper medium bn-en-cs (q8_0)",
+        size_label: "~785 mb",
+        description: "bangladeshi বাংলা + english code-switching fine-tune (apache-2.0, dictation only, pairs with spell corrector).",
+        recommended: true,
+        estimated_vram_mb: 1200,
+        heavy_on_battery: false,
+        artifacts: BN_EN_CS_Q8_ARTIFACTS,
+        inference: CODE_SWITCH_DICTATION_INFERENCE,
     },
     CatalogSpec {
         id: "gemma-4-e2b-audio",
@@ -723,7 +748,11 @@ pub fn lighter_battery_fallback(
 
     let candidates: &[&str] = match spec.inference.role {
         ModelRole::EnglishOnly => &["small-en-q5_1", "large-v3-turbo-q5_0"],
-        ModelRole::CodeSwitch => &["large-v3-turbo-q5_0", "bengaliai-whisper-medium"],
+        ModelRole::CodeSwitch => &[
+            "large-v3-turbo-q5_0",
+            "whisper-medium-bn-en-cs-q8_0",
+            "bengaliai-whisper-medium",
+        ],
         ModelRole::BanglaOnly => &["bengaliai-whisper-medium", "large-v3-turbo-q5_0"],
     };
 
@@ -1253,10 +1282,12 @@ mod tests {
     fn every_catalog_model_is_directly_downloadable_with_explicit_role() {
         let dir = unique_temp_dir("catalog");
         let entries = list_models(&dir, GpuBackend::Vulkan);
-        assert_eq!(entries.len(), 7);
-        assert!(entries
-            .iter()
-            .all(|m| m.download_url.starts_with("https://huggingface.co/")));
+        assert_eq!(entries.len(), 8);
+        assert!(entries.iter().all(|m| {
+            m.download_url.starts_with("https://huggingface.co/")
+                || m.download_url
+                    .starts_with("https://github.com/enjin037/kotha-rust/releases/download/")
+        }));
         for entry in &entries {
             assert!(
                 !entry.name.chars().any(|c| c.is_ascii_uppercase()),
@@ -1277,6 +1308,7 @@ mod tests {
 
         let ids: Vec<&str> = entries.iter().map(|m| m.id.as_str()).collect();
         assert!(ids.contains(&"large-v3-turbo-q5_0"));
+        assert!(ids.contains(&"whisper-medium-bn-en-cs-q8_0"));
         assert!(ids.contains(&"gemma-4-e2b-audio"));
         assert!(!ids.contains(&"dual-pass-mixed-script"));
         assert!(ids.contains(&"large-v3-q5_0"));

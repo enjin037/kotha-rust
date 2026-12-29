@@ -11,7 +11,9 @@ use std::fs;
 use std::io::{self, BufRead, Write};
 use std::time::Instant;
 use unicode_normalization::UnicodeNormalization;
-use whisper_rs::{FullParams, SamplingStrategy, WhisperContext, WhisperContextParameters};
+use whisper_rs::{
+    FullParams, SamplingStrategy, WhisperContext, WhisperContextParameters, WhisperState,
+};
 
 #[derive(Debug, Default, Deserialize)]
 struct TranscribeOptions {
@@ -183,15 +185,11 @@ fn compute_whisper_threads(logical_cores: usize) -> i32 {
 }
 
 fn transcribe_segments(
-    ctx: &WhisperContext,
+    state: &mut WhisperState,
     samples: &[f32],
     options: &TranscribeOptions,
     report_progress: bool,
 ) -> Result<Vec<SegmentOut>, String> {
-    let mut state = ctx
-        .create_state()
-        .map_err(|err| format!("Failed to create whisper state: {err}"))?;
-
     let mut params = FullParams::new(SamplingStrategy::Greedy { best_of: 1 });
     let threads = std::thread::available_parallelism()
         .map(|n| compute_whisper_threads(n.get()))
@@ -276,6 +274,15 @@ fn main() {
             std::process::exit(1);
         }
     };
+    let mut state = match ctx.create_state() {
+        Ok(s) => s,
+        Err(err) => {
+            emit(&WorkerEvent::Error {
+                error: format!("Failed to create whisper state: {err}"),
+            });
+            std::process::exit(1);
+        }
+    };
 
     emit(&WorkerEvent::Ready {
         device,
@@ -321,7 +328,7 @@ fn main() {
                     Err("Missing audioI16B64 / audioB64 payload.".to_string())
                 };
                 match decoded
-                    .and_then(|samples| transcribe_segments(&ctx, &samples, &options, false))
+                    .and_then(|samples| transcribe_segments(&mut state, &samples, &options, false))
                 {
                     Ok(segs) => {
                         let text = segs
@@ -343,7 +350,7 @@ fn main() {
             } => {
                 let t1 = Instant::now();
                 match load_f32_file(&audio_path)
-                    .and_then(|samples| transcribe_segments(&ctx, &samples, &options, true))
+                    .and_then(|samples| transcribe_segments(&mut state, &samples, &options, true))
                 {
                     Ok(segments) => emit(&WorkerEvent::Segments {
                         segments,
