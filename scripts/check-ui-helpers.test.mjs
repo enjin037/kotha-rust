@@ -11,6 +11,7 @@ import {
   formatFileSizeLabel,
   formatHotkeyLabel,
   hasAsciiUppercase,
+  keyboardEventToShortcutString,
   normalizeTimestamp,
   parseTranscriptMarkdown,
   resolveActiveEngineBadge,
@@ -299,4 +300,48 @@ test("body font presets cover all 6 v0.6.0 options and sanitize custom font name
 
   const unknownFallback = resolveBodyFontStack("nonexistent", null);
   assert.equal(unknownFallback, defaultStack);
+});
+
+test("keyboardEventToShortcutString maps single keys, modifiers, function keys, and numpad cleanly", () => {
+  assert.equal(
+    keyboardEventToShortcutString({ code: "Space", ctrlKey: true, altKey: true, shiftKey: false, metaKey: false }),
+    "Ctrl+Alt+Space",
+  );
+  assert.equal(
+    keyboardEventToShortcutString({ code: "F9", ctrlKey: false, altKey: false, shiftKey: false, metaKey: false }),
+    "F9",
+  );
+  assert.equal(
+    keyboardEventToShortcutString({ code: "F15", ctrlKey: false, altKey: false, shiftKey: false, metaKey: false }),
+    "F15",
+  );
+  assert.equal(
+    keyboardEventToShortcutString({ code: "KeyB", ctrlKey: true, altKey: false, shiftKey: true, metaKey: false }),
+    "Ctrl+Shift+B",
+  );
+  assert.equal(
+    keyboardEventToShortcutString({ code: "Digit4", ctrlKey: true, altKey: true, shiftKey: false, metaKey: false }),
+    "Ctrl+Alt+4",
+  );
+  assert.equal(
+    keyboardEventToShortcutString({ code: "Pause", ctrlKey: false, altKey: false, shiftKey: false, metaKey: false }),
+    "Pause",
+  );
+  assert.equal(
+    keyboardEventToShortcutString({ code: "Numpad0", ctrlKey: false, altKey: true, shiftKey: false, metaKey: false }),
+    "Alt+Numpad0",
+  );
+  assert.equal(
+    keyboardEventToShortcutString({ code: "ArrowUp", ctrlKey: true, altKey: false, shiftKey: false, metaKey: false }),
+    "Ctrl+Up",
+  );
+  // Standalone modifier keys and Escape are ignored / cancel recording
+  assert.equal(
+    keyboardEventToShortcutString({ code: "ControlLeft", ctrlKey: true, altKey: false, shiftKey: false, metaKey: false }),
+    null,
+  );
+  assert.equal(
+    keyboardEventToShortcutString({ code: "Escape", ctrlKey: false, altKey: false, shiftKey: false, metaKey: false }),
+    null,
+  );
 });

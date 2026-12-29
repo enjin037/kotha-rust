@@ -16,9 +16,10 @@ import type {
   UpdateDownloadProgress,
   WorkerStatusInfo,
 } from "../types";
-import { BODY_FONT_PRESETS, STAGE_QUOTES, formatHotkeyLabel } from "../utils";
+import { BODY_FONT_PRESETS, STAGE_QUOTES } from "../utils";
 import { FolderOpenIcon } from "./Icons";
 import { InfoBar } from "./InfoBar";
+import { ShortcutRecorder } from "./ShortcutRecorder";
 
 const ENGINE_OPTIONS: Array<{ value: TranscriptionMode; label: string; hint: string }> = [
   { value: "auto", label: "auto", hint: "gemini live → unary → local gpu" },
@@ -76,11 +77,9 @@ const BD_VOCAB_PACKS: Array<{ id: string; label: string; count: number; hint: st
   },
 ];
 
-const PHONETIC_HOTKEY_PRESETS: Array<{ value: string; label: string }> = [
-  { value: "Ctrl+Alt+B", label: "ctrl+alt+b" },
-  { value: "Ctrl+Shift+B", label: "ctrl+shift+b" },
-  { value: "Alt+Shift+B", label: "alt+shift+b" },
-  { value: "F9", label: "f9" },
+const TRIGGER_MODE_OPTIONS: Array<{ value: "toggle" | "holdToTalk"; label: string; hint: string }> = [
+  { value: "toggle", label: "toggle", hint: "press once to start listening, press again to stop & paste" },
+  { value: "holdToTalk", label: "hold to talk", hint: "hold your dictation key to speak, release to stop & paste" },
 ];
 
 interface SettingsViewProps {
@@ -500,13 +499,14 @@ export function SettingsView({
           )}
         </div>
 
-        {/* Row 2: Instant Behavior Chips */}
+        {/* Row 2: Instant Behavior Chips & Dynamic Dictation Shortcut */}
         <div className="editorial-row">
           <div className="editorial-row-main">
             <div>
-              <div className="editorial-row-title">delivery &amp; shortcut</div>
+              <div className="editorial-row-title">delivery, trigger &amp; shortcut</div>
               <div className="editorial-row-desc">
-                modifier-safe ctrl+v delivery that never clobbers images or files on your clipboard.
+                modifier-safe ctrl+v delivery (never clobbers images/files), press esc while
+                listening to cancel cleanly.
               </div>
             </div>
             <div className="editorial-row-actions">
@@ -526,7 +526,61 @@ export function SettingsView({
               >
                 restore clipboard · {settings.restoreClipboard ? "on" : "off"}
               </button>
-              <span className="mono-chip mono-chip-sm">{formatHotkeyLabel(settings.hotkey)}</span>
+            </div>
+          </div>
+
+          <div className="editorial-subrow">
+            <span className="mono-caption">dictation shortcut</span>
+            <ShortcutRecorder
+              value={settings.hotkey}
+              defaultValue="Ctrl+Alt+Space"
+              ariaLabel="record dictation shortcut"
+              disabled={saving}
+              onCommit={async (nextShortcut) => {
+                await onSaveSettings({ ...settings, hotkey: nextShortcut });
+                setFeedback(`dictation shortcut set to ${nextShortcut.toLowerCase()}.`);
+              }}
+            />
+          </div>
+
+          <div className="editorial-subrow">
+            <span className="mono-caption">trigger mode</span>
+            <div className="editorial-row-actions" role="radiogroup" aria-label="trigger mode">
+              {TRIGGER_MODE_OPTIONS.map((opt) => {
+                const isActive = settings.triggerMode === opt.value;
+                return (
+                  <button
+                    key={opt.value}
+                    type="button"
+                    role="radio"
+                    aria-checked={isActive}
+                    className={`tactile-chip chip-sm ${isActive ? "is-active" : ""}`}
+                    onClick={() => patchSettings({ triggerMode: opt.value })}
+                    disabled={saving}
+                    title={opt.hint}
+                  >
+                    {opt.label}
+                  </button>
+                );
+              })}
+              <span className="chip-divider" aria-hidden="true" />
+              <button
+                type="button"
+                className={`tactile-chip chip-sm ${
+                  settings.autoStopOnPause && settings.triggerMode === "toggle" ? "is-active" : ""
+                }`}
+                onClick={() =>
+                  patchSettings({ autoStopOnPause: !settings.autoStopOnPause })
+                }
+                disabled={saving || settings.triggerMode === "holdToTalk"}
+                title={
+                  settings.triggerMode === "holdToTalk"
+                    ? "suppressed while hold to talk is active"
+                    : "automatically stop & paste after 3 seconds of silence following speech"
+                }
+              >
+                auto-stop on pause (3s) · {settings.autoStopOnPause ? "on" : "off"}
+              </button>
             </div>
           </div>
         </div>
@@ -558,33 +612,17 @@ export function SettingsView({
           </div>
 
           <div className="editorial-subrow">
-            <span className="mono-caption">
-              toggle shortcut · {formatHotkeyLabel(settings.phoneticHotkey)}
-            </span>
-            <div className="editorial-row-actions" role="radiogroup" aria-label="phonetic shortcut">
-              {PHONETIC_HOTKEY_PRESETS.map((preset) => {
-                const isActive =
-                  settings.phoneticHotkey.trim().toLowerCase() === preset.value.toLowerCase();
-                return (
-                  <button
-                    key={preset.value}
-                    type="button"
-                    role="radio"
-                    aria-checked={isActive}
-                    className={`tactile-chip chip-sm ${isActive ? "is-active" : ""}`}
-                    onClick={() =>
-                      patchSettings(
-                        { phoneticHotkey: preset.value },
-                        `phonetic shortcut set to ${preset.label}.`,
-                      )
-                    }
-                    disabled={saving}
-                  >
-                    {preset.label}
-                  </button>
-                );
-              })}
-            </div>
+            <span className="mono-caption">toggle shortcut</span>
+            <ShortcutRecorder
+              value={settings.phoneticHotkey}
+              defaultValue="Ctrl+Alt+B"
+              ariaLabel="record phonetic keyboard shortcut"
+              disabled={saving}
+              onCommit={async (nextShortcut) => {
+                await onSaveSettings({ ...settings, phoneticHotkey: nextShortcut });
+                setFeedback(`phonetic shortcut set to ${nextShortcut.toLowerCase()}.`);
+              }}
+            />
           </div>
         </div>
 

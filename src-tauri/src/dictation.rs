@@ -9,13 +9,17 @@ use crate::models::{self, ModelEngine, ResolvedLocalModel};
 use crate::paste;
 use crate::romanize;
 use crate::secrets;
-use crate::settings::{self, AppSettings, GpuBackend, OutputStyle, TranscriptionMode};
+use crate::settings::{self, AppSettings, GpuBackend, OutputStyle, TranscriptionMode, TriggerMode};
 use crate::state::{DictationState, DictationStatus};
 use crate::whisper_worker::WhisperWorkerManager;
 use serde::Serialize;
-use std::sync::{Arc, Mutex};
+use std::sync::{
+    atomic::{AtomicBool, Ordering},
+    Arc, Mutex,
+};
 use std::time::{Duration, Instant};
 use tauri::{AppHandle, Emitter, Manager, PhysicalPosition};
+use tauri_plugin_global_shortcut::{Code, GlobalShortcutExt, Shortcut, ShortcutState};
 use tokio::sync::mpsc::{self, UnboundedSender};
 
 pub const TRAY_ID: &str = "kotha-tray";
@@ -124,6 +128,7 @@ struct ActiveSession {
     recorder: SessionRecorder,
     pcm_tx: Option<UnboundedSender<Vec<u8>>>,
     live_task: Option<tauri::async_runtime::JoinHandle<Result<String, String>>>,
+    watcher_stop: Arc<AtomicBool>,
     settings: AppSettings,
     plan: DictationPlan,
     api_key: Option<String>,
@@ -132,12 +137,118 @@ struct ActiveSession {
 
 impl ActiveSession {
     fn abort(mut self) {
+        self.watcher_stop.store(true, Ordering::SeqCst);
         drop(self.pcm_tx.take());
         if let Some(handle) = self.live_task.take() {
             handle.abort();
         }
         let _ = self.recorder.stop();
     }
+}
+
+/// Deterministic silence-pause auto-stop tracker driven by ~50 ms RMS audio level ticks.
+/// Armed only after speech is detected and strictly suppressed in `HoldToTalk` mode.
+#[derive(Debug)]
+struct SilenceAutoStopTracker {
+    enabled: bool,
+    speech_ticks: u32,
+    speech_detected: bool,
+    quiet_ticks: u32,
+    triggered: bool,
+}
+
+impl SilenceAutoStopTracker {
+    const SPEECH_THRESHOLD: f32 = 0.16;
+    const SILENCE_THRESHOLD: f32 = 0.10;
+    const SPEECH_TICKS_REQUIRED: u32 = 3; // ~150 ms of speech before arming
+    const SILENCE_TICKS_REQUIRED: u32 = 60; // ~3.0 s of silence at 50 ms / tick
+
+    fn new(auto_stop_on_pause: bool, trigger_mode: TriggerMode) -> Self {
+        Self {
+            enabled: auto_stop_on_pause && trigger_mode == TriggerMode::Toggle,
+            speech_ticks: 0,
+            speech_detected: false,
+            quiet_ticks: 0,
+            triggered: false,
+        }
+    }
+
+    /// Push a normalized [0.0, 1.0] 50 ms RMS level sample. Returns `true` once when 3.0s
+    /// of continuous silence follows detected speech.
+    fn push_level(&mut self, level: f32) -> bool {
+        if !self.enabled || self.triggered {
+            return false;
+        }
+        if level >= Self::SPEECH_THRESHOLD {
+            self.speech_ticks = self.speech_ticks.saturating_add(1);
+            if self.speech_ticks >= Self::SPEECH_TICKS_REQUIRED {
+                self.speech_detected = true;
+            }
+            self.quiet_ticks = 0;
+            return false;
+        }
+        if self.speech_detected && level < Self::SILENCE_THRESHOLD {
+            self.quiet_ticks = self.quiet_ticks.saturating_add(1);
+            if self.quiet_ticks >= Self::SILENCE_TICKS_REQUIRED {
+                self.triggered = true;
+                return true;
+            }
+        } else if !self.speech_detected {
+            self.speech_ticks = 0;
+        } else {
+            self.quiet_ticks = 0;
+        }
+        false
+    }
+}
+
+fn register_escape_cancel(app: &AppHandle) {
+    let esc = Shortcut::new(None, Code::Escape);
+    let _ = app.global_shortcut().unregister(esc);
+    if let Err(err) = app
+        .global_shortcut()
+        .on_shortcut(esc, |app, _shortcut, event| {
+            if event.state == ShortcutState::Pressed {
+                cancel_dictation(app);
+            }
+        })
+    {
+        eprintln!("[Kotha Dictation] Warning: could not bind listening-only Esc cancel: {err}");
+    }
+}
+
+fn unregister_escape_cancel(app: &AppHandle) {
+    let esc = Shortcut::new(None, Code::Escape);
+    let _ = app.global_shortcut().unregister(esc);
+}
+
+#[cfg(windows)]
+fn win_key_is_down(vk: u16) -> bool {
+    use windows_sys::Win32::UI::Input::KeyboardAndMouse::GetAsyncKeyState;
+    unsafe { (GetAsyncKeyState(vk as i32) as u16 & 0x8000) != 0 }
+}
+
+#[cfg(not(windows))]
+fn win_key_is_down(_vk: u16) -> bool {
+    false
+}
+
+fn spawn_hold_to_talk_watcher(app: AppHandle, trigger_vk: u16, stop_flag: Arc<AtomicBool>) {
+    let _ = std::thread::Builder::new()
+        .name("kotha-hold-to-talk".to_string())
+        .spawn(move || {
+            // Brief settle period before polling release so initial press bounce doesn't prematurely stop.
+            std::thread::sleep(Duration::from_millis(60));
+            while !stop_flag.load(Ordering::Acquire) {
+                if !win_key_is_down(trigger_vk) {
+                    if !stop_flag.swap(true, Ordering::AcqRel) {
+                        stop_dictation(&app);
+                    }
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(15));
+            }
+        });
 }
 
 #[derive(Default)]
@@ -174,9 +285,28 @@ impl Drop for DictationController {
 /// Immediately abort any in-flight dictation capture, releasing the Windows microphone
 /// handle and hiding the floating HUD (used on tray quit and app exit).
 pub fn abort_dictation(app: &AppHandle) {
+    unregister_escape_cancel(app);
     let controller = app.state::<DictationController>();
     let _ = controller.abort_active();
     set_status_and_notify(app, DictationStatus::Idle);
+}
+
+/// Cancel an active listening session cleanly without pasting anything (bound to `Esc` while listening).
+pub fn cancel_dictation(app: &AppHandle) -> DictationStatus {
+    if app.state::<DictationState>().get() != DictationStatus::Listening {
+        return app.state::<DictationState>().get();
+    }
+    unregister_escape_cancel(app);
+    let controller = app.state::<DictationController>();
+    let _ = controller.abort_active();
+    let _ = app.emit(
+        EVENT_DICTATION_INTERIM,
+        DictationInterimPayload {
+            text: String::new(),
+        },
+    );
+    paste::play_chime(440, 45);
+    set_status_and_notify(app, DictationStatus::Idle)
 }
 
 pub fn position_hud_window(app: &AppHandle) {
@@ -234,8 +364,17 @@ fn set_status_and_notify(app: &AppHandle, next: DictationStatus) -> DictationSta
     let state = app.state::<DictationState>();
     state.set(next);
 
+    if next == DictationStatus::Listening {
+        register_escape_cancel(app);
+    } else {
+        unregister_escape_cancel(app);
+    }
+
     if let Some(tray) = app.tray_by_id(TRAY_ID) {
-        let _ = tray.set_tooltip(Some(next.tray_tooltip()));
+        let hotkey = load_current_settings(app)
+            .map(|s| s.hotkey)
+            .unwrap_or_else(|_| settings::DEFAULT_DICTATION_HOTKEY.to_string());
+        let _ = tray.set_tooltip(Some(next.tray_tooltip_with_hotkey(&hotkey)));
     }
 
     sync_hud_visibility(app, next);
@@ -327,13 +466,30 @@ fn prewarm_local_worker(
 pub fn toggle_dictation(app: &AppHandle) -> DictationStatus {
     let current = app.state::<DictationState>().get();
     match current {
-        DictationStatus::Idle => start_dictation(app),
+        DictationStatus::Idle => start_dictation(app, None),
         DictationStatus::Listening => stop_dictation(app),
         DictationStatus::Transcribing => DictationStatus::Transcribing,
     }
 }
 
-fn start_dictation(app: &AppHandle) -> DictationStatus {
+pub fn handle_dictation_shortcut_pressed(app: &AppHandle, trigger_vk: Option<u16>) -> DictationStatus {
+    let trigger_mode = load_current_settings(app)
+        .map(|s| s.trigger_mode)
+        .unwrap_or_default();
+    let current = app.state::<DictationState>().get();
+
+    match trigger_mode {
+        TriggerMode::Toggle => toggle_dictation(app),
+        TriggerMode::HoldToTalk => match current {
+            DictationStatus::Idle => start_dictation(app, trigger_vk),
+            // Ignore OS key auto-repeat while the trigger key is being held down.
+            DictationStatus::Listening => DictationStatus::Listening,
+            DictationStatus::Transcribing => DictationStatus::Transcribing,
+        },
+    }
+}
+
+fn start_dictation(app: &AppHandle, hold_trigger_vk: Option<u16>) -> DictationStatus {
     let app_settings = match load_current_settings(app) {
         Ok(s) => s,
         Err(err) => {
@@ -463,12 +619,32 @@ fn start_dictation(app: &AppHandle) -> DictationStatus {
         (None, None)
     };
 
+    let watcher_stop = Arc::new(AtomicBool::new(false));
+    let auto_stop_tracker = Arc::new(Mutex::new(SilenceAutoStopTracker::new(
+        app_settings.auto_stop_on_pause,
+        app_settings.trigger_mode,
+    )));
+
     let app_for_levels = app.clone();
+    let tracker_for_levels = Arc::clone(&auto_stop_tracker);
+    let stop_flag_for_levels = Arc::clone(&watcher_stop);
     let level_cb: Arc<dyn Fn(f32) + Send + Sync> = Arc::new(move |level: f32| {
         let _ = app_for_levels.emit(
             EVENT_DICTATION_AUDIO_LEVEL,
             DictationAudioLevelPayload { level },
         );
+        if !stop_flag_for_levels.load(Ordering::Acquire) {
+            let should_stop = tracker_for_levels
+                .lock()
+                .map(|mut t| t.push_level(level))
+                .unwrap_or(false);
+            if should_stop && !stop_flag_for_levels.swap(true, Ordering::AcqRel) {
+                let app_clone = app_for_levels.clone();
+                tauri::async_runtime::spawn(async move {
+                    stop_dictation(&app_clone);
+                });
+            }
+        }
     });
 
     let recorder = match AudioRecorder::start_with_device(
@@ -486,10 +662,12 @@ fn start_dictation(app: &AppHandle) -> DictationStatus {
         }
     };
 
+    let trigger_mode = app_settings.trigger_mode;
     let session = ActiveSession {
         recorder: SessionRecorder::Live(recorder),
         pcm_tx,
         live_task,
+        watcher_stop: Arc::clone(&watcher_stop),
         settings: app_settings,
         plan,
         api_key,
@@ -509,7 +687,15 @@ fn start_dictation(app: &AppHandle) -> DictationStatus {
         },
     );
     paste::play_chime(880, 65);
-    set_status_and_notify(app, DictationStatus::Listening)
+    let next_status = set_status_and_notify(app, DictationStatus::Listening);
+
+    if trigger_mode == TriggerMode::HoldToTalk {
+        if let Some(vk) = hold_trigger_vk {
+            spawn_hold_to_talk_watcher(app.clone(), vk, watcher_stop);
+        }
+    }
+
+    next_status
 }
 
 fn stop_dictation(app: &AppHandle) -> DictationStatus {
@@ -523,6 +709,7 @@ fn stop_dictation(app: &AppHandle) -> DictationStatus {
         return set_status_and_notify(app, DictationStatus::Idle);
     };
 
+    session.watcher_stop.store(true, Ordering::SeqCst);
     paste::play_chime(620, 65);
     set_status_and_notify(app, DictationStatus::Transcribing);
 
@@ -930,6 +1117,7 @@ mod tests {
                 recorder: SessionRecorder::TestHook(Arc::clone(&stopped)),
                 pcm_tx: None,
                 live_task: None,
+                watcher_stop: Arc::new(AtomicBool::new(false)),
                 settings: settings.clone(),
                 plan: plan.clone(),
                 api_key: None,
@@ -950,6 +1138,7 @@ mod tests {
                 recorder: SessionRecorder::TestHook(Arc::clone(&stopped_on_drop)),
                 pcm_tx: None,
                 live_task: None,
+                watcher_stop: Arc::new(AtomicBool::new(false)),
                 settings,
                 plan,
                 api_key: None,
@@ -957,5 +1146,45 @@ mod tests {
             });
         }
         assert!(stopped_on_drop.load(Ordering::SeqCst));
+    }
+
+    #[test]
+    fn silence_auto_stop_fires_after_3s_in_toggle_mode_and_is_suppressed_in_hold_to_talk() {
+        // Toggle mode + auto_stop_on_pause enabled
+        let mut toggle_tracker = SilenceAutoStopTracker::new(true, TriggerMode::Toggle);
+        // Pure silence before speech must never trigger
+        for _ in 0..100 {
+            assert!(!toggle_tracker.push_level(0.01));
+        }
+        // Detected speech (>= 3 ticks) arms the tracker
+        for _ in 0..4 {
+            assert!(!toggle_tracker.push_level(0.35));
+        }
+        // 59 quiet ticks (2.95s) must not trigger yet
+        for _ in 0..59 {
+            assert!(!toggle_tracker.push_level(0.02));
+        }
+        // 60th quiet tick (3.0s) fires once
+        assert!(toggle_tracker.push_level(0.02));
+        // Does not fire a second time
+        assert!(!toggle_tracker.push_level(0.02));
+
+        // HoldToTalk strictly suppresses auto-stop even when auto_stop_on_pause == true
+        let mut hold_tracker = SilenceAutoStopTracker::new(true, TriggerMode::HoldToTalk);
+        for _ in 0..5 {
+            assert!(!hold_tracker.push_level(0.4));
+        }
+        for _ in 0..100 {
+            assert!(!hold_tracker.push_level(0.01));
+        }
+
+        // Disabled auto-stop never fires
+        let mut disabled_tracker = SilenceAutoStopTracker::new(false, TriggerMode::Toggle);
+        for _ in 0..5 {
+            assert!(!disabled_tracker.push_level(0.4));
+        }
+        for _ in 0..100 {
+            assert!(!disabled_tracker.push_level(0.01));
+        }
     }
 }

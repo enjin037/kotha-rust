@@ -2019,6 +2019,49 @@ body,
   border-color: var(--border-hover);
 }
 
+.shortcut-recorder-wrap {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-end;
+  gap: 5px;
+}
+
+.shortcut-recorder-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.shortcut-recorder-btn {
+  appearance: none;
+  padding: 5px 12px;
+  border-radius: 999px;
+  border: 1px solid var(--border-subtle);
+  background: var(--wash);
+  color: var(--ink);
+  font-family: var(--font-mono);
+  font-size: 11.5px;
+  cursor: pointer;
+  transition: border-color 0.14s ease, background-color 0.14s ease, transform 0.24s var(--ease-spring);
+}
+
+.shortcut-recorder-btn:hover:not(:disabled) {
+  border-color: var(--border-hover);
+  background: var(--chip);
+}
+
+.shortcut-recorder-btn.is-recording {
+  background: var(--lilac);
+  color: var(--lilac-ink);
+  border-color: var(--lilac-ink);
+}
+
+.shortcut-recorder-error {
+  font-size: 11.5px;
+  color: var(--danger);
+  text-align: right;
+}
+
 .editorial-textarea {
   resize: vertical;
 }
