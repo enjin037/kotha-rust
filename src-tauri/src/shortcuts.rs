@@ -130,6 +130,11 @@ pub(crate) struct ShortcutRollback {
 
 impl ShortcutRollback {
     pub(crate) fn rollback(self, app: &AppHandle) {
+        // When both shortcuts changed (including swapping them), unregister both first so restoring never collides.
+        if self.dictation_changed && self.phonetic_changed {
+            let _ = apply_dictation_shortcut(app, None);
+            let _ = apply_phonetic_shortcut(app, None);
+        }
         if self.dictation_changed {
             let _ = apply_dictation_shortcut(app, self.prev_dictation);
         }
@@ -262,14 +267,12 @@ pub(crate) fn register_phonetic_hotkey(app: &AppHandle, hotkey_str: &str) -> Res
 /// Validate, swap-safely apply, and return a rollback handle for both global shortcuts.
 pub(crate) fn apply_shortcut_update(
     app: &AppHandle,
-    raw_dictation: &str,
-    raw_phonetic: &str,
-    clean_dictation: &str,
-    clean_phonetic: &str,
+    dictation_hotkey: &str,
+    phonetic_hotkey: &str,
 ) -> Result<ShortcutRollback, String> {
-    let raw_dict = parse_shortcut_string(raw_dictation)?;
-    let raw_phon = parse_shortcut_string(raw_phonetic)?;
-    if raw_dict == raw_phon {
+    let next_dict = parse_shortcut_string(dictation_hotkey)?;
+    let next_phon = parse_shortcut_string(phonetic_hotkey)?;
+    if next_dict == next_phon {
         return Err(
             "dictation shortcut and phonetic keyboard shortcut cannot be the same.".to_string(),
         );
@@ -279,8 +282,6 @@ pub(crate) fn apply_shortcut_update(
     let prev_dictation = state.dictation.lock().ok().and_then(|g| *g);
     let prev_phonetic = state.phonetic.lock().ok().and_then(|g| *g);
 
-    let next_dict = parse_shortcut_string(clean_dictation)?;
-    let next_phon = parse_shortcut_string(clean_phonetic)?;
     let dictation_changed = prev_dictation != Some(next_dict);
     let phonetic_changed = prev_phonetic != Some(next_phon);
 

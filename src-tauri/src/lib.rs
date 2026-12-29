@@ -201,17 +201,14 @@ fn save_settings(app: AppHandle, new_settings: AppSettings) -> Result<AppSetting
         .app_config_dir()
         .map_err(|err| format!("Failed to resolve app config dir: {err}"))?;
     let prev = settings::load_settings(&config_dir).ok();
-    let raw_hotkey = new_settings.hotkey.clone();
-    let raw_phonetic_hotkey = new_settings.phonetic_hotkey.clone();
-    let clean = new_settings.sanitized();
 
     let shortcut_rollback = shortcuts::apply_shortcut_update(
         &app,
-        &raw_hotkey,
-        &raw_phonetic_hotkey,
-        &clean.hotkey,
-        &clean.phonetic_hotkey,
+        &new_settings.hotkey,
+        &new_settings.phonetic_hotkey,
     )?;
+
+    let clean = new_settings.sanitized();
 
     let phonetic_mgr = app.state::<PhoneticKeyboardManager>();
     let (prev_pause_in_code, prev_bangla_digits) = phonetic_mgr.current_config();

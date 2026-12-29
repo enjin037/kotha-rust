@@ -2,7 +2,7 @@
 /**
  * Model-ID Locality Guardrail: asserts that `"custom:"` and built-in catalog
  * model ID literals live exclusively in `src-tauri/src/models.rs` (plus
- * Rust `#[cfg(test)]` fixtures and explicitly allowlisted default constants),
+ * Rust `#[cfg(test)]` items and explicitly allowlisted default constants),
  * preventing model-ID branching from leaking into callers or worker binaries.
  */
 
@@ -14,20 +14,35 @@ import { REPO_ROOT } from "./build-env.mjs";
 export const MODELS_RS_REL_PATH = "src-tauri/src/models.rs";
 export const CUSTOM_PREFIX_LITERAL = "custom:";
 
-export const ALLOWLISTED_DEFAULT_FIXTURES = [
-  {
-    path: "src/utils.ts",
-    pattern: /^export const DEFAULT_LOCAL_MODEL_ID\s*=\s*"large-v3-turbo-q5_0";$/,
-  },
-];
-
-const TARGET_DIRS = [
-  path.join(REPO_ROOT, "src"),
-  path.join(REPO_ROOT, "src-tauri", "src"),
-];
-
 function escapeRegex(value) {
   return value.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+}
+
+/**
+ * Extract `DEFAULT_LOCAL_MODEL_ID` from `src-tauri/src/models.rs`.
+ */
+export function extractDefaultLocalModelId(modelsRsText) {
+  const match = /pub\s+const\s+DEFAULT_LOCAL_MODEL_ID\s*:\s*&str\s*=\s*"([^"]+)"\s*;/.exec(
+    modelsRsText,
+  );
+  if (!match) {
+    throw new Error(`Could not locate DEFAULT_LOCAL_MODEL_ID in ${MODELS_RS_REL_PATH}`);
+  }
+  return match[1];
+}
+
+/**
+ * Build allowlisted frontend default constant patterns derived from `models.rs`.
+ */
+export function buildAllowlistedDefaultConstants(defaultModelId) {
+  return [
+    {
+      path: "src/utils.ts",
+      pattern: new RegExp(
+        `^export const DEFAULT_LOCAL_MODEL_ID\\s*=\\s*"${escapeRegex(defaultModelId)}";$`,
+      ),
+    },
+  ];
 }
 
 /**
@@ -57,47 +72,216 @@ export function extractCatalogModelIds(modelsRsText) {
 }
 
 /**
- * Blank out Rust `#[cfg(test)]` items while preserving 1-based line numbers
- * so test fixtures in other Rust modules do not trigger false positives while
- * production code before or after test blocks is still scanned.
+ * Strip an unquoted `//` trailing line comment while preserving `//` inside
+ * double-quoted, single-quoted, or template-quoted string literals.
+ */
+export function stripLineCommentQuoteAware(line, { rust = false } = {}) {
+  let quote = null;
+  for (let i = 0; i < line.length; i += 1) {
+    const ch = line[i];
+    if (quote) {
+      if (ch === "\\" && i + 1 < line.length) {
+        i += 1;
+        continue;
+      }
+      if (ch === quote) {
+        quote = null;
+      }
+      continue;
+    }
+
+    if (ch === '"' || (!rust && (ch === "'" || ch === "`"))) {
+      quote = ch;
+      continue;
+    }
+
+    // In Rust, only treat single-quoted char literals (`'x'`, `'\n'`) as quotes,
+    // not lifetime tokens (`'a`, `'static`).
+    if (rust && ch === "'") {
+      if (i + 2 < line.length && line[i + 1] !== "\\" && line[i + 2] === "'") {
+        i += 2;
+        continue;
+      }
+      if (i + 3 < line.length && line[i + 1] === "\\" && line[i + 3] === "'") {
+        i += 3;
+        continue;
+      }
+    }
+
+    if (ch === "/" && line[i + 1] === "/") {
+      return line.slice(0, i);
+    }
+  }
+  return line;
+}
+
+/**
+ * Mask quoted string/char/raw-string literals and comments from a Rust line,
+ * carrying multiline raw-string (`r#"..."#`) and block-comment state across
+ * lines so delimiter counting (`{`, `}`, `(`, `)`, `[`, `]`, `;`, `,`)
+ * is never corrupted by `https://` or JSON braces inside raw strings.
+ */
+function maskRustLineStateful(line, state) {
+  let out = "";
+  let inDouble = false;
+
+  for (let i = 0; i < line.length; i += 1) {
+    const ch = line[i];
+
+    if (state.rawHashes !== null) {
+      if (ch === '"') {
+        let hashes = 0;
+        while (hashes < state.rawHashes && line[i + 1 + hashes] === "#") {
+          hashes += 1;
+        }
+        if (hashes === state.rawHashes) {
+          i += hashes;
+          state.rawHashes = null;
+        }
+      }
+      continue;
+    }
+
+    if (state.blockCommentDepth > 0) {
+      if (ch === "/" && line[i + 1] === "*") {
+        state.blockCommentDepth += 1;
+        i += 1;
+      } else if (ch === "*" && line[i + 1] === "/") {
+        state.blockCommentDepth -= 1;
+        i += 1;
+      }
+      continue;
+    }
+
+    if (inDouble) {
+      if (ch === "\\" && i + 1 < line.length) {
+        i += 1;
+        continue;
+      }
+      if (ch === '"') {
+        inDouble = false;
+      }
+      continue;
+    }
+
+    // Raw string start: r"...", r#"..."#, br#"..."#, etc.
+    if (ch === "r" && (i === 0 || !/[A-Za-z0-9_]/.test(line[i - 1]) || (line[i - 1] === "b" && (i === 1 || !/[A-Za-z0-9_]/.test(line[i - 2]))))) {
+      let j = i + 1;
+      while (j < line.length && line[j] === "#") {
+        j += 1;
+      }
+      if (line[j] === '"') {
+        state.rawHashes = j - (i + 1);
+        i = j;
+        continue;
+      }
+    }
+
+    if (ch === '"') {
+      inDouble = true;
+      continue;
+    }
+
+    if (ch === "'") {
+      if (i + 2 < line.length && line[i + 1] !== "\\" && line[i + 2] === "'") {
+        i += 2;
+        continue;
+      }
+      if (i + 3 < line.length && line[i + 1] === "\\" && line[i + 3] === "'") {
+        i += 3;
+        continue;
+      }
+    }
+
+    if (ch === "/" && line[i + 1] === "/") {
+      break;
+    }
+
+    if (ch === "/" && line[i + 1] === "*") {
+      state.blockCommentDepth += 1;
+      i += 1;
+      continue;
+    }
+
+    out += ch;
+  }
+  return out;
+}
+
+/**
+ * Blank out Rust `#[cfg(test)]` items (blocks, `;`-terminated items, and
+ * `,`-terminated enum variants/fields/match arms) while preserving 1-based line
+ * numbers so test fixtures do not trigger false positives while production code
+ * before or after test items is still scanned.
  */
 export function stripRustTestModules(rustSource) {
   const lines = rustSource.split(/\r?\n/);
   const out = [];
+  const lexState = { rawHashes: null, blockCommentDepth: 0 };
   let inCfgTest = false;
+  let sawItemLine = false;
   let sawBrace = false;
   let braceDepth = 0;
+  let parenDepth = 0;
+  let bracketDepth = 0;
 
   for (const line of lines) {
-    if (!inCfgTest && /^\s*#\[cfg\(test\)\]/.test(line)) {
+    const insideMultilineToken = lexState.rawHashes !== null || lexState.blockCommentDepth > 0;
+    if (!inCfgTest && !insideMultilineToken && /^\s*#\[cfg\(test\)\]/.test(line)) {
       inCfgTest = true;
+      sawItemLine = false;
       sawBrace = false;
       braceDepth = 0;
+      parenDepth = 0;
+      bracketDepth = 0;
     }
+
+    const sanitized = maskRustLineStateful(line, lexState);
 
     if (!inCfgTest) {
       out.push(line);
       continue;
     }
 
-    // Strip line comments and quoted string/char literals before counting braces.
-    const sanitized = line
-      .replace(/\/\/.*$/, "")
-      .replace(/"(?:\\.|[^"\\])*"/g, '""')
-      .replace(/'(?:\\.|[^'\\])'/g, "''");
+    // Track whether we have moved past pure attribute lines (`#[cfg(test)]`, `#[allow(...)]`).
+    const withoutAttr = sanitized.replace(/#\[[^\]]*\]/g, "").trim();
+    if (withoutAttr.length > 0) {
+      sawItemLine = true;
+    }
 
-    for (const ch of sanitized) {
-      if (ch === "{") {
-        braceDepth += 1;
-        sawBrace = true;
-      } else if (ch === "}") {
-        braceDepth -= 1;
+    let terminated = false;
+    if (sawItemLine) {
+      for (const ch of withoutAttr) {
+        if (ch === "{") {
+          braceDepth += 1;
+          sawBrace = true;
+        } else if (ch === "}") {
+          braceDepth -= 1;
+          if (sawBrace && braceDepth <= 0) {
+            terminated = true;
+          }
+        } else if (ch === "(") {
+          parenDepth += 1;
+        } else if (ch === ")") {
+          parenDepth = Math.max(0, parenDepth - 1);
+        } else if (ch === "[") {
+          bracketDepth += 1;
+        } else if (ch === "]") {
+          bracketDepth = Math.max(0, bracketDepth - 1);
+        } else if (
+          !sawBrace &&
+          parenDepth === 0 &&
+          bracketDepth === 0 &&
+          (ch === ";" || ch === ",")
+        ) {
+          terminated = true;
+        }
       }
     }
 
     out.push("");
 
-    if ((sawBrace && braceDepth <= 0) || (!sawBrace && sanitized.includes(";"))) {
+    if (terminated) {
       inCfgTest = false;
     }
   }
@@ -118,19 +302,22 @@ export function scanTextForLeakedModelIds(
   text,
   relPath,
   catalogIds,
-  allowlist = ALLOWLISTED_DEFAULT_FIXTURES,
+  allowlist = [],
 ) {
   const normalizedPath = relPath.replaceAll("\\", "/");
   if (normalizedPath === MODELS_RS_REL_PATH) {
     return [];
   }
 
-  const scannable = normalizedPath.endsWith(".rs") ? stripRustTestModules(text) : text;
+  const isRust = normalizedPath.endsWith(".rs");
+  const scannable = isRust ? stripRustTestModules(text) : text;
   const sortedIds = [...catalogIds].sort((a, b) => b.length - a.length);
   const customLiteralRegex = /["'`]custom:/;
   const catalogMatchers = sortedIds.map((id) => ({
     id,
-    regex: new RegExp(`["'\`][^"'\`\\r\\n]*(?<![A-Za-z0-9._-])${escapeRegex(id)}(?![A-Za-z0-9._-])[^"'\`\\r\\n]*["'\`]`),
+    regex: new RegExp(
+      `["'\`][^"'\`\\r\\n]*(?<![A-Za-z0-9._-])${escapeRegex(id)}(?![A-Za-z0-9._-])[^"'\`\\r\\n]*["'\`]`,
+    ),
   }));
 
   const hits = [];
@@ -145,7 +332,7 @@ export function scanTextForLeakedModelIds(
       continue;
     }
 
-    const codeOnly = rawLine.replace(/\/\/.*$/, "");
+    const codeOnly = stripLineCommentQuoteAware(rawLine, { rust: isRust });
 
     if (customLiteralRegex.test(codeOnly)) {
       hits.push({
@@ -193,17 +380,17 @@ export function runModelLocalityCheck(repoRoot = REPO_ROOT) {
   const modelsPath = path.join(repoRoot, MODELS_RS_REL_PATH);
   const modelsRsText = fs.readFileSync(modelsPath, "utf8");
   const catalogIds = extractCatalogModelIds(modelsRsText);
+  const defaultModelId = extractDefaultLocalModelId(modelsRsText);
+  const allowlist = buildAllowlistedDefaultConstants(defaultModelId);
 
-  const dirs = repoRoot === REPO_ROOT
-    ? TARGET_DIRS
-    : [path.join(repoRoot, "src"), path.join(repoRoot, "src-tauri", "src")];
+  const dirs = [path.join(repoRoot, "src"), path.join(repoRoot, "src-tauri", "src")];
   const files = dirs.flatMap(collectFiles);
   const hits = [];
 
   for (const file of files) {
     const rel = path.relative(repoRoot, file).replaceAll("\\", "/");
     const content = fs.readFileSync(file, "utf8");
-    hits.push(...scanTextForLeakedModelIds(content, rel, catalogIds));
+    hits.push(...scanTextForLeakedModelIds(content, rel, catalogIds, allowlist));
   }
 
   return { scanned: files.length, catalogIds, hits };
