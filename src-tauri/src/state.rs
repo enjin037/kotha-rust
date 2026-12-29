@@ -10,12 +10,24 @@ pub enum DictationStatus {
 }
 
 impl DictationStatus {
-    pub fn tray_tooltip(self) -> &'static str {
+    pub fn tray_tooltip_with_hotkey(self, hotkey: &str) -> String {
         match self {
-            DictationStatus::Idle => "kotha (কথা) — idle",
-            DictationStatus::Listening => "kotha (কথা) — listening… (press ctrl+alt+space to stop)",
-            DictationStatus::Transcribing => "kotha (কথা) — transcribing…",
+            DictationStatus::Idle => "kotha (কথা) — idle".to_string(),
+            DictationStatus::Listening => {
+                let key = hotkey.trim().to_ascii_lowercase();
+                let label = if key.is_empty() {
+                    "ctrl+alt+space"
+                } else {
+                    key.as_str()
+                };
+                format!("kotha (কথা) — listening… (press {label} to stop, esc to cancel)")
+            }
+            DictationStatus::Transcribing => "kotha (কথা) — transcribing…".to_string(),
         }
+    }
+
+    pub fn tray_tooltip(self) -> String {
+        self.tray_tooltip_with_hotkey("ctrl+alt+space")
     }
 }
 

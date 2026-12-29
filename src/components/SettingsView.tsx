@@ -5,20 +5,24 @@ import { open } from "@tauri-apps/plugin-dialog";
 import pkg from "../../package.json";
 import type {
   AppSettings,
+  CustomLocalImportRequest,
+  CustomUrlImportRequest,
   DiarizationDownloadPayload,
   DiarizationStatus,
   GpuBackend,
   ModelCatalogEntry,
   ModelDownloadProgress,
+  ModelRole,
   OutputStyle,
   TranscriptionMode,
   UpdateCheckResult,
   UpdateDownloadProgress,
   WorkerStatusInfo,
 } from "../types";
-import { STAGE_QUOTES, formatHotkeyLabel } from "../utils";
+import { BODY_FONT_PRESETS, STAGE_QUOTES } from "../utils";
 import { FolderOpenIcon } from "./Icons";
 import { InfoBar } from "./InfoBar";
+import { ShortcutRecorder } from "./ShortcutRecorder";
 
 const ENGINE_OPTIONS: Array<{ value: TranscriptionMode; label: string; hint: string }> = [
   { value: "auto", label: "auto", hint: "gemini live → unary → local gpu" },
@@ -76,11 +80,9 @@ const BD_VOCAB_PACKS: Array<{ id: string; label: string; count: number; hint: st
   },
 ];
 
-const PHONETIC_HOTKEY_PRESETS: Array<{ value: string; label: string }> = [
-  { value: "Ctrl+Alt+B", label: "ctrl+alt+b" },
-  { value: "Ctrl+Shift+B", label: "ctrl+shift+b" },
-  { value: "Alt+Shift+B", label: "alt+shift+b" },
-  { value: "F9", label: "f9" },
+const TRIGGER_MODE_OPTIONS: Array<{ value: "toggle" | "holdToTalk"; label: string; hint: string }> = [
+  { value: "toggle", label: "toggle", hint: "press once to start listening, press again to stop & paste" },
+  { value: "holdToTalk", label: "hold to talk", hint: "hold your dictation key to speak, release to stop & paste" },
 ];
 
 interface SettingsViewProps {
@@ -96,6 +98,8 @@ interface SettingsViewProps {
   onClearApiKey: () => Promise<void>;
   onDownloadModel: (modelId: string) => Promise<void>;
   onDeleteModel: (modelId: string) => Promise<void>;
+  onImportCustomLocalModel: (req: CustomLocalImportRequest) => Promise<string>;
+  onDownloadCustomUrlModel: (req: CustomUrlImportRequest) => Promise<string>;
   onUnloadWorker: () => Promise<void>;
   onDownloadDiarization: () => Promise<void>;
 }
@@ -117,6 +121,8 @@ export function SettingsView({
   onClearApiKey,
   onDownloadModel,
   onDeleteModel,
+  onImportCustomLocalModel,
+  onDownloadCustomUrlModel,
   onUnloadWorker,
   onDownloadDiarization,
 }: SettingsViewProps) {
@@ -125,6 +131,28 @@ export function SettingsView({
   const [checkingUpdate, setCheckingUpdate] = useState<boolean>(false);
   const [updateResult, setUpdateResult] = useState<UpdateCheckResult | null>(null);
   const [updateDownloading, setUpdateDownloading] = useState<UpdateDownloadProgress | null>(null);
+  const [inputDevices, setInputDevices] = useState<string[]>([]);
+  const [customFontInput, setCustomFontInput] = useState<string>(settings.customBodyFont ?? "");
+  const [addingCustomModel, setAddingCustomModel] = useState<boolean>(false);
+  const [customModelMode, setCustomModelMode] = useState<"local" | "url">("local");
+  const [customName, setCustomName] = useState<string>("");
+  const [customRole, setCustomRole] = useState<ModelRole>("codeSwitch");
+  const [customTimestamps, setCustomTimestamps] = useState<boolean>(true);
+  const [customFilePath, setCustomFilePath] = useState<string>("");
+  const [customMmprojPath, setCustomMmprojPath] = useState<string>("");
+  const [customUrl, setCustomUrl] = useState<string>("");
+  const [customMmprojUrl, setCustomMmprojUrl] = useState<string>("");
+  const [customBusy, setCustomBusy] = useState<boolean>(false);
+
+  useEffect(() => {
+    setCustomFontInput(settings.customBodyFont ?? "");
+  }, [settings.customBodyFont]);
+
+  useEffect(() => {
+    invoke<string[]>("list_input_devices")
+      .then((devices) => setInputDevices(devices))
+      .catch(() => {});
+  }, []);
 
   useEffect(() => {
     if (hasApiKey) {
@@ -232,14 +260,91 @@ export function SettingsView({
     }
   }
 
-  async function triggerDelete(modelId: string) {
+  async function triggerDelete(model: ModelCatalogEntry) {
     setError(null);
     setFeedback(null);
     try {
-      await onDeleteModel(modelId);
-      setFeedback(`removed local model '${modelId}'.`);
+      await onDeleteModel(model.id);
+      if (model.isCustom && settings.localModelId === model.id) {
+        await onSaveSettings({ ...settings, localModelId: "large-v3-turbo-q5_0" });
+      }
+      if (model.customSource === "localPath") {
+        setFeedback(`removed '${model.name}' from kotha (your local file was not deleted).`);
+      } else {
+        setFeedback(`removed local model '${model.name}'.`);
+      }
     } catch (err) {
       setError(String(err).toLowerCase());
+    }
+  }
+
+  function handleCustomRoleChange(nextRole: ModelRole) {
+    setCustomRole(nextRole);
+    setCustomTimestamps(nextRole !== "banglaOnly");
+  }
+
+  async function handlePickCustomModelFile(isMmproj: boolean) {
+    setError(null);
+    try {
+      const picked = await open({
+        multiple: false,
+        title: isMmproj ? "select mmproj.gguf audio projector" : "select .bin (ggml) or .gguf model",
+        filters: isMmproj
+          ? [{ name: "GGUF Projector", extensions: ["gguf"] }]
+          : [{ name: "Whisper GGML / GGUF", extensions: ["bin", "gguf"] }],
+      });
+      if (typeof picked === "string" && picked.trim()) {
+        if (isMmproj) {
+          setCustomMmprojPath(picked.trim());
+        } else {
+          setCustomFilePath(picked.trim());
+          if (!customName.trim()) {
+            const base = picked.trim().split(/[\\/]/).pop() ?? "";
+            setCustomName(base.replace(/\.(bin|gguf)$/i, ""));
+          }
+        }
+      }
+    } catch (err) {
+      setError(String(err).toLowerCase());
+    }
+  }
+
+  async function handleSubmitCustomModel(event: React.FormEvent) {
+    event.preventDefault();
+    setError(null);
+    setFeedback(null);
+    setCustomBusy(true);
+    try {
+      let modelId: string;
+      if (customModelMode === "local") {
+        modelId = await onImportCustomLocalModel({
+          name: customName.trim(),
+          filePath: customFilePath.trim(),
+          mmprojPath: customMmprojPath.trim() ? customMmprojPath.trim() : null,
+          role: customRole,
+          supportsTimestamps: customTimestamps,
+        });
+      } else {
+        modelId = await onDownloadCustomUrlModel({
+          name: customName.trim(),
+          url: customUrl.trim(),
+          mmprojUrl: customMmprojUrl.trim() ? customMmprojUrl.trim() : null,
+          role: customRole,
+          supportsTimestamps: customTimestamps,
+        });
+      }
+      await onSaveSettings({ ...settings, localModelId: modelId });
+      setFeedback(`custom model '${customName.trim().toLowerCase()}' added and selected.`);
+      setAddingCustomModel(false);
+      setCustomName("");
+      setCustomFilePath("");
+      setCustomMmprojPath("");
+      setCustomUrl("");
+      setCustomMmprojUrl("");
+    } catch (err) {
+      setError(String(err).toLowerCase());
+    } finally {
+      setCustomBusy(false);
     }
   }
 
@@ -285,6 +390,24 @@ export function SettingsView({
     } finally {
       setCheckingUpdate(false);
     }
+  }
+
+  async function handleRefreshInputDevices() {
+    try {
+      const devices = await invoke<string[]>("list_input_devices");
+      setInputDevices(devices);
+    } catch (err) {
+      setError(String(err).toLowerCase());
+    }
+  }
+
+  async function handleSaveCustomFont(event: React.FormEvent) {
+    event.preventDefault();
+    const trimmed = customFontInput.trim();
+    await patchSettings(
+      { customBodyFont: trimmed ? trimmed : null },
+      trimmed ? `custom body font set to '${trimmed.toLowerCase()}'.` : "custom body font cleared.",
+    );
   }
 
   async function handleDownloadAndInstallUpdate() {
@@ -411,6 +534,15 @@ export function SettingsView({
               >
                 battery saver · {settings.batterySaver ? "on" : "off"}
               </button>
+              <button
+                type="button"
+                className={`tactile-chip chip-sm ${settings.englishSpellFix ? "is-active" : ""}`}
+                onClick={() => patchSettings({ englishSpellFix: !settings.englishSpellFix })}
+                disabled={saving}
+                title="latin-only spell corrector for local whisper dictation (never modifies বাংলা words)"
+              >
+                english spell fix · {settings.englishSpellFix ? "on" : "off"}
+              </button>
             </div>
           </div>
         </div>
@@ -470,13 +602,14 @@ export function SettingsView({
           )}
         </div>
 
-        {/* Row 2: Instant Behavior Chips */}
+        {/* Row 2: Instant Behavior Chips & Dynamic Dictation Shortcut */}
         <div className="editorial-row">
           <div className="editorial-row-main">
             <div>
-              <div className="editorial-row-title">delivery &amp; shortcut</div>
+              <div className="editorial-row-title">delivery, trigger &amp; shortcut</div>
               <div className="editorial-row-desc">
-                modifier-safe ctrl+v delivery that never clobbers images or files on your clipboard.
+                modifier-safe ctrl+v delivery (never clobbers images/files), press esc while
+                listening to cancel cleanly.
               </div>
             </div>
             <div className="editorial-row-actions">
@@ -496,7 +629,61 @@ export function SettingsView({
               >
                 restore clipboard · {settings.restoreClipboard ? "on" : "off"}
               </button>
-              <span className="mono-chip mono-chip-sm">{formatHotkeyLabel(settings.hotkey)}</span>
+            </div>
+          </div>
+
+          <div className="editorial-subrow">
+            <span className="mono-caption">dictation shortcut</span>
+            <ShortcutRecorder
+              value={settings.hotkey}
+              defaultValue="Ctrl+Alt+Space"
+              ariaLabel="record dictation shortcut"
+              disabled={saving}
+              onCommit={async (nextShortcut) => {
+                await onSaveSettings({ ...settings, hotkey: nextShortcut });
+                setFeedback(`dictation shortcut set to ${nextShortcut.toLowerCase()}.`);
+              }}
+            />
+          </div>
+
+          <div className="editorial-subrow">
+            <span className="mono-caption">trigger mode</span>
+            <div className="editorial-row-actions" role="radiogroup" aria-label="trigger mode">
+              {TRIGGER_MODE_OPTIONS.map((opt) => {
+                const isActive = settings.triggerMode === opt.value;
+                return (
+                  <button
+                    key={opt.value}
+                    type="button"
+                    role="radio"
+                    aria-checked={isActive}
+                    className={`tactile-chip chip-sm ${isActive ? "is-active" : ""}`}
+                    onClick={() => patchSettings({ triggerMode: opt.value })}
+                    disabled={saving}
+                    title={opt.hint}
+                  >
+                    {opt.label}
+                  </button>
+                );
+              })}
+              <span className="chip-divider" aria-hidden="true" />
+              <button
+                type="button"
+                className={`tactile-chip chip-sm ${
+                  settings.autoStopOnPause && settings.triggerMode === "toggle" ? "is-active" : ""
+                }`}
+                onClick={() =>
+                  patchSettings({ autoStopOnPause: !settings.autoStopOnPause })
+                }
+                disabled={saving || settings.triggerMode === "holdToTalk"}
+                title={
+                  settings.triggerMode === "holdToTalk"
+                    ? "suppressed while hold to talk is active"
+                    : "automatically stop & paste after 3 seconds of silence following speech"
+                }
+              >
+                auto-stop on pause (3s) · {settings.autoStopOnPause ? "on" : "off"}
+              </button>
             </div>
           </div>
         </div>
@@ -507,7 +694,8 @@ export function SettingsView({
             <div>
               <div className="editorial-row-title">phonetic keyboard</div>
               <div className="editorial-row-desc">
-                avro / ridmik · converts on space · try pechalo →{" "}
+                avro / ridmik · converts on space · backtick <code>`Word</code> keeps english ·{" "}
+                <code>shift+backspace</code> reverts · try pechalo →{" "}
                 <span lang="bn">প্যাঁচালো</span>
               </div>
             </div>
@@ -528,32 +716,44 @@ export function SettingsView({
           </div>
 
           <div className="editorial-subrow">
-            <span className="mono-caption">
-              toggle shortcut · {formatHotkeyLabel(settings.phoneticHotkey)}
-            </span>
-            <div className="editorial-row-actions" role="radiogroup" aria-label="phonetic shortcut">
-              {PHONETIC_HOTKEY_PRESETS.map((preset) => {
-                const isActive =
-                  settings.phoneticHotkey.trim().toLowerCase() === preset.value.toLowerCase();
-                return (
-                  <button
-                    key={preset.value}
-                    type="button"
-                    role="radio"
-                    aria-checked={isActive}
-                    className={`tactile-chip chip-sm ${isActive ? "is-active" : ""}`}
-                    onClick={() =>
-                      patchSettings(
-                        { phoneticHotkey: preset.value },
-                        `phonetic shortcut set to ${preset.label}.`,
-                      )
-                    }
-                    disabled={saving}
-                  >
-                    {preset.label}
-                  </button>
-                );
-              })}
+            <span className="mono-caption">toggle shortcut</span>
+            <ShortcutRecorder
+              value={settings.phoneticHotkey}
+              defaultValue="Ctrl+Alt+B"
+              ariaLabel="record phonetic keyboard shortcut"
+              disabled={saving}
+              onCommit={async (nextShortcut) => {
+                await onSaveSettings({ ...settings, phoneticHotkey: nextShortcut });
+                setFeedback(`phonetic shortcut set to ${nextShortcut.toLowerCase()}.`);
+              }}
+            />
+          </div>
+
+          <div className="editorial-subrow">
+            <span className="mono-caption">smart typing guards</span>
+            <div className="editorial-row-actions">
+              <button
+                type="button"
+                className={`tactile-chip chip-sm ${settings.phoneticPauseInCode ? "is-active" : ""}`}
+                onClick={() =>
+                  patchSettings({ phoneticPauseInCode: !settings.phoneticPauseInCode })
+                }
+                disabled={saving}
+                title="auto-pause phonetic conversion in vs code, cursor, terminals, and ides"
+              >
+                pause in ides / terminals · {settings.phoneticPauseInCode ? "on" : "off"}
+              </button>
+              <button
+                type="button"
+                className={`tactile-chip chip-sm ${settings.phoneticBanglaDigits ? "is-active" : ""}`}
+                onClick={() =>
+                  patchSettings({ phoneticBanglaDigits: !settings.phoneticBanglaDigits })
+                }
+                disabled={saving}
+                title="convert 0-9 to ০-৯ (decimals like 3.14 always stay ascii)"
+              >
+                bangla digits · {settings.phoneticBanglaDigits ? "on" : "off"}
+              </button>
             </div>
           </div>
         </div>
@@ -696,8 +896,191 @@ export function SettingsView({
                   unload gpu
                 </button>
               )}
+              <button
+                type="button"
+                className={`tactile-chip chip-sm ${addingCustomModel ? "is-active" : ""}`}
+                onClick={() => setAddingCustomModel((v) => !v)}
+                disabled={Boolean(downloadProgress) || customBusy}
+              >
+                {addingCustomModel ? "close" : "+ add custom model"}
+              </button>
             </div>
           </div>
+
+          {addingCustomModel && (
+            <form className="inline-disclosure-col wash-card" onSubmit={handleSubmitCustomModel}>
+              <div className="editorial-subrow">
+                <div className="editorial-row-actions" role="radiogroup" aria-label="custom model source">
+                  <button
+                    type="button"
+                    role="radio"
+                    aria-checked={customModelMode === "local"}
+                    className={`tactile-chip chip-sm ${customModelMode === "local" ? "is-active" : ""}`}
+                    onClick={() => setCustomModelMode("local")}
+                    disabled={customBusy}
+                  >
+                    import local file
+                  </button>
+                  <button
+                    type="button"
+                    role="radio"
+                    aria-checked={customModelMode === "url"}
+                    className={`tactile-chip chip-sm ${customModelMode === "url" ? "is-active" : ""}`}
+                    onClick={() => setCustomModelMode("url")}
+                    disabled={customBusy}
+                  >
+                    download from url
+                  </button>
+                </div>
+                <span className="mono-caption">
+                  {customModelMode === "local"
+                    ? "in-place path · zero disk copy"
+                    : "auto-converts hf /blob/ → /resolve/"}
+                </span>
+              </div>
+
+              <input
+                type="text"
+                className="editorial-input"
+                value={customName}
+                onChange={(e) => setCustomName(e.target.value)}
+                placeholder="display name (e.g. whisper medium bn-en-cs)…"
+                required
+                disabled={customBusy}
+              />
+
+              {customModelMode === "local" ? (
+                <>
+                  <div className="inline-disclosure">
+                    <input
+                      type="text"
+                      className="editorial-input"
+                      value={customFilePath}
+                      onChange={(e) => setCustomFilePath(e.target.value)}
+                      placeholder="path to .bin (whisper ggml) or .gguf model…"
+                      required
+                      disabled={customBusy}
+                    />
+                    <button
+                      type="button"
+                      className="tactile-chip chip-sm"
+                      onClick={() => handlePickCustomModelFile(false)}
+                      disabled={customBusy}
+                    >
+                      browse
+                    </button>
+                  </div>
+                  {customFilePath.toLowerCase().endsWith(".gguf") && (
+                    <div className="inline-disclosure">
+                      <input
+                        type="text"
+                        className="editorial-input"
+                        value={customMmprojPath}
+                        onChange={(e) => setCustomMmprojPath(e.target.value)}
+                        placeholder="path to mmproj.gguf audio projector…"
+                        disabled={customBusy}
+                      />
+                      <button
+                        type="button"
+                        className="tactile-chip chip-sm"
+                        onClick={() => handlePickCustomModelFile(true)}
+                        disabled={customBusy}
+                      >
+                        browse mmproj
+                      </button>
+                    </div>
+                  )}
+                </>
+              ) : (
+                <>
+                  <input
+                    type="url"
+                    className="editorial-input"
+                    value={customUrl}
+                    onChange={(e) => setCustomUrl(e.target.value)}
+                    placeholder="https://huggingface.co/.../model.bin or .gguf"
+                    required
+                    disabled={customBusy}
+                  />
+                  {customUrl.toLowerCase().includes(".gguf") && (
+                    <input
+                      type="url"
+                      className="editorial-input"
+                      value={customMmprojUrl}
+                      onChange={(e) => setCustomMmprojUrl(e.target.value)}
+                      placeholder="https://huggingface.co/.../mmproj.gguf (required for gguf)"
+                      disabled={customBusy}
+                    />
+                  )}
+                </>
+              )}
+
+              <div className="editorial-subrow">
+                <div className="editorial-row-actions" role="radiogroup" aria-label="custom model role">
+                  {(
+                    [
+                      { id: "codeSwitch", label: "bangla + english" },
+                      { id: "banglaOnly", label: "bangla only" },
+                      { id: "englishOnly", label: "english only" },
+                    ] as Array<{ id: ModelRole; label: string }>
+                  ).map((roleOpt) => (
+                    <button
+                      key={roleOpt.id}
+                      type="button"
+                      role="radio"
+                      aria-checked={customRole === roleOpt.id}
+                      className={`tactile-chip chip-sm ${customRole === roleOpt.id ? "is-active" : ""}`}
+                      onClick={() => handleCustomRoleChange(roleOpt.id)}
+                      disabled={customBusy}
+                    >
+                      {roleOpt.label}
+                    </button>
+                  ))}
+                  <span className="chip-divider" aria-hidden="true" />
+                  <button
+                    type="button"
+                    className={`tactile-chip chip-sm ${customTimestamps ? "is-active" : ""}`}
+                    onClick={() => setCustomTimestamps((v) => !v)}
+                    disabled={customBusy}
+                    title="enable if this model supports segment timestamps for meeting sessions"
+                  >
+                    timestamps · {customTimestamps ? "on" : "off"}
+                  </button>
+                </div>
+
+                <button
+                  type="submit"
+                  className="cta-pill cta-pill-primary cta-pill-sm"
+                  disabled={customBusy}
+                >
+                  {customBusy
+                    ? customModelMode === "url"
+                      ? "downloading…"
+                      : "validating…"
+                    : customModelMode === "url"
+                      ? "download & validate"
+                      : "import model"}
+                </button>
+              </div>
+
+              {customBusy && downloadProgress && (
+                <div
+                  className={`hairline-progress ${
+                    downloadProgress.percent === null ? "is-indeterminate" : ""
+                  }`}
+                >
+                  <div
+                    className="hairline-progress-fill"
+                    style={
+                      downloadProgress.percent !== null
+                        ? { transform: `scaleX(${downloadProgress.percent / 100})` }
+                        : undefined
+                    }
+                  />
+                </div>
+              )}
+            </form>
+          )}
 
           <div className="model-grid">
             {models.map((m) => {
@@ -750,15 +1133,34 @@ export function SettingsView({
                       {!m.supportsTimestamps && (
                         <span className="accent-tag tag-muted">dictation only</span>
                       )}
+                      {m.isCustom && (
+                        <span className="accent-tag tag-muted">
+                          {m.customSource === "localPath" ? "custom · local" : "custom · url"}
+                        </span>
+                      )}
                       {m.recommended && <span className="accent-tag tag-lilac">recommended</span>}
                       {m.installed && <span className="accent-tag tag-sun">installed</span>}
                     </div>
 
-                    {m.installed ? (
+                    {m.isCustom ? (
                       <button
                         type="button"
                         className="tactile-chip chip-sm"
-                        onClick={() => triggerDelete(m.id)}
+                        onClick={() => triggerDelete(m)}
+                        disabled={Boolean(downloadProgress)}
+                        title={
+                          m.customSource === "localPath"
+                            ? "removes from kotha without deleting your file on disk"
+                            : "removes from kotha and deletes the downloaded file"
+                        }
+                      >
+                        {m.customSource === "localPath" ? "remove" : "delete"}
+                      </button>
+                    ) : m.installed ? (
+                      <button
+                        type="button"
+                        className="tactile-chip chip-sm"
+                        onClick={() => triggerDelete(m)}
                         disabled={Boolean(downloadProgress)}
                       >
                         delete
@@ -903,6 +1305,127 @@ export function SettingsView({
               />
             </div>
           )}
+        </div>
+
+        {/* Row 5.5: Appearance & System (Body Font Picker, Microphone Picker, Launch on Login) */}
+        <div className="editorial-row">
+          <div className="editorial-row-main">
+            <div>
+              <div className="editorial-row-title">appearance &amp; system</div>
+              <div className="editorial-row-desc">
+                body font preset (logos, hero quotes &amp; dock stay locked), microphone device, and
+                windows login startup.
+              </div>
+            </div>
+            <div className="editorial-row-actions">
+              <button
+                type="button"
+                className={`tactile-chip chip-sm ${settings.launchOnLogin ? "is-active" : ""}`}
+                onClick={() =>
+                  patchSettings(
+                    { launchOnLogin: !settings.launchOnLogin },
+                    !settings.launchOnLogin
+                      ? "kotha will launch minimized to the tray on windows login."
+                      : "removed kotha from windows login startup.",
+                  )
+                }
+                disabled={saving}
+              >
+                launch on login · {settings.launchOnLogin ? "on" : "off"}
+              </button>
+            </div>
+          </div>
+
+          <div className="editorial-subrow">
+            <span className="mono-caption">body font</span>
+            <div className="editorial-row-actions" role="radiogroup" aria-label="body font preset">
+              {BODY_FONT_PRESETS.map((preset) => {
+                const isActive = settings.bodyFontPreset === preset.id;
+                return (
+                  <button
+                    key={preset.id}
+                    type="button"
+                    role="radio"
+                    aria-checked={isActive}
+                    className={`tactile-chip chip-sm ${isActive ? "is-active" : ""}`}
+                    onClick={() => patchSettings({ bodyFontPreset: preset.id })}
+                    disabled={saving}
+                  >
+                    {preset.label}
+                  </button>
+                );
+              })}
+            </div>
+          </div>
+
+          <form className="inline-disclosure" onSubmit={handleSaveCustomFont}>
+            <input
+              type="text"
+              className="editorial-input"
+              value={customFontInput}
+              onChange={(e) => setCustomFontInput(e.target.value)}
+              placeholder="optional installed windows font (e.g. inter, segoe ui)…"
+              aria-label="custom windows body font"
+            />
+            <button
+              type="submit"
+              className="tactile-chip chip-sm"
+              disabled={saving}
+            >
+              apply font
+            </button>
+            {settings.customBodyFont && (
+              <button
+                type="button"
+                className="tactile-chip chip-sm"
+                onClick={() => {
+                  setCustomFontInput("");
+                  patchSettings({ customBodyFont: null }, "custom body font cleared.");
+                }}
+                disabled={saving}
+              >
+                clear
+              </button>
+            )}
+          </form>
+
+          <div className="editorial-subrow">
+            <span className="mono-caption">microphone</span>
+            <div className="editorial-row-actions">
+              <select
+                className="editorial-select"
+                aria-label="microphone input device"
+                value={settings.inputDeviceName ?? ""}
+                onChange={(e) =>
+                  patchSettings({
+                    inputDeviceName: e.target.value ? e.target.value : null,
+                  })
+                }
+                disabled={saving}
+              >
+                <option value="">system default microphone</option>
+                {settings.inputDeviceName &&
+                  !inputDevices.includes(settings.inputDeviceName) && (
+                    <option value={settings.inputDeviceName}>
+                      {settings.inputDeviceName} (unplugged · falls back to default)
+                    </option>
+                  )}
+                {inputDevices.map((name) => (
+                  <option key={name} value={name}>
+                    {name}
+                  </option>
+                ))}
+              </select>
+              <button
+                type="button"
+                className="tactile-chip chip-sm"
+                onClick={handleRefreshInputDevices}
+                disabled={saving}
+              >
+                refresh
+              </button>
+            </div>
+          </div>
         </div>
 
         {/* Row 6: GitHub Releases Updates */}

@@ -4,11 +4,14 @@ export type TranscriptionMode = "auto" | "cloud" | "local";
 export type GpuBackend = "vulkan" | "cuda";
 export type EngineKind = "cloud" | "vulkan" | "cuda" | "cpu";
 export type OutputStyle = "mixedScript" | "cleanBangla" | "romanized";
+export type TriggerMode = "toggle" | "holdToTalk";
 
 export interface AppSettings {
   mode: TranscriptionMode;
   customVocabulary: string[];
   hotkey: string;
+  triggerMode: TriggerMode;
+  autoStopOnPause: boolean;
   autoPaste: boolean;
   restoreClipboard: boolean;
   localModelId: string;
@@ -18,8 +21,15 @@ export interface AppSettings {
   cursorModeEnabled: boolean;
   activeVocabPacks: string[];
   batterySaver: boolean;
+  englishSpellFix: boolean;
   phoneticKeyboardEnabled: boolean;
   phoneticHotkey: string;
+  phoneticPauseInCode: boolean;
+  phoneticBanglaDigits: boolean;
+  bodyFontPreset: string;
+  customBodyFont: string | null;
+  inputDeviceName: string | null;
+  launchOnLogin: boolean;
   meetingCloud: boolean;
   meetingDiarize: boolean;
   meetingPolish: boolean;
@@ -52,6 +62,7 @@ export interface DictationErrorPayload {
 
 export type ModelRole = "codeSwitch" | "banglaOnly" | "englishOnly";
 export type ModelEngine = "whisper" | "gemma4Audio";
+export type CustomModelSource = "localPath" | "urlDownload";
 
 export interface ModelCatalogEntry {
   id: string;
@@ -66,6 +77,24 @@ export interface ModelCatalogEntry {
   recommended: boolean;
   installed: boolean;
   fileSizeBytes: number | null;
+  isCustom?: boolean;
+  customSource?: CustomModelSource | null;
+}
+
+export interface CustomLocalImportRequest {
+  name: string;
+  filePath: string;
+  mmprojPath?: string | null;
+  role: ModelRole;
+  supportsTimestamps?: boolean | null;
+}
+
+export interface CustomUrlImportRequest {
+  name: string;
+  url: string;
+  mmprojUrl?: string | null;
+  role: ModelRole;
+  supportsTimestamps?: boolean | null;
 }
 
 export interface ModelDownloadProgress {

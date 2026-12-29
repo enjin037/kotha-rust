@@ -9,6 +9,7 @@ import { InfoBar } from "./components/InfoBar";
 import { MeetingsView } from "./components/MeetingsView";
 import { SettingsView } from "./components/SettingsView";
 import {
+  applyBodyFont,
   getResolvedTheme,
   persistThemeOverride,
   subscribeSystemAndStorageTheme,
@@ -16,6 +17,8 @@ import {
 } from "./theme";
 import type {
   AppSettings,
+  CustomLocalImportRequest,
+  CustomUrlImportRequest,
   DiarizationDownloadPayload,
   DiarizationStatus,
   DictationCompletedPayload,
@@ -43,6 +46,8 @@ const DEFAULT_SETTINGS: AppSettings = {
   mode: "auto",
   customVocabulary: [],
   hotkey: "Ctrl+Alt+Space",
+  triggerMode: "toggle",
+  autoStopOnPause: false,
   autoPaste: true,
   restoreClipboard: true,
   localModelId: "large-v3-turbo-q5_0",
@@ -52,8 +57,15 @@ const DEFAULT_SETTINGS: AppSettings = {
   cursorModeEnabled: false,
   activeVocabPacks: [],
   batterySaver: false,
+  englishSpellFix: true,
   phoneticKeyboardEnabled: false,
   phoneticHotkey: "Ctrl+Alt+B",
+  phoneticPauseInCode: true,
+  phoneticBanglaDigits: true,
+  bodyFontPreset: "jakarta-siliguri",
+  customBodyFont: null,
+  inputDeviceName: null,
+  launchOnLogin: false,
   meetingCloud: false,
   meetingDiarize: true,
   meetingPolish: false,
@@ -84,6 +96,10 @@ export default function App() {
   const fallbackTimerRef = useRef<number | null>(null);
 
   useEffect(() => subscribeSystemAndStorageTheme(setTheme), []);
+
+  useEffect(() => {
+    applyBodyFont(settings.bodyFontPreset, settings.customBodyFont);
+  }, [settings.bodyFontPreset, settings.customBodyFont]);
 
   useEffect(() => {
     const unlisteners: Array<() => void> = [];
@@ -240,6 +256,34 @@ export default function App() {
   async function handleDeleteModel(modelId: string) {
     const updated = await invoke<ModelCatalogEntry[]>("delete_model", { modelId });
     setModels(updated);
+  }
+
+  async function handleImportCustomLocalModel(req: CustomLocalImportRequest): Promise<string> {
+    const [modelId, updated] = await invoke<[string, ModelCatalogEntry[]]>(
+      "import_custom_local_model",
+      { request: req },
+    );
+    setModels(updated);
+    return modelId;
+  }
+
+  async function handleDownloadCustomUrlModel(req: CustomUrlImportRequest): Promise<string> {
+    setDownloadProgress({
+      modelId: "custom-download",
+      downloadedBytes: 0,
+      totalBytes: null,
+      percent: 0,
+    });
+    try {
+      const [modelId, updated] = await invoke<[string, ModelCatalogEntry[]]>(
+        "download_custom_url_model",
+        { request: req },
+      );
+      setModels(updated);
+      return modelId;
+    } finally {
+      setDownloadProgress(null);
+    }
   }
 
   async function handleUnloadWorker() {
@@ -463,6 +507,8 @@ export default function App() {
                 onClearApiKey={handleClearApiKey}
                 onDownloadModel={handleDownloadModel}
                 onDeleteModel={handleDeleteModel}
+                onImportCustomLocalModel={handleImportCustomLocalModel}
+                onDownloadCustomUrlModel={handleDownloadCustomUrlModel}
                 onUnloadWorker={handleUnloadWorker}
                 onDownloadDiarization={handleDownloadDiarization}
               />

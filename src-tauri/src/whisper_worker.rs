@@ -84,6 +84,8 @@ impl RunningWorker {
 pub struct WhisperWorkerManager {
     /// Holds the single warm isolated `kotha-whisper-worker` child process.
     inner: Arc<Mutex<Option<Arc<Mutex<RunningWorker>>>>>,
+    /// Serializes cold worker spawns so background prewarm and Chunk 1 never spawn two Vulkan workers.
+    spawn_lock: Arc<Mutex<()>>,
 }
 
 fn find_worker_binary() -> Result<PathBuf, String> {
@@ -242,6 +244,7 @@ impl WhisperWorkerManager {
     }
 
     fn acquire_worker(&self, model_path: &Path) -> Result<Arc<Mutex<RunningWorker>>, String> {
+        let _spawn_guard = self.spawn_lock.lock().expect("spawn lock poisoned");
         let evicted = {
             let mut guard = self.inner.lock().expect("worker mutex poisoned");
             if let Some(existing) = guard.as_ref() {

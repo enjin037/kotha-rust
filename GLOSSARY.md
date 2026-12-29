@@ -52,6 +52,18 @@ _Avoid_: Summary, meeting notes, AI recap
 Kotha's system-wide Avro/Ridmik-style Bengali typing engine driven by a low-level Windows keyboard hook that converts typed Latin words into Unicode `বাংলা` at word boundaries across any application.
 _Avoid_: IME, input method, transliterator, Avro clone
 
+**Chunked Local Streaming**:
+Pause-segmented local **Dictation** decoding that transcribes completed speech pauses on the warm local worker while the speaker continues talking, streaming live previews into the **Floating HUD Pill** and delivering the stitched transcript cleanly on stop.
+_Avoid_: local live mode, VAD mode
+
+**Custom Model**:
+A user-imported local model file or user-supplied HTTPS model URL registered alongside Kotha's built-in **Model Profiles** with an explicit language role and binary header validation.
+_Avoid_: sideloaded model, external checkpoint
+
+**Spell Corrector**:
+A deterministic Latin-only post-transcription repair pass that fixes misspelled English words in code-switched **Dictation** while leaving all `বাংলা` Unicode text untouched by construction.
+_Avoid_: autocorrect, grammar fixer
+
 ## Interface
 
 **Editorial Canvas**:

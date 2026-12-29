@@ -278,3 +278,151 @@ export function formatDurationSec(seconds: number): string {
   const ss = clamped % 60;
   return `${String(hh).padStart(2, "0")}:${String(mm).padStart(2, "0")}:${String(ss).padStart(2, "0")}`;
 }
+
+export interface BodyFontPreset {
+  id: string;
+  label: string;
+  stack: string;
+}
+
+export const BODY_FONT_PRESETS: BodyFontPreset[] = [
+  {
+    id: "jakarta-siliguri",
+    label: "jakarta + siliguri",
+    stack: '"Plus Jakarta Sans", "Hind Siliguri", "Segoe UI Variable Text", "Segoe UI", "Nirmala UI", system-ui, sans-serif',
+  },
+  {
+    id: "grotesk-siliguri",
+    label: "space grotesk + siliguri",
+    stack: '"Space Grotesk", "Hind Siliguri", "Segoe UI Variable Text", "Segoe UI", "Nirmala UI", system-ui, sans-serif',
+  },
+  {
+    id: "outfit-anek",
+    label: "outfit + anek bangla",
+    stack: '"Outfit", "Anek Bangla", "Segoe UI Variable Text", "Segoe UI", "Nirmala UI", system-ui, sans-serif',
+  },
+  {
+    id: "teknaf-oishee",
+    label: "teknaf + alinur oishee",
+    stack: '"TeknafRegular", "AlinurOishee", "Hind Siliguri", "Segoe UI", "Nirmala UI", system-ui, sans-serif',
+  },
+  {
+    id: "nevera-oishee-b1",
+    label: "nevera + oishee b1",
+    stack: '"Nevera", "AlinurOisheeB1", "Hind Siliguri", "Segoe UI", "Nirmala UI", system-ui, sans-serif',
+  },
+  {
+    id: "system",
+    label: "system ui",
+    stack: '"Segoe UI Variable Text", "Segoe UI", "Nirmala UI", system-ui, sans-serif',
+  },
+];
+
+export function sanitizeCustomFontName(raw: string | null | undefined): string | null {
+  if (!raw) return null;
+  const cleaned = raw
+    .replace(/[^A-Za-z0-9 _-]/g, "")
+    .replace(/\s+/g, " ")
+    .trim()
+    .slice(0, 80);
+  return cleaned.length > 0 ? cleaned : null;
+}
+
+export function resolveBodyFontStack(
+  presetId: string,
+  customFont: string | null | undefined,
+): string {
+  const preset =
+    BODY_FONT_PRESETS.find((item) => item.id === presetId) ?? BODY_FONT_PRESETS[0];
+  const custom = sanitizeCustomFontName(customFont);
+  if (custom) {
+    return `"${custom}", ${preset.stack}`;
+  }
+  return preset.stack;
+}
+
+export interface ShortcutKeyInput {
+  code: string;
+  ctrlKey: boolean;
+  altKey: boolean;
+  shiftKey: boolean;
+  metaKey: boolean;
+}
+
+const CODE_TO_SHORTCUT_KEY: Record<string, string> = {
+  Space: "Space",
+  Tab: "Tab",
+  Enter: "Enter",
+  Backspace: "Backspace",
+  Delete: "Delete",
+  Insert: "Insert",
+  Home: "Home",
+  End: "End",
+  PageUp: "PageUp",
+  PageDown: "PageDown",
+  ArrowUp: "Up",
+  ArrowDown: "Down",
+  ArrowLeft: "Left",
+  ArrowRight: "Right",
+  Pause: "Pause",
+  ScrollLock: "ScrollLock",
+  PrintScreen: "PrintScreen",
+  CapsLock: "CapsLock",
+  Backquote: "Backquote",
+  Minus: "Minus",
+  Equal: "Equal",
+  BracketLeft: "BracketLeft",
+  BracketRight: "BracketRight",
+  Backslash: "Backslash",
+  Semicolon: "Semicolon",
+  Quote: "Quote",
+  Comma: "Comma",
+  Period: "Period",
+  Slash: "Slash",
+};
+
+/**
+ * Convert a DOM KeyboardEvent-like payload into a canonical Kotha shortcut string
+ * (e.g. `Ctrl+Alt+Space`, `F9`, `Ctrl+Shift+B`, `Alt+Numpad0`).
+ * Returns `null` for standalone modifier presses, Escape, or unsupported keys.
+ */
+export function keyboardEventToShortcutString(input: ShortcutKeyInput): string | null {
+  const { code, ctrlKey, altKey, shiftKey, metaKey } = input;
+  if (
+    !code ||
+    code === "Escape" ||
+    code === "ControlLeft" ||
+    code === "ControlRight" ||
+    code === "AltLeft" ||
+    code === "AltRight" ||
+    code === "ShiftLeft" ||
+    code === "ShiftRight" ||
+    code === "MetaLeft" ||
+    code === "MetaRight"
+  ) {
+    return null;
+  }
+
+  let keyToken: string | null = null;
+  if (/^Key[A-Z]$/.test(code)) {
+    keyToken = code.slice(3);
+  } else if (/^Digit[0-9]$/.test(code)) {
+    keyToken = code.slice(5);
+  } else if (/^F([1-9]|1[0-9]|2[0-4])$/.test(code)) {
+    keyToken = code;
+  } else if (/^Numpad[0-9]$/.test(code)) {
+    keyToken = code;
+  } else if (Object.prototype.hasOwnProperty.call(CODE_TO_SHORTCUT_KEY, code)) {
+    keyToken = CODE_TO_SHORTCUT_KEY[code];
+  }
+
+  if (!keyToken) return null;
+
+  const parts: string[] = [];
+  if (ctrlKey) parts.push("Ctrl");
+  if (altKey) parts.push("Alt");
+  if (shiftKey) parts.push("Shift");
+  if (metaKey) parts.push("Super");
+  parts.push(keyToken);
+  return parts.join("+");
+}

@@ -189,7 +189,7 @@ fn format_404_release_error(authenticated: bool) -> String {
     }
 }
 
-fn resolve_github_token() -> Option<String> {
+pub(crate) fn resolve_github_token() -> Option<String> {
     for var in ["GITHUB_TOKEN", "GH_TOKEN"] {
         if let Ok(val) = std::env::var(var) {
             let trimmed = val.trim();

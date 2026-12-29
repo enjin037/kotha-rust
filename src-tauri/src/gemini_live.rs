@@ -17,7 +17,7 @@ const WS_SETUP_TIMEOUT: Duration = Duration::from_millis(2_500);
 const POST_STOP_MAX_WAIT: Duration = Duration::from_millis(2_400);
 /// Quiet settle window once finalized `inputTranscription` arrives after `audioStreamEnd: true`
 /// (prevents burning the full timeout if `turnComplete` is not emitted immediately).
-const POST_FINAL_SETTLE_WAIT: Duration = Duration::from_millis(320);
+const POST_FINAL_SETTLE_WAIT: Duration = Duration::from_millis(180);
 
 /// Build the initial BidiGenerateContentSetup JSON message for `gemini-transcribe-live-1`.
 pub fn build_setup_message(model: &str, custom_vocabulary: &[String]) -> Value {

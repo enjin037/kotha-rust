@@ -1,12 +1,14 @@
 use crate::llama_worker;
 use crate::settings::GpuBackend;
+use crate::updater;
 use futures_util::StreamExt;
 use serde::{Deserialize, Serialize};
 use std::fs::{self, File};
-use std::io::Write;
+use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 
 pub const DEFAULT_LOCAL_MODEL_ID: &str = "large-v3-turbo-q5_0";
+pub const CUSTOM_MODEL_PREFIX: &str = "custom:";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -79,6 +81,53 @@ impl ResolvedLocalModel {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum CustomModelSource {
+    LocalPath,
+    UrlDownload,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CustomModelRecord {
+    pub id: String,
+    pub name: String,
+    pub role: ModelRole,
+    pub engine: ModelEngine,
+    pub supports_timestamps: bool,
+    pub source: CustomModelSource,
+    pub file_path: String,
+    #[serde(default)]
+    pub mmproj_path: Option<String>,
+    #[serde(default)]
+    pub download_url: Option<String>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CustomLocalImportRequest {
+    pub name: String,
+    pub file_path: String,
+    #[serde(default)]
+    pub mmproj_path: Option<String>,
+    pub role: ModelRole,
+    #[serde(default)]
+    pub supports_timestamps: Option<bool>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CustomUrlImportRequest {
+    pub name: String,
+    pub url: String,
+    #[serde(default)]
+    pub mmproj_url: Option<String>,
+    pub role: ModelRole,
+    #[serde(default)]
+    pub supports_timestamps: Option<bool>,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ModelCatalogEntry {
@@ -94,6 +143,10 @@ pub struct ModelCatalogEntry {
     pub recommended: bool,
     pub installed: bool,
     pub file_size_bytes: Option<u64>,
+    #[serde(default)]
+    pub is_custom: bool,
+    #[serde(default)]
+    pub custom_source: Option<CustomModelSource>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -131,6 +184,15 @@ const CODE_SWITCH_INFERENCE: ModelInferenceProfile = ModelInferenceProfile {
     default_prompt: Some("English and বাংলা mixed speech."),
 };
 
+const CODE_SWITCH_DICTATION_INFERENCE: ModelInferenceProfile = ModelInferenceProfile {
+    role: ModelRole::CodeSwitch,
+    engine: ModelEngine::Whisper,
+    language: None,
+    supports_timestamps: false,
+    normalize_nfc: true,
+    default_prompt: Some("English and বাংলা mixed speech."),
+};
+
 const BENGALIAI_INFERENCE: ModelInferenceProfile = ModelInferenceProfile {
     role: ModelRole::BanglaOnly,
     engine: ModelEngine::Whisper,
@@ -161,6 +223,11 @@ const GEMMA4_AUDIO_INFERENCE: ModelInferenceProfile = ModelInferenceProfile {
 const TURBO_Q5_ARTIFACTS: &[ArtifactSpec] = &[ArtifactSpec {
     filename: "ggml-large-v3-turbo-q5_0.bin",
     url: "https://huggingface.co/ggerganov/whisper.cpp/resolve/main/ggml-large-v3-turbo-q5_0.bin",
+}];
+
+const BN_EN_CS_Q8_ARTIFACTS: &[ArtifactSpec] = &[ArtifactSpec {
+    filename: "ggml-whisper-medium-bn-en-cs-q8_0.bin",
+    url: "https://github.com/enjin037/kotha-rust/releases/download/v0.6.0/ggml-whisper-medium-bn-en-cs-q8_0.bin",
 }];
 
 const LARGE_V3_Q5_ARTIFACTS: &[ArtifactSpec] = &[ArtifactSpec {
@@ -210,6 +277,17 @@ const CATALOG: &[CatalogSpec] = &[
         heavy_on_battery: false,
         artifacts: TURBO_Q5_ARTIFACTS,
         inference: CODE_SWITCH_INFERENCE,
+    },
+    CatalogSpec {
+        id: "whisper-medium-bn-en-cs-q8_0",
+        name: "whisper medium bn-en-cs (q8_0)",
+        size_label: "~785 mb",
+        description: "bangladeshi বাংলা + english code-switching fine-tune (apache-2.0, dictation only, pairs with spell corrector).",
+        recommended: true,
+        estimated_vram_mb: 1200,
+        heavy_on_battery: false,
+        artifacts: BN_EN_CS_Q8_ARTIFACTS,
+        inference: CODE_SWITCH_DICTATION_INFERENCE,
     },
     CatalogSpec {
         id: "gemma-4-e2b-audio",
@@ -283,12 +361,459 @@ pub fn models_dir(data_dir: &Path) -> PathBuf {
     data_dir.join("models")
 }
 
+pub fn custom_models_dir(data_dir: &Path) -> PathBuf {
+    models_dir(data_dir).join("custom")
+}
+
+fn custom_models_registry_path(data_dir: &Path) -> PathBuf {
+    data_dir.join("custom_models.json")
+}
+
+pub fn load_custom_models(data_dir: &Path) -> Vec<CustomModelRecord> {
+    let path = custom_models_registry_path(data_dir);
+    let Ok(raw) = fs::read_to_string(&path) else {
+        return Vec::new();
+    };
+    serde_json::from_str::<Vec<CustomModelRecord>>(&raw).unwrap_or_default()
+}
+
+fn save_custom_models(data_dir: &Path, records: &[CustomModelRecord]) -> Result<(), String> {
+    fs::create_dir_all(data_dir)
+        .map_err(|err| format!("failed to create app data dir {}: {err}", data_dir.display()))?;
+    let path = custom_models_registry_path(data_dir);
+    let json = serde_json::to_string_pretty(records)
+        .map_err(|err| format!("failed to serialize custom models: {err}"))?;
+    fs::write(&path, json)
+        .map_err(|err| format!("failed to write custom models registry {}: {err}", path.display()))
+}
+
+/// Validate raw header bytes (at least 4 bytes, up to 16) for Whisper GGML (`ggml`/`lmgg`)
+/// or Speech-LLM GGUF (`GGUF`) magic headers — used both on local import and on the first
+/// stream chunk of URL downloads so bad links abort in < 1 KB.
+pub fn validate_model_header_bytes(header: &[u8]) -> Result<ModelEngine, String> {
+    if header.len() < 4 {
+        return Err("model file is too small or empty to be a valid ggml/gguf model.".to_string());
+    }
+
+    let magic = &header[..4];
+    if magic == b"ggml" || magic == b"lmgg" {
+        return Ok(ModelEngine::Whisper);
+    }
+    if magic == b"GGUF" {
+        return Ok(ModelEngine::Gemma4Audio);
+    }
+
+    let prefix_ascii = String::from_utf8_lossy(header).to_ascii_lowercase();
+    if prefix_ascii.starts_with("<!do")
+        || prefix_ascii.starts_with("<htm")
+        || prefix_ascii.starts_with("<?xm")
+    {
+        return Err(
+            "file appears to be an html page (check the download url or use a huggingface /resolve/ link)."
+                .to_string(),
+        );
+    }
+    if magic == b"PK\x03\x04" {
+        return Err(
+            "file is a zip archive — extract the .bin (whisper ggml) or .gguf file before importing."
+                .to_string(),
+        );
+    }
+
+    Err(
+        "unrecognized model header (expected whisper ggml 'ggml'/'lmgg' or 'GGUF' magic bytes; ctranslate2 model.bin files are not supported)."
+            .to_string(),
+    )
+}
+
+/// Inspect the first 16 bytes of a model binary on disk.
+pub fn validate_model_header(path: &Path) -> Result<ModelEngine, String> {
+    let mut file = File::open(path)
+        .map_err(|err| format!("could not open model file {}: {err}", path.display()))?;
+    let mut header = [0u8; 16];
+    let read = file
+        .read(&mut header)
+        .map_err(|err| format!("could not read model header {}: {err}", path.display()))?;
+    validate_model_header_bytes(&header[..read])
+}
+
+/// Validate and normalize a user-supplied HTTPS model download URL, converting
+/// HuggingFace `/blob/` web links into direct `/resolve/` download URLs.
+pub fn normalize_model_download_url(raw: &str) -> Result<String, String> {
+    let trimmed = raw.trim();
+    if !trimmed.starts_with("https://") {
+        return Err("model download url must start with https://.".to_string());
+    }
+    if trimmed.chars().any(|c| c.is_whitespace() || c.is_control()) {
+        return Err("model download url contains invalid whitespace or control characters.".to_string());
+    }
+    if trimmed.starts_with("https://huggingface.co/") && trimmed.contains("/blob/") {
+        return Ok(trimmed.replacen("/blob/", "/resolve/", 1));
+    }
+    Ok(trimmed.to_string())
+}
+
+/// Parse a `github.com/enjin037/kotha-rust/releases/download/<tag>/<asset>` URL
+/// into `(tag, asset_name)` so private-repo assets can be resolved via GitHub REST API.
+pub fn parse_kotha_github_release_download(url: &str) -> Option<(String, String)> {
+    const PREFIX: &str = "https://github.com/enjin037/kotha-rust/releases/download/";
+    let rest = url.strip_prefix(PREFIX)?;
+    let (tag, asset) = rest.split_once('/')?;
+    let asset_clean = asset.split(['?', '#']).next().unwrap_or(asset);
+    if tag.is_empty() || asset_clean.is_empty() || asset_clean.contains('/') {
+        return None;
+    }
+    Some((tag.to_string(), asset_clean.to_string()))
+}
+
+fn default_supports_timestamps_for_role(role: ModelRole) -> bool {
+    !matches!(role, ModelRole::BanglaOnly)
+}
+
+fn inference_profile_for_custom(record: &CustomModelRecord) -> ModelInferenceProfile {
+    let (language, normalize_nfc, default_prompt) = match record.role {
+        ModelRole::CodeSwitch => (
+            None,
+            matches!(record.engine, ModelEngine::Gemma4Audio),
+            if matches!(record.engine, ModelEngine::Whisper) {
+                Some("English and বাংলা mixed speech.")
+            } else {
+                None
+            },
+        ),
+        ModelRole::BanglaOnly => (Some("bn"), true, None),
+        ModelRole::EnglishOnly => (Some("en"), false, None),
+    };
+
+    ModelInferenceProfile {
+        role: record.role,
+        engine: record.engine,
+        language,
+        supports_timestamps: record.supports_timestamps
+            && !matches!(record.engine, ModelEngine::Gemma4Audio),
+        normalize_nfc,
+        default_prompt,
+    }
+}
+
+fn slugify_custom_id(name: &str, existing: &[CustomModelRecord]) -> String {
+    let mut slug = String::new();
+    let mut prev_dash = false;
+    for ch in name.trim().to_ascii_lowercase().chars() {
+        if ch.is_ascii_alphanumeric() {
+            slug.push(ch);
+            prev_dash = false;
+        } else if !prev_dash && !slug.is_empty() {
+            slug.push('-');
+            prev_dash = true;
+        }
+    }
+    let trimmed = slug.trim_matches('-');
+    let base = if trimmed.is_empty() { "model" } else { trimmed };
+    let candidate = format!("custom:{base}");
+    if !existing.iter().any(|r| r.id == candidate) {
+        return candidate;
+    }
+    let mut idx = 2usize;
+    loop {
+        let next = format!("custom:{base}-{idx}");
+        if !existing.iter().any(|r| r.id == next) {
+            return next;
+        }
+        idx += 1;
+    }
+}
+
+fn safe_filename_from_url(url: &str, fallback: &str) -> String {
+    let without_query = url.split(['?', '#']).next().unwrap_or(url);
+    let last_seg = without_query.rsplit('/').next().unwrap_or(fallback);
+    let cleaned: String = last_seg
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-'))
+        .collect();
+    if cleaned.is_empty() || cleaned.starts_with('.') || cleaned.contains("..") {
+        fallback.to_string()
+    } else {
+        cleaned
+    }
+}
+
+fn format_size_label(bytes: u64) -> String {
+    if bytes < 1024 * 1024 {
+        format!("~{} kb", (bytes / 1024).max(1))
+    } else if bytes < 1024 * 1024 * 1024 {
+        format!("~{} mb", (bytes / (1024 * 1024)).max(1))
+    } else {
+        format!("~{:.2} gb", (bytes as f64) / (1024.0 * 1024.0 * 1024.0))
+    }
+}
+
+pub fn import_custom_local_model(
+    data_dir: &Path,
+    req: CustomLocalImportRequest,
+) -> Result<CustomModelRecord, String> {
+    let display_name = req.name.trim();
+    if display_name.is_empty() {
+        return Err("enter a display name for the custom model.".to_string());
+    }
+    let model_path = PathBuf::from(req.file_path.trim());
+    if !model_path.is_file() {
+        return Err(format!("selected model file does not exist: {}", model_path.display()));
+    }
+    let engine = validate_model_header(&model_path)?;
+
+    let mmproj_path = req
+        .mmproj_path
+        .map(|p| p.trim().to_string())
+        .filter(|p| !p.is_empty());
+
+    if engine == ModelEngine::Gemma4Audio {
+        let Some(ref mm) = mmproj_path else {
+            return Err(
+                "gguf speech-llm models require an mmproj.gguf audio projector file.".to_string(),
+            );
+        };
+        let mm_path = Path::new(mm);
+        if !mm_path.is_file() {
+            return Err(format!("selected mmproj file does not exist: {}", mm_path.display()));
+        }
+        let mm_engine = validate_model_header(mm_path)?;
+        if mm_engine != ModelEngine::Gemma4Audio {
+            return Err("mmproj file must have a valid GGUF header.".to_string());
+        }
+    }
+
+    let mut records = load_custom_models(data_dir);
+    let id = slugify_custom_id(display_name, &records);
+    let supports_timestamps = req
+        .supports_timestamps
+        .unwrap_or_else(|| default_supports_timestamps_for_role(req.role))
+        && engine == ModelEngine::Whisper;
+
+    let record = CustomModelRecord {
+        id,
+        name: display_name.to_lowercase(),
+        role: req.role,
+        engine,
+        supports_timestamps,
+        source: CustomModelSource::LocalPath,
+        file_path: model_path.display().to_string(),
+        mmproj_path,
+        download_url: None,
+    };
+
+    records.push(record.clone());
+    save_custom_models(data_dir, &records)?;
+    Ok(record)
+}
+
+pub async fn ensure_runtime_for_custom_model<F>(
+    data_dir: &Path,
+    record: &CustomModelRecord,
+    gpu_backend: GpuBackend,
+    on_progress: F,
+) -> Result<(), String>
+where
+    F: Fn(ModelDownloadProgress) + Send + Sync + 'static,
+{
+    if record.engine != ModelEngine::Gemma4Audio
+        || llama_worker::llama_server_binary(data_dir, gpu_backend).is_some()
+    {
+        return Ok(());
+    }
+    let model_id = record.id.clone();
+    llama_worker::ensure_llama_runtime(data_dir, gpu_backend, move |downloaded, total| {
+        let percent = total
+            .filter(|&t| t > 0)
+            .map(|t| ((downloaded.saturating_mul(100)) / t).min(100) as u8);
+        on_progress(ModelDownloadProgress {
+            model_id: model_id.clone(),
+            downloaded_bytes: downloaded,
+            total_bytes: total,
+            percent,
+        });
+    })
+    .await?;
+    Ok(())
+}
+
+pub async fn download_custom_url_model<F>(
+    data_dir: &Path,
+    req: CustomUrlImportRequest,
+    gpu_backend: GpuBackend,
+    on_progress: F,
+) -> Result<CustomModelRecord, String>
+where
+    F: Fn(ModelDownloadProgress) + Send + Sync + 'static,
+{
+    let display_name = req.name.trim();
+    if display_name.is_empty() {
+        return Err("enter a display name for the custom model.".to_string());
+    }
+    let normalized_url = normalize_model_download_url(&req.url)?;
+    let normalized_mmproj_url = match req.mmproj_url.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        Some(raw) => Some(normalize_model_download_url(raw)?),
+        None => None,
+    };
+
+    let custom_dir = custom_models_dir(data_dir);
+    fs::create_dir_all(&custom_dir).map_err(|err| {
+        format!(
+            "failed to create custom models dir {}: {err}",
+            custom_dir.display()
+        )
+    })?;
+
+    let mut records = load_custom_models(data_dir);
+    let id = slugify_custom_id(display_name, &records);
+    let slug_prefix = id.strip_prefix(CUSTOM_MODEL_PREFIX).unwrap_or("model");
+
+    let primary_name = format!(
+        "{slug_prefix}-{}",
+        safe_filename_from_url(&normalized_url, "model.bin")
+    );
+    let client = reqwest::Client::builder()
+        .user_agent("kotha/0.6")
+        .build()
+        .map_err(|err| format!("failed to build download client: {err}"))?;
+
+    let expects_gguf = normalized_url.to_ascii_lowercase().contains(".gguf");
+    let needs_runtime =
+        expects_gguf && llama_worker::llama_server_binary(data_dir, gpu_backend).is_none();
+    let total_steps =
+        1 + usize::from(normalized_mmproj_url.is_some()) + usize::from(needs_runtime);
+    let on_progress = std::sync::Arc::new(on_progress);
+
+    let cb0 = on_progress.clone();
+    let primary_path = download_url_to_file_validated(
+        &client,
+        &custom_dir,
+        &id,
+        &primary_name,
+        &normalized_url,
+        &move |mut p| {
+            if let Some(step_pct) = p.percent {
+                p.percent = Some(((step_pct as usize) / total_steps).min(100) as u8);
+            }
+            cb0(p);
+        },
+    )
+    .await?;
+
+    let engine = match validate_model_header(&primary_path) {
+        Ok(e) => e,
+        Err(err) => {
+            let _ = fs::remove_file(&primary_path);
+            return Err(err);
+        }
+    };
+
+    let mmproj_path = if engine == ModelEngine::Gemma4Audio {
+        let Some(ref mm_url) = normalized_mmproj_url else {
+            let _ = fs::remove_file(&primary_path);
+            return Err(
+                "gguf speech-llm models require an mmproj.gguf download url.".to_string(),
+            );
+        };
+        let mm_name = format!(
+            "{slug_prefix}-{}",
+            safe_filename_from_url(mm_url, "mmproj.gguf")
+        );
+        let cb1 = on_progress.clone();
+        let mm_file = match download_url_to_file_validated(
+            &client,
+            &custom_dir,
+            &id,
+            &mm_name,
+            mm_url,
+            &move |mut p| {
+                if let Some(step_pct) = p.percent {
+                    p.percent =
+                        Some(((100 + step_pct as usize) / total_steps).min(100) as u8);
+                }
+                cb1(p);
+            },
+        )
+        .await
+        {
+            Ok(p) => p,
+            Err(err) => {
+                let _ = fs::remove_file(&primary_path);
+                return Err(err);
+            }
+        };
+        if validate_model_header(&mm_file).ok() != Some(ModelEngine::Gemma4Audio) {
+            let _ = fs::remove_file(&primary_path);
+            let _ = fs::remove_file(&mm_file);
+            return Err("downloaded mmproj file does not have a valid GGUF header.".to_string());
+        }
+        if llama_worker::llama_server_binary(data_dir, gpu_backend).is_none() {
+            let cb2 = on_progress.clone();
+            let id_for_rt = id.clone();
+            if let Err(err) =
+                llama_worker::ensure_llama_runtime(data_dir, gpu_backend, move |downloaded, total| {
+                    let step_pct = total
+                        .filter(|&t| t > 0)
+                        .map(|t| ((downloaded.saturating_mul(100)) / t).min(100) as usize)
+                        .unwrap_or(0);
+                    let agg_pct = ((200 + step_pct) / total_steps.max(3)).min(100) as u8;
+                    cb2(ModelDownloadProgress {
+                        model_id: id_for_rt.clone(),
+                        downloaded_bytes: downloaded,
+                        total_bytes: total,
+                        percent: Some(agg_pct),
+                    });
+                })
+                .await
+            {
+                let _ = fs::remove_file(&primary_path);
+                let _ = fs::remove_file(&mm_file);
+                return Err(err);
+            }
+        }
+        Some(mm_file.display().to_string())
+    } else {
+        None
+    };
+
+    let supports_timestamps = req
+        .supports_timestamps
+        .unwrap_or_else(|| default_supports_timestamps_for_role(req.role))
+        && engine == ModelEngine::Whisper;
+
+    let record = CustomModelRecord {
+        id,
+        name: display_name.to_lowercase(),
+        role: req.role,
+        engine,
+        supports_timestamps,
+        source: CustomModelSource::UrlDownload,
+        file_path: primary_path.display().to_string(),
+        mmproj_path,
+        download_url: Some(normalized_url),
+    };
+
+    records.push(record.clone());
+    save_custom_models(data_dir, &records)?;
+    Ok(record)
+}
+
 fn find_spec(model_id: &str) -> Option<&'static CatalogSpec> {
     CATALOG.iter().find(|spec| spec.id == model_id)
 }
 
 pub fn is_known_model_id(model_id: &str) -> bool {
     find_spec(model_id).is_some()
+}
+
+pub fn is_custom_model_id(model_id: &str) -> bool {
+    model_id
+        .strip_prefix(CUSTOM_MODEL_PREFIX)
+        .is_some_and(|slug| !slug.is_empty())
+}
+
+pub fn is_valid_model_id(model_id: &str) -> bool {
+    is_known_model_id(model_id) || is_custom_model_id(model_id)
 }
 
 pub fn estimated_vram_mb(model_id: &str) -> u32 {
@@ -310,7 +835,11 @@ pub fn lighter_battery_fallback(
 
     let candidates: &[&str] = match spec.inference.role {
         ModelRole::EnglishOnly => &["small-en-q5_1", "large-v3-turbo-q5_0"],
-        ModelRole::CodeSwitch => &["large-v3-turbo-q5_0", "bengaliai-whisper-medium"],
+        ModelRole::CodeSwitch => &[
+            "large-v3-turbo-q5_0",
+            "whisper-medium-bn-en-cs-q8_0",
+            "bengaliai-whisper-medium",
+        ],
         ModelRole::BanglaOnly => &["bengaliai-whisper-medium", "large-v3-turbo-q5_0"],
     };
 
@@ -354,6 +883,48 @@ pub fn resolve_dictation_model(
     model_id: &str,
     gpu_backend: GpuBackend,
 ) -> Result<ResolvedLocalModel, String> {
+    if let Some(custom) = load_custom_models(data_dir)
+        .into_iter()
+        .find(|r| r.id == model_id)
+    {
+        let primary = PathBuf::from(&custom.file_path);
+        if !primary.is_file() {
+            return Err(format!(
+                "custom model '{}' file was moved or deleted ({}). remove and re-import it in settings.",
+                custom.name,
+                primary.display()
+            ));
+        }
+        let mut aux_paths = Vec::new();
+        if let Some(ref mm) = custom.mmproj_path {
+            let mm_path = PathBuf::from(mm);
+            if !mm_path.is_file() {
+                return Err(format!(
+                    "custom model '{}' mmproj file is missing ({}).",
+                    custom.name,
+                    mm_path.display()
+                ));
+            }
+            aux_paths.push(mm_path);
+        }
+        let inference = inference_profile_for_custom(&custom);
+        if inference.requires_llama_runtime()
+            && llama_worker::llama_server_binary(data_dir, gpu_backend).is_none()
+        {
+            return Err(format!(
+                "custom speech-llm '{}' requires the llama-server runtime for the selected gpu backend.",
+                custom.name
+            ));
+        }
+        return Ok(ResolvedLocalModel {
+            id: custom.id,
+            name: custom.name,
+            path: primary,
+            aux_paths,
+            inference,
+        });
+    }
+
     let spec = find_spec(model_id).ok_or_else(|| {
         format!(
             "local model '{model_id}' is not in the catalog. select a model in settings → local offline models."
@@ -388,6 +959,20 @@ pub fn resolve_meeting_model(
     data_dir: &Path,
     model_id: &str,
 ) -> Result<ResolvedLocalModel, String> {
+    if let Some(custom) = load_custom_models(data_dir)
+        .into_iter()
+        .find(|r| r.id == model_id)
+    {
+        let inference = inference_profile_for_custom(&custom);
+        if !inference.supports_timestamps {
+            return Err(format!(
+                "{} does not support segment timestamps required for meeting sessions. switch to whisper large v3 turbo (q5_0) or whisper large v3 (q5_0) in settings.",
+                custom.name
+            ));
+        }
+        return resolve_dictation_model(data_dir, model_id, GpuBackend::Vulkan);
+    }
+
     let spec = find_spec(model_id).ok_or_else(|| {
         format!(
             "local model '{model_id}' is not in the catalog. select a model in settings → local offline models."
@@ -403,7 +988,7 @@ pub fn resolve_meeting_model(
 }
 
 pub fn list_models(data_dir: &Path, gpu_backend: GpuBackend) -> Vec<ModelCatalogEntry> {
-    CATALOG
+    let mut entries: Vec<ModelCatalogEntry> = CATALOG
         .iter()
         .map(|spec| {
             let (installed, file_size_bytes) = check_spec_installed(data_dir, spec, gpu_backend);
@@ -420,12 +1005,82 @@ pub fn list_models(data_dir: &Path, gpu_backend: GpuBackend) -> Vec<ModelCatalog
                 recommended: spec.recommended,
                 installed,
                 file_size_bytes,
+                is_custom: false,
+                custom_source: None,
             }
         })
-        .collect()
+        .collect();
+
+    for custom in load_custom_models(data_dir) {
+        let primary = Path::new(&custom.file_path);
+        let primary_meta = fs::metadata(primary).ok().filter(|m| m.is_file() && m.len() > 0);
+        let mm_ok = custom
+            .mmproj_path
+            .as_deref()
+            .map(|p| fs::metadata(p).is_ok_and(|m| m.is_file() && m.len() > 0))
+            .unwrap_or(true);
+        let inference = inference_profile_for_custom(&custom);
+        let runtime_ok = !inference.requires_llama_runtime()
+            || llama_worker::llama_server_binary(data_dir, gpu_backend).is_some();
+        let bytes = primary_meta.as_ref().map(|m| m.len());
+        let installed = primary_meta.is_some() && mm_ok && runtime_ok;
+        let filename = primary
+            .file_name()
+            .map(|n| n.to_string_lossy().to_string())
+            .unwrap_or_else(|| custom.file_path.clone());
+        let size_label = bytes.map(format_size_label).unwrap_or_else(|| "missing".to_string());
+        let description = match custom.source {
+            CustomModelSource::LocalPath => {
+                format!("custom local file ({})", primary.display()).to_lowercase()
+            }
+            CustomModelSource::UrlDownload => format!(
+                "custom downloaded model ({})",
+                custom.download_url.as_deref().unwrap_or(&filename)
+            )
+            .to_lowercase(),
+        };
+
+        entries.push(ModelCatalogEntry {
+            id: custom.id,
+            name: custom.name,
+            filename,
+            size_label,
+            description,
+            download_url: custom.download_url.unwrap_or_default(),
+            role: custom.role,
+            engine: custom.engine,
+            supports_timestamps: inference.supports_timestamps,
+            recommended: false,
+            installed,
+            file_size_bytes: bytes,
+            is_custom: true,
+            custom_source: Some(custom.source),
+        });
+    }
+
+    entries
 }
 
 pub fn delete_model(data_dir: &Path, model_id: &str) -> Result<(), String> {
+    let mut customs = load_custom_models(data_dir);
+    if let Some(pos) = customs.iter().position(|r| r.id == model_id) {
+        let removed = customs.remove(pos);
+        // LocalPath imports NEVER delete the user's original file on disk.
+        if removed.source == CustomModelSource::UrlDownload {
+            let custom_dir = custom_models_dir(data_dir);
+            for raw_path in std::iter::once(removed.file_path.as_str())
+                .chain(removed.mmproj_path.as_deref())
+            {
+                let p = Path::new(raw_path);
+                if p.starts_with(&custom_dir) && p.exists() {
+                    let _ = fs::remove_file(p);
+                }
+            }
+        }
+        save_custom_models(data_dir, &customs)?;
+        return Ok(());
+    }
+
     let spec =
         find_spec(model_id).ok_or_else(|| format!("Unknown model id '{model_id}'."))?;
     let dir = models_dir(data_dir);
@@ -439,32 +1094,93 @@ pub fn delete_model(data_dir: &Path, model_id: &str) -> Result<(), String> {
     Ok(())
 }
 
-async fn download_single_artifact<F>(
+async fn resolve_authenticated_github_asset_request(
+    client: &reqwest::Client,
+    url: &str,
+) -> (String, Option<String>, bool) {
+    let is_kotha_gh_download = parse_kotha_github_release_download(url);
+    let is_kotha_gh_api_asset =
+        url.starts_with("https://api.github.com/repos/enjin037/kotha-rust/releases/assets/");
+
+    if !is_kotha_gh_api_asset && is_kotha_gh_download.is_none() {
+        return (url.to_string(), None, false);
+    }
+
+    let Some(token) = updater::resolve_github_token() else {
+        return (url.to_string(), None, false);
+    };
+
+    if is_kotha_gh_api_asset {
+        return (url.to_string(), Some(token), true);
+    }
+
+    if let Some((tag, asset_name)) = is_kotha_gh_download {
+        let release_api = format!(
+            "https://api.github.com/repos/enjin037/kotha-rust/releases/tags/{tag}"
+        );
+        if let Ok(resp) = client
+            .get(&release_api)
+            .header("Accept", "application/vnd.github+json")
+            .header("Authorization", format!("Bearer {token}"))
+            .send()
+            .await
+        {
+            if resp.status().is_success() {
+                if let Ok(val) = resp.json::<serde_json::Value>().await {
+                    if let Some(assets) = val.get("assets").and_then(|v| v.as_array()) {
+                        for asset in assets {
+                            let name_matches = asset
+                                .get("name")
+                                .and_then(|v| v.as_str())
+                                .is_some_and(|n| n == asset_name);
+                            if name_matches {
+                                if let Some(api_url) = asset.get("url").and_then(|v| v.as_str()) {
+                                    return (api_url.to_string(), Some(token), true);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    (url.to_string(), None, false)
+}
+
+async fn download_url_to_file_validated<F>(
     client: &reqwest::Client,
     dir: &Path,
     model_id: &str,
-    artifact: &ArtifactSpec,
+    filename: &str,
+    url: &str,
     on_progress: &F,
 ) -> Result<PathBuf, String>
 where
     F: Fn(ModelDownloadProgress) + Send + Sync + 'static,
 {
-    let final_path = dir.join(artifact.filename);
-    if fs::metadata(&final_path).is_ok_and(|m| m.is_file() && m.len() > 0) {
-        return Ok(final_path);
+    let final_path = dir.join(filename);
+    let part_path = dir.join(format!("{filename}.part"));
+
+    let (resolved_url, gh_token, is_api_asset) =
+        resolve_authenticated_github_asset_request(client, url).await;
+
+    let mut req = client.get(&resolved_url);
+    if is_api_asset {
+        req = req.header("Accept", "application/octet-stream");
+    }
+    if let Some(ref tok) = gh_token {
+        req = req.header("Authorization", format!("Bearer {tok}"));
     }
 
-    let part_path = dir.join(format!("{}.part", artifact.filename));
-    let response = client
-        .get(artifact.url)
+    let response = req
         .send()
         .await
-        .map_err(|err| format!("Model download request failed ({}): {err}", artifact.filename))?;
+        .map_err(|err| format!("Model download request failed ({filename}): {err}"))?;
 
     if !response.status().is_success() {
         return Err(format!(
-            "Model download failed ({}) with HTTP {}",
-            artifact.filename,
+            "Model download failed ({filename}) with HTTP {}",
             response.status()
         ));
     }
@@ -476,11 +1192,35 @@ where
     let mut stream = response.bytes_stream();
     let mut downloaded: u64 = 0;
     let mut last_percent: Option<u8> = None;
+    let mut header_buf: Vec<u8> = Vec::with_capacity(16);
+    let mut header_validated = false;
 
     while let Some(chunk_res) = stream.next().await {
-        let chunk = chunk_res.map_err(|err| format!("Download stream error: {err}"))?;
-        file.write_all(&chunk)
-            .map_err(|err| format!("Failed writing model data: {err}"))?;
+        let chunk = chunk_res.map_err(|err| {
+            let _ = fs::remove_file(&part_path);
+            format!("Download stream error: {err}")
+        })?;
+
+        // Fail fast on the first chunk(s) so HTML 404 pages or CTranslate2 binaries
+        // abort in < 1 KB instead of downloading gigabytes first.
+        if !header_validated {
+            let need = 16usize.saturating_sub(header_buf.len());
+            header_buf.extend_from_slice(&chunk[..chunk.len().min(need)]);
+            if header_buf.len() >= 16 || (total_bytes.is_some_and(|t| t <= header_buf.len() as u64))
+            {
+                if let Err(err) = validate_model_header_bytes(&header_buf) {
+                    drop(file);
+                    let _ = fs::remove_file(&part_path);
+                    return Err(err);
+                }
+                header_validated = true;
+            }
+        }
+
+        file.write_all(&chunk).map_err(|err| {
+            let _ = fs::remove_file(&part_path);
+            format!("Failed writing model data: {err}")
+        })?;
         downloaded += chunk.len() as u64;
 
         let percent = total_bytes
@@ -498,14 +1238,24 @@ where
         }
     }
 
-    file.flush()
-        .map_err(|err| format!("Failed flushing model file: {err}"))?;
+    file.flush().map_err(|err| {
+        let _ = fs::remove_file(&part_path);
+        format!("Failed flushing model file: {err}")
+    })?;
     drop(file);
+
+    if !header_validated {
+        if let Err(err) = validate_model_header(&part_path) {
+            let _ = fs::remove_file(&part_path);
+            return Err(err);
+        }
+    }
 
     if final_path.exists() {
         let _ = fs::remove_file(&final_path);
     }
     fs::rename(&part_path, &final_path).map_err(|err| {
+        let _ = fs::remove_file(&part_path);
         format!(
             "Failed finalizing downloaded model {}: {err}",
             final_path.display()
@@ -513,6 +1263,32 @@ where
     })?;
 
     Ok(final_path)
+}
+
+async fn download_single_artifact<F>(
+    client: &reqwest::Client,
+    dir: &Path,
+    model_id: &str,
+    artifact: &ArtifactSpec,
+    on_progress: &F,
+) -> Result<PathBuf, String>
+where
+    F: Fn(ModelDownloadProgress) + Send + Sync + 'static,
+{
+    let final_path = dir.join(artifact.filename);
+    if fs::metadata(&final_path).is_ok_and(|m| m.is_file() && m.len() > 0) {
+        return Ok(final_path);
+    }
+
+    download_url_to_file_validated(
+        client,
+        dir,
+        model_id,
+        artifact.filename,
+        artifact.url,
+        on_progress,
+    )
+    .await
 }
 
 pub async fn download_model<F>(
@@ -565,7 +1341,7 @@ where
     }
 
     let client = reqwest::Client::builder()
-        .user_agent("kotha/0.4")
+        .user_agent("kotha/0.6")
         .build()
         .map_err(|err| format!("Failed to build download client: {err}"))?;
 
@@ -614,10 +1390,12 @@ mod tests {
     fn every_catalog_model_is_directly_downloadable_with_explicit_role() {
         let dir = unique_temp_dir("catalog");
         let entries = list_models(&dir, GpuBackend::Vulkan);
-        assert_eq!(entries.len(), 7);
-        assert!(entries
-            .iter()
-            .all(|m| m.download_url.starts_with("https://huggingface.co/")));
+        assert_eq!(entries.len(), 8);
+        assert!(entries.iter().all(|m| {
+            m.download_url.starts_with("https://huggingface.co/")
+                || m.download_url
+                    .starts_with("https://github.com/enjin037/kotha-rust/releases/download/")
+        }));
         for entry in &entries {
             assert!(
                 !entry.name.chars().any(|c| c.is_ascii_uppercase()),
@@ -638,6 +1416,7 @@ mod tests {
 
         let ids: Vec<&str> = entries.iter().map(|m| m.id.as_str()).collect();
         assert!(ids.contains(&"large-v3-turbo-q5_0"));
+        assert!(ids.contains(&"whisper-medium-bn-en-cs-q8_0"));
         assert!(ids.contains(&"gemma-4-e2b-audio"));
         assert!(!ids.contains(&"dual-pass-mixed-script"));
         assert!(ids.contains(&"large-v3-q5_0"));
@@ -844,5 +1623,139 @@ mod tests {
                 .as_deref(),
             Some("large-v3-turbo-q5_0")
         );
+    }
+
+    #[test]
+    fn validates_ggml_and_gguf_magic_headers_and_rejects_html_or_ctranslate2() {
+        let dir = unique_temp_dir("magic");
+        fs::create_dir_all(&dir).unwrap();
+
+        let ggml_le = dir.join("whisper_le.bin");
+        fs::write(&ggml_le, b"lmgg\x00\x01\x02\x03").unwrap();
+        assert_eq!(validate_model_header(&ggml_le).unwrap(), ModelEngine::Whisper);
+
+        let ggml_be = dir.join("whisper_be.bin");
+        fs::write(&ggml_be, b"ggml\x00\x01\x02\x03").unwrap();
+        assert_eq!(validate_model_header(&ggml_be).unwrap(), ModelEngine::Whisper);
+
+        let gguf = dir.join("gemma.gguf");
+        fs::write(&gguf, b"GGUF\x03\x00\x00\x00").unwrap();
+        assert_eq!(validate_model_header(&gguf).unwrap(), ModelEngine::Gemma4Audio);
+
+        let html = dir.join("404.bin");
+        fs::write(&html, b"<!DOCTYPE html><html>404</html>").unwrap();
+        let html_err = validate_model_header(&html).unwrap_err();
+        assert!(html_err.contains("html"));
+
+        let ctranslate2 = dir.join("ct2.bin");
+        fs::write(&ctranslate2, b"\x06\x00\x00\x00CT2_MODEL").unwrap();
+        let ct2_err = validate_model_header(&ctranslate2).unwrap_err();
+        assert!(ct2_err.contains("ggml"));
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn normalizes_huggingface_blob_urls_and_parses_kotha_github_release_urls() {
+        assert_eq!(
+            normalize_model_download_url(
+                "https://huggingface.co/ggerganov/whisper.cpp/blob/main/ggml-base.bin"
+            )
+            .unwrap(),
+            "https://huggingface.co/ggerganov/whisper.cpp/resolve/main/ggml-base.bin"
+        );
+        assert!(normalize_model_download_url("http://huggingface.co/x/y.bin").is_err());
+        assert!(normalize_model_download_url("https://example.com/a b.bin").is_err());
+
+        assert_eq!(
+            parse_kotha_github_release_download(
+                "https://github.com/enjin037/kotha-rust/releases/download/v0.6.0/ggml-whisper-medium-bn-en-cs-q8_0.bin"
+            ),
+            Some((
+                "v0.6.0".to_string(),
+                "ggml-whisper-medium-bn-en-cs-q8_0.bin".to_string()
+            ))
+        );
+        assert_eq!(
+            parse_kotha_github_release_download("https://huggingface.co/other/model.bin"),
+            None
+        );
+    }
+
+    #[test]
+    fn custom_local_import_stores_in_place_and_remove_never_deletes_user_file() {
+        let dir = unique_temp_dir("custom_local");
+        let external_dir = unique_temp_dir("external_user_model");
+        fs::create_dir_all(&dir).unwrap();
+        fs::create_dir_all(&external_dir).unwrap();
+
+        let user_file = external_dir.join("my-bangla-whisper.bin");
+        fs::write(&user_file, b"lmgg-valid-whisper-weights").unwrap();
+
+        let record = import_custom_local_model(
+            &dir,
+            CustomLocalImportRequest {
+                name: "My Bangla Whisper".to_string(),
+                file_path: user_file.display().to_string(),
+                mmproj_path: None,
+                role: ModelRole::BanglaOnly,
+                supports_timestamps: None,
+            },
+        )
+        .expect("import should succeed");
+
+        assert_eq!(record.id, "custom:my-bangla-whisper");
+        assert_eq!(record.source, CustomModelSource::LocalPath);
+        assert!(!record.supports_timestamps);
+
+        // Listed in catalog and resolvable for dictation, blocked for meetings (no timestamps)
+        let listed = list_models(&dir, GpuBackend::Vulkan);
+        let entry = listed.iter().find(|m| m.id == record.id).expect("custom model listed");
+        assert!(entry.is_custom);
+        assert_eq!(entry.custom_source, Some(CustomModelSource::LocalPath));
+        assert!(entry.installed);
+
+        let resolved = resolve_dictation_model(&dir, &record.id, GpuBackend::Vulkan).unwrap();
+        assert_eq!(resolved.path, user_file);
+        assert!(resolve_meeting_model(&dir, &record.id).is_err());
+
+        // Removing custom LocalPath model deletes ONLY registry entry — user's file stays intact!
+        delete_model(&dir, &record.id).expect("remove should succeed");
+        assert!(user_file.exists(), "user's original model file must never be deleted");
+        assert!(load_custom_models(&dir).is_empty());
+
+        let _ = fs::remove_dir_all(&dir);
+        let _ = fs::remove_dir_all(&external_dir);
+    }
+
+    #[test]
+    fn custom_url_download_delete_removes_both_registry_and_managed_file() {
+        let dir = unique_temp_dir("custom_url_delete");
+        let custom_dir = custom_models_dir(&dir);
+        fs::create_dir_all(&custom_dir).unwrap();
+
+        let managed_file = custom_dir.join("downloaded.bin");
+        fs::write(&managed_file, b"lmgg-managed").unwrap();
+
+        let record = CustomModelRecord {
+            id: "custom:downloaded".to_string(),
+            name: "downloaded".to_string(),
+            role: ModelRole::CodeSwitch,
+            engine: ModelEngine::Whisper,
+            supports_timestamps: true,
+            source: CustomModelSource::UrlDownload,
+            file_path: managed_file.display().to_string(),
+            mmproj_path: None,
+            download_url: Some("https://huggingface.co/example/downloaded.bin".to_string()),
+        };
+        save_custom_models(&dir, &[record.clone()]).unwrap();
+
+        assert!(resolve_meeting_model(&dir, &record.id).is_ok());
+
+        delete_model(&dir, &record.id).unwrap();
+        assert!(!managed_file.exists(), "managed custom file should be deleted");
+        assert!(load_custom_models(&dir).is_empty());
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }

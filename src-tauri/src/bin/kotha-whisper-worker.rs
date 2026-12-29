@@ -11,7 +11,9 @@ use std::fs;
 use std::io::{self, BufRead, Write};
 use std::time::Instant;
 use unicode_normalization::UnicodeNormalization;
-use whisper_rs::{FullParams, SamplingStrategy, WhisperContext, WhisperContextParameters};
+use whisper_rs::{
+    FullParams, SamplingStrategy, WhisperContext, WhisperContextParameters, WhisperState,
+};
 
 #[derive(Debug, Default, Deserialize)]
 struct TranscribeOptions {
@@ -177,19 +179,20 @@ fn normalize_transcript_text(text: &str, normalize_nfc: bool) -> String {
     }
 }
 
+/// Cap Whisper worker threads to physical cores (avoiding SMT hyperthread oversubscription).
+fn compute_whisper_threads(logical_cores: usize) -> i32 {
+    (logical_cores / 2).clamp(2, 6) as i32
+}
+
 fn transcribe_segments(
-    ctx: &WhisperContext,
+    state: &mut WhisperState,
     samples: &[f32],
     options: &TranscribeOptions,
     report_progress: bool,
 ) -> Result<Vec<SegmentOut>, String> {
-    let mut state = ctx
-        .create_state()
-        .map_err(|err| format!("Failed to create whisper state: {err}"))?;
-
     let mut params = FullParams::new(SamplingStrategy::Greedy { best_of: 1 });
     let threads = std::thread::available_parallelism()
-        .map(|n| n.get().clamp(2, 8) as i32)
+        .map(|n| compute_whisper_threads(n.get()))
         .unwrap_or(4);
     params.set_n_threads(threads);
     // Explicitly transcribe (never translate) so code-switched Bengali + English is preserved.
@@ -271,6 +274,15 @@ fn main() {
             std::process::exit(1);
         }
     };
+    let mut state = match ctx.create_state() {
+        Ok(s) => s,
+        Err(err) => {
+            emit(&WorkerEvent::Error {
+                error: format!("Failed to create whisper state: {err}"),
+            });
+            std::process::exit(1);
+        }
+    };
 
     emit(&WorkerEvent::Ready {
         device,
@@ -316,7 +328,7 @@ fn main() {
                     Err("Missing audioI16B64 / audioB64 payload.".to_string())
                 };
                 match decoded
-                    .and_then(|samples| transcribe_segments(&ctx, &samples, &options, false))
+                    .and_then(|samples| transcribe_segments(&mut state, &samples, &options, false))
                 {
                     Ok(segs) => {
                         let text = segs
@@ -338,7 +350,7 @@ fn main() {
             } => {
                 let t1 = Instant::now();
                 match load_f32_file(&audio_path)
-                    .and_then(|samples| transcribe_segments(&ctx, &samples, &options, true))
+                    .and_then(|samples| transcribe_segments(&mut state, &samples, &options, true))
                 {
                     Ok(segments) => emit(&WorkerEvent::Segments {
                         segments,
@@ -363,5 +375,15 @@ mod tests {
             normalize_transcript_text(decomposed, false),
             "\u{09AF}\u{09BC} \u{09A1}\u{09BC} \u{09A2}\u{09BC}"
         );
+    }
+
+    #[test]
+    fn caps_whisper_threads_to_physical_core_range() {
+        assert_eq!(compute_whisper_threads(2), 2);
+        assert_eq!(compute_whisper_threads(4), 2);
+        assert_eq!(compute_whisper_threads(8), 4);
+        assert_eq!(compute_whisper_threads(12), 6);
+        assert_eq!(compute_whisper_threads(16), 6);
+        assert_eq!(compute_whisper_threads(32), 6);
     }
 }
