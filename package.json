@@ -16,6 +16,9 @@
     "test:secrets": "node --test scripts/check-secrets.test.mjs",
     "check:glossary": "node scripts/check-glossary.mjs",
     "test:glossary": "node --test scripts/check-glossary.test.mjs",
+    "check:models": "node scripts/check-model-locality.mjs",
+    "test:models": "node --test scripts/check-model-locality.test.mjs",
+    "hooks:install": "node scripts/install-hooks.mjs",
     "test:ui": "node --test scripts/check-ui-helpers.test.mjs"
   },
   "dependencies": {

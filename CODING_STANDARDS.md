@@ -1,6 +1,6 @@
 # Coding Standards (Kotha)
 
-Mechanical checks (`tsc && vite build`, `cargo test`, `scripts/check-secrets.mjs`) run via npm/cargo and the git `pre-commit` hook. This guide covers judgement calls for code review:
+Mechanical checks (`tsc && vite build`, `cargo test`, `scripts/check-secrets.mjs`, `scripts/check-glossary.mjs`, `scripts/check-model-locality.mjs`) run via `npm run check` and the git `pre-commit` hook. This guide covers judgement calls for code review:
 
 - **Optimus VRAM isolation:** Never load `whisper-rs` / Vulkan contexts inside the long-lived `kotha` tray process. All local GPU inference must run inside the isolated `kotha-whisper-worker` child binary so idle unload releases 100% of VRAM.
 - **Non-mutating GPU fallback:** A transient Vulkan initialization failure in `kotha-whisper-worker` may fall back to CPU for that worker session, never permanently mutating the user's configured mode.
@@ -16,3 +16,5 @@ Mechanical checks (`tsc && vite build`, `cargo test`, `scripts/check-secrets.mjs
 - **Local LLM Worker & multi-file download hygiene:** Keep `llama-server` isolated with 6 GB VRAM mutual exclusion against `kotha-whisper-worker`, non-mutating CPU fallback (`--n-gpu-layers 0`), atomic staged extraction (commit the server binary last), and percent-throttled progress events.
 - **Updater host & direct-exec hygiene:** Restrict release downloads (including redirect targets) to trusted GitHub release hosts for `enjin037/kotha-rust`, sanitize installer filenames to `[A-Za-z0-9._-]`, and launch `.exe` / `msiexec /i` directly without `cmd /C`.
 - **Windows hook & shortcut rollback hygiene:** Low-level keyboard hooks (`WH_KEYBOARD_LL`) must ignore injected events (`LLKHF_INJECTED` + app extra info) and unhook/join cleanly on disable and tray exit; apply hook/hotkey mutations before persisting settings and roll back on registration failure.
+- **Worker state & cold-start serialization:** Keep `WhisperState` persistent inside `kotha-whisper-worker.rs` (re-allocating Vulkan KV buffers per utterance costs ~400–550 ms) and serialize cold worker spawns via `WhisperWorkerManager::spawn_lock` so background prewarm and Chunk 1 never spawn two concurrent Vulkan workers.
+- **Fail-fast binary header validation:** Validate `ggml`/`lmgg`/`GGUF` magic bytes on the first stream chunk(s) during URL downloads so HTML 404 or CTranslate2 links abort in `< 1 KB`.

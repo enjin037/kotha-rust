@@ -30,7 +30,7 @@ import type {
   ModelDownloadProgress,
   WorkerStatusInfo,
 } from "./types";
-import { formatHotkeyLabel, resolveActiveEngineBadge } from "./utils";
+import { DEFAULT_LOCAL_MODEL_ID, formatHotkeyLabel, resolveActiveEngineBadge } from "./utils";
 
 type StageId = "dictation" | "meetings" | "settings";
 
@@ -50,7 +50,7 @@ const DEFAULT_SETTINGS: AppSettings = {
   autoStopOnPause: false,
   autoPaste: true,
   restoreClipboard: true,
-  localModelId: "large-v3-turbo-q5_0",
+  localModelId: DEFAULT_LOCAL_MODEL_ID,
   gpuBackend: "vulkan",
   workerIdleUnloadSecs: 300,
   outputStyle: "mixedScript",
