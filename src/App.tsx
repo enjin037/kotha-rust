@@ -17,6 +17,8 @@ import {
 } from "./theme";
 import type {
   AppSettings,
+  CustomLocalImportRequest,
+  CustomUrlImportRequest,
   DiarizationDownloadPayload,
   DiarizationStatus,
   DictationCompletedPayload,
@@ -256,6 +258,34 @@ export default function App() {
     setModels(updated);
   }
 
+  async function handleImportCustomLocalModel(req: CustomLocalImportRequest): Promise<string> {
+    const [modelId, updated] = await invoke<[string, ModelCatalogEntry[]]>(
+      "import_custom_local_model",
+      { request: req },
+    );
+    setModels(updated);
+    return modelId;
+  }
+
+  async function handleDownloadCustomUrlModel(req: CustomUrlImportRequest): Promise<string> {
+    setDownloadProgress({
+      modelId: "custom-download",
+      downloadedBytes: 0,
+      totalBytes: null,
+      percent: 0,
+    });
+    try {
+      const [modelId, updated] = await invoke<[string, ModelCatalogEntry[]]>(
+        "download_custom_url_model",
+        { request: req },
+      );
+      setModels(updated);
+      return modelId;
+    } finally {
+      setDownloadProgress(null);
+    }
+  }
+
   async function handleUnloadWorker() {
     const updated = await invoke<WorkerStatusInfo>("unload_local_worker");
     setWorkerStatus(updated);
@@ -477,6 +507,8 @@ export default function App() {
                 onClearApiKey={handleClearApiKey}
                 onDownloadModel={handleDownloadModel}
                 onDeleteModel={handleDeleteModel}
+                onImportCustomLocalModel={handleImportCustomLocalModel}
+                onDownloadCustomUrlModel={handleDownloadCustomUrlModel}
                 onUnloadWorker={handleUnloadWorker}
                 onDownloadDiarization={handleDownloadDiarization}
               />

@@ -5,11 +5,14 @@ import { open } from "@tauri-apps/plugin-dialog";
 import pkg from "../../package.json";
 import type {
   AppSettings,
+  CustomLocalImportRequest,
+  CustomUrlImportRequest,
   DiarizationDownloadPayload,
   DiarizationStatus,
   GpuBackend,
   ModelCatalogEntry,
   ModelDownloadProgress,
+  ModelRole,
   OutputStyle,
   TranscriptionMode,
   UpdateCheckResult,
@@ -95,6 +98,8 @@ interface SettingsViewProps {
   onClearApiKey: () => Promise<void>;
   onDownloadModel: (modelId: string) => Promise<void>;
   onDeleteModel: (modelId: string) => Promise<void>;
+  onImportCustomLocalModel: (req: CustomLocalImportRequest) => Promise<string>;
+  onDownloadCustomUrlModel: (req: CustomUrlImportRequest) => Promise<string>;
   onUnloadWorker: () => Promise<void>;
   onDownloadDiarization: () => Promise<void>;
 }
@@ -116,6 +121,8 @@ export function SettingsView({
   onClearApiKey,
   onDownloadModel,
   onDeleteModel,
+  onImportCustomLocalModel,
+  onDownloadCustomUrlModel,
   onUnloadWorker,
   onDownloadDiarization,
 }: SettingsViewProps) {
@@ -126,6 +133,16 @@ export function SettingsView({
   const [updateDownloading, setUpdateDownloading] = useState<UpdateDownloadProgress | null>(null);
   const [inputDevices, setInputDevices] = useState<string[]>([]);
   const [customFontInput, setCustomFontInput] = useState<string>(settings.customBodyFont ?? "");
+  const [addingCustomModel, setAddingCustomModel] = useState<boolean>(false);
+  const [customModelMode, setCustomModelMode] = useState<"local" | "url">("local");
+  const [customName, setCustomName] = useState<string>("");
+  const [customRole, setCustomRole] = useState<ModelRole>("codeSwitch");
+  const [customTimestamps, setCustomTimestamps] = useState<boolean>(true);
+  const [customFilePath, setCustomFilePath] = useState<string>("");
+  const [customMmprojPath, setCustomMmprojPath] = useState<string>("");
+  const [customUrl, setCustomUrl] = useState<string>("");
+  const [customMmprojUrl, setCustomMmprojUrl] = useState<string>("");
+  const [customBusy, setCustomBusy] = useState<boolean>(false);
 
   useEffect(() => {
     setCustomFontInput(settings.customBodyFont ?? "");
@@ -243,14 +260,88 @@ export function SettingsView({
     }
   }
 
-  async function triggerDelete(modelId: string) {
+  async function triggerDelete(model: ModelCatalogEntry) {
     setError(null);
     setFeedback(null);
     try {
-      await onDeleteModel(modelId);
-      setFeedback(`removed local model '${modelId}'.`);
+      await onDeleteModel(model.id);
+      if (model.customSource === "localPath") {
+        setFeedback(`removed '${model.name}' from kotha (your local file was not deleted).`);
+      } else {
+        setFeedback(`removed local model '${model.name}'.`);
+      }
     } catch (err) {
       setError(String(err).toLowerCase());
+    }
+  }
+
+  function handleCustomRoleChange(nextRole: ModelRole) {
+    setCustomRole(nextRole);
+    setCustomTimestamps(nextRole !== "banglaOnly");
+  }
+
+  async function handlePickCustomModelFile(isMmproj: boolean) {
+    setError(null);
+    try {
+      const picked = await open({
+        multiple: false,
+        title: isMmproj ? "select mmproj.gguf audio projector" : "select .bin (ggml) or .gguf model",
+        filters: isMmproj
+          ? [{ name: "GGUF Projector", extensions: ["gguf"] }]
+          : [{ name: "Whisper GGML / GGUF", extensions: ["bin", "gguf"] }],
+      });
+      if (typeof picked === "string" && picked.trim()) {
+        if (isMmproj) {
+          setCustomMmprojPath(picked.trim());
+        } else {
+          setCustomFilePath(picked.trim());
+          if (!customName.trim()) {
+            const base = picked.trim().split(/[\\/]/).pop() ?? "";
+            setCustomName(base.replace(/\.(bin|gguf)$/i, ""));
+          }
+        }
+      }
+    } catch (err) {
+      setError(String(err).toLowerCase());
+    }
+  }
+
+  async function handleSubmitCustomModel(event: React.FormEvent) {
+    event.preventDefault();
+    setError(null);
+    setFeedback(null);
+    setCustomBusy(true);
+    try {
+      let modelId: string;
+      if (customModelMode === "local") {
+        modelId = await onImportCustomLocalModel({
+          name: customName.trim(),
+          filePath: customFilePath.trim(),
+          mmprojPath: customMmprojPath.trim() ? customMmprojPath.trim() : null,
+          role: customRole,
+          supportsTimestamps: customTimestamps,
+        });
+      } else {
+        modelId = await onDownloadCustomUrlModel({
+          name: customName.trim(),
+          url: customUrl.trim(),
+          mmprojUrl: customMmprojUrl.trim() ? customMmprojUrl.trim() : null,
+          role: customRole,
+          supportsTimestamps: customTimestamps,
+        });
+      }
+      await onSaveSettings({ ...settings, localModelId: modelId });
+      setFeedback(`custom model '${customName.trim().toLowerCase()}' added and selected.`);
+      setAddingCustomModel(false);
+      setCustomName("");
+      setCustomFilePath("");
+      setCustomMmprojPath("");
+      setCustomUrl("");
+      setCustomMmprojUrl("");
+    } catch (err) {
+      setError(String(err).toLowerCase());
+    } finally {
+      setCustomBusy(false);
     }
   }
 
@@ -764,8 +855,187 @@ export function SettingsView({
                   unload gpu
                 </button>
               )}
+              <button
+                type="button"
+                className={`tactile-chip chip-sm ${addingCustomModel ? "is-active" : ""}`}
+                onClick={() => setAddingCustomModel((v) => !v)}
+                disabled={Boolean(downloadProgress) || customBusy}
+              >
+                {addingCustomModel ? "close" : "+ add custom model"}
+              </button>
             </div>
           </div>
+
+          {addingCustomModel && (
+            <form className="inline-disclosure-col wash-card" onSubmit={handleSubmitCustomModel}>
+              <div className="editorial-subrow">
+                <div className="editorial-row-actions" role="radiogroup" aria-label="custom model source">
+                  <button
+                    type="button"
+                    role="radio"
+                    aria-checked={customModelMode === "local"}
+                    className={`tactile-chip chip-sm ${customModelMode === "local" ? "is-active" : ""}`}
+                    onClick={() => setCustomModelMode("local")}
+                    disabled={customBusy}
+                  >
+                    import local file
+                  </button>
+                  <button
+                    type="button"
+                    role="radio"
+                    aria-checked={customModelMode === "url"}
+                    className={`tactile-chip chip-sm ${customModelMode === "url" ? "is-active" : ""}`}
+                    onClick={() => setCustomModelMode("url")}
+                    disabled={customBusy}
+                  >
+                    download from url
+                  </button>
+                </div>
+                <span className="mono-caption">
+                  {customModelMode === "local"
+                    ? "in-place path · zero disk copy"
+                    : "auto-converts hf /blob/ → /resolve/"}
+                </span>
+              </div>
+
+              <input
+                type="text"
+                className="editorial-input"
+                value={customName}
+                onChange={(e) => setCustomName(e.target.value)}
+                placeholder="display name (e.g. whisper medium bn-en-cs)…"
+                required
+                disabled={customBusy}
+              />
+
+              {customModelMode === "local" ? (
+                <>
+                  <div className="inline-disclosure">
+                    <input
+                      type="text"
+                      className="editorial-input"
+                      value={customFilePath}
+                      onChange={(e) => setCustomFilePath(e.target.value)}
+                      placeholder="path to .bin (whisper ggml) or .gguf model…"
+                      required
+                      disabled={customBusy}
+                    />
+                    <button
+                      type="button"
+                      className="tactile-chip chip-sm"
+                      onClick={() => handlePickCustomModelFile(false)}
+                      disabled={customBusy}
+                    >
+                      browse
+                    </button>
+                  </div>
+                  {customFilePath.toLowerCase().endsWith(".gguf") && (
+                    <div className="inline-disclosure">
+                      <input
+                        type="text"
+                        className="editorial-input"
+                        value={customMmprojPath}
+                        onChange={(e) => setCustomMmprojPath(e.target.value)}
+                        placeholder="path to mmproj.gguf audio projector…"
+                        disabled={customBusy}
+                      />
+                      <button
+                        type="button"
+                        className="tactile-chip chip-sm"
+                        onClick={() => handlePickCustomModelFile(true)}
+                        disabled={customBusy}
+                      >
+                        browse mmproj
+                      </button>
+                    </div>
+                  )}
+                </>
+              ) : (
+                <>
+                  <input
+                    type="url"
+                    className="editorial-input"
+                    value={customUrl}
+                    onChange={(e) => setCustomUrl(e.target.value)}
+                    placeholder="https://huggingface.co/.../model.bin or .gguf"
+                    required
+                    disabled={customBusy}
+                  />
+                  {customUrl.toLowerCase().includes(".gguf") && (
+                    <input
+                      type="url"
+                      className="editorial-input"
+                      value={customMmprojUrl}
+                      onChange={(e) => setCustomMmprojUrl(e.target.value)}
+                      placeholder="https://huggingface.co/.../mmproj.gguf (required for gguf)"
+                      disabled={customBusy}
+                    />
+                  )}
+                </>
+              )}
+
+              <div className="editorial-subrow">
+                <div className="editorial-row-actions" role="radiogroup" aria-label="custom model role">
+                  {(
+                    [
+                      { id: "codeSwitch", label: "bangla + english" },
+                      { id: "banglaOnly", label: "bangla only" },
+                      { id: "englishOnly", label: "english only" },
+                    ] as Array<{ id: ModelRole; label: string }>
+                  ).map((roleOpt) => (
+                    <button
+                      key={roleOpt.id}
+                      type="button"
+                      role="radio"
+                      aria-checked={customRole === roleOpt.id}
+                      className={`tactile-chip chip-sm ${customRole === roleOpt.id ? "is-active" : ""}`}
+                      onClick={() => handleCustomRoleChange(roleOpt.id)}
+                      disabled={customBusy}
+                    >
+                      {roleOpt.label}
+                    </button>
+                  ))}
+                  <span className="chip-divider" aria-hidden="true" />
+                  <button
+                    type="button"
+                    className={`tactile-chip chip-sm ${customTimestamps ? "is-active" : ""}`}
+                    onClick={() => setCustomTimestamps((v) => !v)}
+                    disabled={customBusy}
+                    title="enable if this model supports segment timestamps for meeting sessions"
+                  >
+                    timestamps · {customTimestamps ? "on" : "off"}
+                  </button>
+                </div>
+
+                <button
+                  type="submit"
+                  className="cta-pill cta-pill-primary cta-pill-sm"
+                  disabled={customBusy}
+                >
+                  {customBusy
+                    ? customModelMode === "url"
+                      ? "downloading…"
+                      : "validating…"
+                    : customModelMode === "url"
+                      ? "download & validate"
+                      : "import model"}
+                </button>
+              </div>
+
+              {customBusy && downloadProgress && (
+                <div className="hairline-progress">
+                  <div
+                    className="hairline-progress-fill"
+                    style={
+                      downloadProgress.percent !== null
+                        ? { transform: `scaleX(${downloadProgress.percent / 100})` }
+                        : undefined
+                    }
+                  />
+                </div>
+              )}
+            </form>
+          )}
 
           <div className="model-grid">
             {models.map((m) => {
@@ -818,15 +1088,34 @@ export function SettingsView({
                       {!m.supportsTimestamps && (
                         <span className="accent-tag tag-muted">dictation only</span>
                       )}
+                      {m.isCustom && (
+                        <span className="accent-tag tag-muted">
+                          {m.customSource === "localPath" ? "custom · local" : "custom · url"}
+                        </span>
+                      )}
                       {m.recommended && <span className="accent-tag tag-lilac">recommended</span>}
                       {m.installed && <span className="accent-tag tag-sun">installed</span>}
                     </div>
 
-                    {m.installed ? (
+                    {m.isCustom ? (
                       <button
                         type="button"
                         className="tactile-chip chip-sm"
-                        onClick={() => triggerDelete(m.id)}
+                        onClick={() => triggerDelete(m)}
+                        disabled={Boolean(downloadProgress)}
+                        title={
+                          m.customSource === "localPath"
+                            ? "removes from kotha without deleting your file on disk"
+                            : "removes from kotha and deletes the downloaded file"
+                        }
+                      >
+                        {m.customSource === "localPath" ? "remove" : "delete"}
+                      </button>
+                    ) : m.installed ? (
+                      <button
+                        type="button"
+                        className="tactile-chip chip-sm"
+                        onClick={() => triggerDelete(m)}
                         disabled={Boolean(downloadProgress)}
                       >
                         delete

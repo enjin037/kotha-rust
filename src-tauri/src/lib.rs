@@ -25,7 +25,7 @@ use dictation::{DictationController, TRAY_ID};
 use llama_worker::LlamaWorkerManager;
 use meeting_moments::MeetingMomentsResult;
 use meetings::{MeetingAudioProbe, MeetingJobRequest, MeetingJobResult};
-use models::ModelCatalogEntry;
+use models::{CustomLocalImportRequest, CustomUrlImportRequest, ModelCatalogEntry};
 use phonetic_hook::PhoneticKeyboardManager;
 use serde::Serialize;
 use settings::{
@@ -377,6 +377,40 @@ fn delete_model(app: AppHandle, model_id: String) -> Result<Vec<ModelCatalogEntr
         .map_err(|err| format!("Failed to resolve app data dir: {err}"))?;
     models::delete_model(&data_dir, &model_id)?;
     Ok(models::list_models(&data_dir, current_gpu_backend(&app)))
+}
+
+#[tauri::command]
+fn import_custom_local_model(
+    app: AppHandle,
+    request: CustomLocalImportRequest,
+) -> Result<(String, Vec<ModelCatalogEntry>), String> {
+    let data_dir = app
+        .path()
+        .app_data_dir()
+        .map_err(|err| format!("Failed to resolve app data dir: {err}"))?;
+    let record = models::import_custom_local_model(&data_dir, request)?;
+    Ok((
+        record.id,
+        models::list_models(&data_dir, current_gpu_backend(&app)),
+    ))
+}
+
+#[tauri::command]
+async fn download_custom_url_model(
+    app: AppHandle,
+    request: CustomUrlImportRequest,
+) -> Result<(String, Vec<ModelCatalogEntry>), String> {
+    let data_dir = app
+        .path()
+        .app_data_dir()
+        .map_err(|err| format!("Failed to resolve app data dir: {err}"))?;
+    let backend = current_gpu_backend(&app);
+    let app_for_progress = app.clone();
+    let record = models::download_custom_url_model(&data_dir, request, backend, move |progress| {
+        let _ = app_for_progress.emit(EVENT_MODEL_DOWNLOAD_PROGRESS, progress);
+    })
+    .await?;
+    Ok((record.id, models::list_models(&data_dir, backend)))
 }
 
 fn combined_worker_status(
@@ -1138,6 +1172,8 @@ pub fn run() {
             list_models,
             download_model,
             delete_model,
+            import_custom_local_model,
+            download_custom_url_model,
             get_worker_status,
             unload_local_worker,
             get_diarization_status,

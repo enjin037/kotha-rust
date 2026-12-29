@@ -62,6 +62,7 @@ export interface DictationErrorPayload {
 
 export type ModelRole = "codeSwitch" | "banglaOnly" | "englishOnly";
 export type ModelEngine = "whisper" | "gemma4Audio";
+export type CustomModelSource = "localPath" | "urlDownload";
 
 export interface ModelCatalogEntry {
   id: string;
@@ -76,6 +77,24 @@ export interface ModelCatalogEntry {
   recommended: boolean;
   installed: boolean;
   fileSizeBytes: number | null;
+  isCustom?: boolean;
+  customSource?: CustomModelSource | null;
+}
+
+export interface CustomLocalImportRequest {
+  name: string;
+  filePath: string;
+  mmprojPath?: string | null;
+  role: ModelRole;
+  supportsTimestamps?: boolean | null;
+}
+
+export interface CustomUrlImportRequest {
+  name: string;
+  url: string;
+  mmprojUrl?: string | null;
+  role: ModelRole;
+  supportsTimestamps?: boolean | null;
 }
 
 export interface ModelDownloadProgress {
