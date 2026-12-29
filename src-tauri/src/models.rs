@@ -8,6 +8,7 @@ use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 
 pub const DEFAULT_LOCAL_MODEL_ID: &str = "large-v3-turbo-q5_0";
+pub const CUSTOM_MODEL_PREFIX: &str = "custom:";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -386,17 +387,11 @@ fn save_custom_models(data_dir: &Path, records: &[CustomModelRecord]) -> Result<
         .map_err(|err| format!("failed to write custom models registry {}: {err}", path.display()))
 }
 
-/// Inspect the first 4 bytes of a model binary to verify it is a genuine Whisper GGML
-/// (`ggml` / `lmgg`) or Speech-LLM GGUF (`GGUF`) file — rejecting HTML 404 pages,
-/// CTranslate2 `model.bin` checkpoints, or corrupted downloads with an actionable error.
-pub fn validate_model_header(path: &Path) -> Result<ModelEngine, String> {
-    let mut file = File::open(path)
-        .map_err(|err| format!("could not open model file {}: {err}", path.display()))?;
-    let mut header = [0u8; 16];
-    let read = file
-        .read(&mut header)
-        .map_err(|err| format!("could not read model header {}: {err}", path.display()))?;
-    if read < 4 {
+/// Validate raw header bytes (at least 4 bytes, up to 16) for Whisper GGML (`ggml`/`lmgg`)
+/// or Speech-LLM GGUF (`GGUF`) magic headers — used both on local import and on the first
+/// stream chunk of URL downloads so bad links abort in < 1 KB.
+pub fn validate_model_header_bytes(header: &[u8]) -> Result<ModelEngine, String> {
+    if header.len() < 4 {
         return Err("model file is too small or empty to be a valid ggml/gguf model.".to_string());
     }
 
@@ -408,7 +403,7 @@ pub fn validate_model_header(path: &Path) -> Result<ModelEngine, String> {
         return Ok(ModelEngine::Gemma4Audio);
     }
 
-    let prefix_ascii = String::from_utf8_lossy(&header[..read]).to_ascii_lowercase();
+    let prefix_ascii = String::from_utf8_lossy(header).to_ascii_lowercase();
     if prefix_ascii.starts_with("<!do")
         || prefix_ascii.starts_with("<htm")
         || prefix_ascii.starts_with("<?xm")
@@ -429,6 +424,17 @@ pub fn validate_model_header(path: &Path) -> Result<ModelEngine, String> {
         "unrecognized model header (expected whisper ggml 'ggml'/'lmgg' or 'GGUF' magic bytes; ctranslate2 model.bin files are not supported)."
             .to_string(),
     )
+}
+
+/// Inspect the first 16 bytes of a model binary on disk.
+pub fn validate_model_header(path: &Path) -> Result<ModelEngine, String> {
+    let mut file = File::open(path)
+        .map_err(|err| format!("could not open model file {}: {err}", path.display()))?;
+    let mut header = [0u8; 16];
+    let read = file
+        .read(&mut header)
+        .map_err(|err| format!("could not read model header {}: {err}", path.display()))?;
+    validate_model_header_bytes(&header[..read])
 }
 
 /// Validate and normalize a user-supplied HTTPS model download URL, converting
@@ -601,6 +607,36 @@ pub fn import_custom_local_model(
     Ok(record)
 }
 
+pub async fn ensure_runtime_for_custom_model<F>(
+    data_dir: &Path,
+    record: &CustomModelRecord,
+    gpu_backend: GpuBackend,
+    on_progress: F,
+) -> Result<(), String>
+where
+    F: Fn(ModelDownloadProgress) + Send + Sync + 'static,
+{
+    if record.engine != ModelEngine::Gemma4Audio
+        || llama_worker::llama_server_binary(data_dir, gpu_backend).is_some()
+    {
+        return Ok(());
+    }
+    let model_id = record.id.clone();
+    llama_worker::ensure_llama_runtime(data_dir, gpu_backend, move |downloaded, total| {
+        let percent = total
+            .filter(|&t| t > 0)
+            .map(|t| ((downloaded.saturating_mul(100)) / t).min(100) as u8);
+        on_progress(ModelDownloadProgress {
+            model_id: model_id.clone(),
+            downloaded_bytes: downloaded,
+            total_bytes: total,
+            percent,
+        });
+    })
+    .await?;
+    Ok(())
+}
+
 pub async fn download_custom_url_model<F>(
     data_dir: &Path,
     req: CustomUrlImportRequest,
@@ -630,7 +666,7 @@ where
 
     let mut records = load_custom_models(data_dir);
     let id = slugify_custom_id(display_name, &records);
-    let slug_prefix = id.strip_prefix("custom:").unwrap_or("model");
+    let slug_prefix = id.strip_prefix(CUSTOM_MODEL_PREFIX).unwrap_or("model");
 
     let primary_name = format!(
         "{slug_prefix}-{}",
@@ -641,13 +677,26 @@ where
         .build()
         .map_err(|err| format!("failed to build download client: {err}"))?;
 
+    let expects_gguf = normalized_url.to_ascii_lowercase().contains(".gguf");
+    let needs_runtime =
+        expects_gguf && llama_worker::llama_server_binary(data_dir, gpu_backend).is_none();
+    let total_steps =
+        1 + usize::from(normalized_mmproj_url.is_some()) + usize::from(needs_runtime);
+    let on_progress = std::sync::Arc::new(on_progress);
+
+    let cb0 = on_progress.clone();
     let primary_path = download_url_to_file_validated(
         &client,
         &custom_dir,
         &id,
         &primary_name,
         &normalized_url,
-        &on_progress,
+        &move |mut p| {
+            if let Some(step_pct) = p.percent {
+                p.percent = Some(((step_pct as usize) / total_steps).min(100) as u8);
+            }
+            cb0(p);
+        },
     )
     .await?;
 
@@ -670,13 +719,20 @@ where
             "{slug_prefix}-{}",
             safe_filename_from_url(mm_url, "mmproj.gguf")
         );
+        let cb1 = on_progress.clone();
         let mm_file = match download_url_to_file_validated(
             &client,
             &custom_dir,
             &id,
             &mm_name,
             mm_url,
-            &on_progress,
+            &move |mut p| {
+                if let Some(step_pct) = p.percent {
+                    p.percent =
+                        Some(((100 + step_pct as usize) / total_steps).min(100) as u8);
+                }
+                cb1(p);
+            },
         )
         .await
         {
@@ -692,7 +748,28 @@ where
             return Err("downloaded mmproj file does not have a valid GGUF header.".to_string());
         }
         if llama_worker::llama_server_binary(data_dir, gpu_backend).is_none() {
-            let _ = llama_worker::ensure_llama_runtime(data_dir, gpu_backend, |_, _| {}).await;
+            let cb2 = on_progress.clone();
+            let id_for_rt = id.clone();
+            if let Err(err) =
+                llama_worker::ensure_llama_runtime(data_dir, gpu_backend, move |downloaded, total| {
+                    let step_pct = total
+                        .filter(|&t| t > 0)
+                        .map(|t| ((downloaded.saturating_mul(100)) / t).min(100) as usize)
+                        .unwrap_or(0);
+                    let agg_pct = ((200 + step_pct) / total_steps.max(3)).min(100) as u8;
+                    cb2(ModelDownloadProgress {
+                        model_id: id_for_rt.clone(),
+                        downloaded_bytes: downloaded,
+                        total_bytes: total,
+                        percent: Some(agg_pct),
+                    });
+                })
+                .await
+            {
+                let _ = fs::remove_file(&primary_path);
+                let _ = fs::remove_file(&mm_file);
+                return Err(err);
+            }
         }
         Some(mm_file.display().to_string())
     } else {
@@ -727,6 +804,16 @@ fn find_spec(model_id: &str) -> Option<&'static CatalogSpec> {
 
 pub fn is_known_model_id(model_id: &str) -> bool {
     find_spec(model_id).is_some()
+}
+
+pub fn is_custom_model_id(model_id: &str) -> bool {
+    model_id
+        .strip_prefix(CUSTOM_MODEL_PREFIX)
+        .is_some_and(|slug| !slug.is_empty())
+}
+
+pub fn is_valid_model_id(model_id: &str) -> bool {
+    is_known_model_id(model_id) || is_custom_model_id(model_id)
 }
 
 pub fn estimated_vram_mb(model_id: &str) -> u32 {
@@ -1105,12 +1192,31 @@ where
     let mut stream = response.bytes_stream();
     let mut downloaded: u64 = 0;
     let mut last_percent: Option<u8> = None;
+    let mut header_buf: Vec<u8> = Vec::with_capacity(16);
+    let mut header_validated = false;
 
     while let Some(chunk_res) = stream.next().await {
         let chunk = chunk_res.map_err(|err| {
             let _ = fs::remove_file(&part_path);
             format!("Download stream error: {err}")
         })?;
+
+        // Fail fast on the first chunk(s) so HTML 404 pages or CTranslate2 binaries
+        // abort in < 1 KB instead of downloading gigabytes first.
+        if !header_validated {
+            let need = 16usize.saturating_sub(header_buf.len());
+            header_buf.extend_from_slice(&chunk[..chunk.len().min(need)]);
+            if header_buf.len() >= 16 || (total_bytes.is_some_and(|t| t <= header_buf.len() as u64))
+            {
+                if let Err(err) = validate_model_header_bytes(&header_buf) {
+                    drop(file);
+                    let _ = fs::remove_file(&part_path);
+                    return Err(err);
+                }
+                header_validated = true;
+            }
+        }
+
         file.write_all(&chunk).map_err(|err| {
             let _ = fs::remove_file(&part_path);
             format!("Failed writing model data: {err}")
@@ -1138,9 +1244,11 @@ where
     })?;
     drop(file);
 
-    if let Err(err) = validate_model_header(&part_path) {
-        let _ = fs::remove_file(&part_path);
-        return Err(err);
+    if !header_validated {
+        if let Err(err) = validate_model_header(&part_path) {
+            let _ = fs::remove_file(&part_path);
+            return Err(err);
+        }
     }
 
     if final_path.exists() {
@@ -1233,7 +1341,7 @@ where
     }
 
     let client = reqwest::Client::builder()
-        .user_agent("kotha/0.4")
+        .user_agent("kotha/0.6")
         .build()
         .map_err(|err| format!("Failed to build download client: {err}"))?;
 

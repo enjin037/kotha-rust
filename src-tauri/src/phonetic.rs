@@ -34,6 +34,7 @@ pub enum KeyEvent {
 pub enum KeyAction {
     SendBackspaces(usize),
     SendUnicode(String),
+    SendEnter,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -62,6 +63,9 @@ struct LastCommit {
 pub struct PhoneticSession {
     buffer: String,
     last_commit: Option<LastCommit>,
+    /// Tracks an immediately preceding `<word>.` commit so typing `foo.com ` retroactively
+    /// restores the full ASCII domain (`foo.com`) without delaying normal sentence `।` conversion.
+    pending_dot_prefix: Option<LastCommit>,
     options: PhoneticOptions,
 }
 
@@ -80,21 +84,26 @@ impl PhoneticSession {
                 self.last_commit = None;
                 if self.buffer.len() >= MAX_WORD_BUFFER_LEN {
                     self.buffer.clear();
+                    self.pending_dot_prefix = None;
                 }
                 self.buffer.push(ch);
                 Vec::new()
             }
             KeyEvent::Backspace => {
                 self.last_commit = None;
-                self.buffer.pop();
+                if self.buffer.pop().is_none() {
+                    self.pending_dot_prefix = None;
+                }
                 Vec::new()
             }
             KeyEvent::Reset => {
                 self.buffer.clear();
                 self.last_commit = None;
+                self.pending_dot_prefix = None;
                 Vec::new()
             }
             KeyEvent::RevertLast => {
+                self.pending_dot_prefix = None;
                 if !self.buffer.is_empty() {
                     self.buffer.pop();
                     return Vec::new();
@@ -103,21 +112,30 @@ impl PhoneticSession {
                     return Vec::new();
                 };
                 // Delete emitted Bangla + the 1-char boundary (space / punctuation / dari / newline)
-                // and re-emit exact raw Latin + original raw boundary char.
+                // and re-emit exact raw Latin + original raw boundary key.
                 let total_delete = commit.emitted_text.chars().count() + 1;
-                let mut restored = commit.raw_latin;
-                if commit.boundary != BoundaryKey::Enter {
+                if commit.boundary == BoundaryKey::Enter {
+                    let mut actions = vec![KeyAction::SendBackspaces(total_delete)];
+                    if !commit.raw_latin.is_empty() {
+                        actions.push(KeyAction::SendUnicode(commit.raw_latin));
+                    }
+                    actions.push(KeyAction::SendEnter);
+                    actions
+                } else {
+                    let mut restored = commit.raw_latin;
                     restored.push(commit.boundary.raw_char());
+                    vec![
+                        KeyAction::SendBackspaces(total_delete),
+                        KeyAction::SendUnicode(restored),
+                    ]
                 }
-                vec![
-                    KeyAction::SendBackspaces(total_delete),
-                    KeyAction::SendUnicode(restored),
-                ]
             }
             KeyEvent::Boundary(boundary) => {
-                // Keep ASCII `.` inside the buffer for decimals (e.g. `3.14`) and URL/email/domain prefixes
+                // Keep ASCII `.` inside the buffer for decimals (`3.14`) and URL/email/domain prefixes
                 // (`www.`, `https://...`, `user@host.`) so hardware `.` passes through untouched.
-                if boundary == BoundaryKey::Punctuation('.') && should_keep_ascii_dot_in_buffer(&self.buffer) {
+                if boundary == BoundaryKey::Punctuation('.')
+                    && should_keep_ascii_dot_in_buffer(&self.buffer)
+                {
                     self.last_commit = None;
                     if self.buffer.len() < MAX_WORD_BUFFER_LEN {
                         self.buffer.push('.');
@@ -125,7 +143,42 @@ impl PhoneticSession {
                     return Vec::new();
                 }
 
+                // Keep `-` inside the buffer while typing a URL/domain (`https://github.com/enjin037/kotha-rust`).
+                if boundary == BoundaryKey::Punctuation('-')
+                    && should_keep_ascii_hyphen_in_buffer(&self.buffer)
+                {
+                    self.last_commit = None;
+                    if self.buffer.len() < MAX_WORD_BUFFER_LEN {
+                        self.buffer.push('-');
+                    }
+                    return Vec::new();
+                }
+
                 let word = std::mem::take(&mut self.buffer);
+                let prev_dot = self.pending_dot_prefix.take();
+
+                // Retroactively restore `foo.com` / `alice.smith@example.com` when `<prefix>.`
+                // was immediately followed by a TLD or email suffix without an intervening space.
+                if let Some(prefix_commit) = prev_dot {
+                    if !word.is_empty() {
+                        let combined = format!("{}.{}", prefix_commit.raw_latin, word);
+                        if should_passthrough_token(&combined) {
+                            let emitted_prefix_len = if prefix_commit.emitted_text.is_empty() {
+                                prefix_commit.raw_latin.chars().count()
+                            } else {
+                                prefix_commit.emitted_text.chars().count()
+                            };
+                            // Delete: converted prefix + `।` (1 char) + current typed ASCII suffix
+                            let backspaces = emitted_prefix_len + 1 + word.chars().count();
+                            self.last_commit = None;
+                            return vec![
+                                KeyAction::SendBackspaces(backspaces),
+                                KeyAction::SendUnicode(combined),
+                            ];
+                        }
+                    }
+                }
+
                 let mut actions = Vec::new();
                 let mut converted_word: Option<String> = None;
 
@@ -141,6 +194,17 @@ impl PhoneticSession {
                 let emit_dari = boundary == BoundaryKey::Punctuation('.');
                 if emit_dari {
                     actions.push(KeyAction::SendUnicode("।".to_string()));
+                    if !word.is_empty()
+                        && word
+                            .bytes()
+                            .all(|b| b.is_ascii_alphanumeric() || b == b'-')
+                    {
+                        self.pending_dot_prefix = Some(LastCommit {
+                            raw_latin: word.clone(),
+                            emitted_text: converted_word.clone().unwrap_or_default(),
+                            boundary,
+                        });
+                    }
                 }
 
                 if let Some(emitted_text) = converted_word {
@@ -163,6 +227,15 @@ impl PhoneticSession {
             }
         }
     }
+}
+
+fn should_keep_ascii_hyphen_in_buffer(buffer: &str) -> bool {
+    let lower = buffer.to_ascii_lowercase();
+    lower.contains("://")
+        || lower.starts_with("www.")
+        || buffer.contains('@')
+        || buffer.contains('.')
+        || (buffer.starts_with('`') && !buffer.starts_with("``"))
 }
 
 fn should_keep_ascii_dot_in_buffer(buffer: &str) -> bool {
@@ -1269,6 +1342,56 @@ mod tests {
         );
         // Second revert is a safe no-op
         assert!(session.on_key(KeyEvent::RevertLast).is_empty());
+
+        // Reverting an Enter-committed word restores raw Latin + Enter boundary
+        for ch in "ami".chars() {
+            session.on_key(KeyEvent::Char(ch));
+        }
+        let enter_commit = session.on_key(KeyEvent::Boundary(BoundaryKey::Enter));
+        assert_eq!(
+            enter_commit,
+            vec![
+                KeyAction::SendBackspaces(3),
+                KeyAction::SendUnicode("আমি".to_string()),
+            ]
+        );
+        assert_eq!(
+            session.on_key(KeyEvent::RevertLast),
+            vec![
+                KeyAction::SendBackspaces("আমি".chars().count() + 1),
+                KeyAction::SendUnicode("ami".to_string()),
+                KeyAction::SendEnter,
+            ]
+        );
+
+        // Live keystroke-by-keystroke `foo.com ` retroactively restores ASCII `foo.com`
+        for ch in "foo".chars() {
+            session.on_key(KeyEvent::Char(ch));
+        }
+        let dot_actions = session.on_key(KeyEvent::Boundary(BoundaryKey::Punctuation('.')));
+        assert!(!dot_actions.is_empty());
+        for ch in "com".chars() {
+            session.on_key(KeyEvent::Char(ch));
+        }
+        let domain_restore = session.on_key(KeyEvent::Boundary(BoundaryKey::Space));
+        assert_eq!(
+            domain_restore.last(),
+            Some(&KeyAction::SendUnicode("foo.com".to_string()))
+        );
+
+        // Live keystroke-by-keystroke hyphenated URL `https://github.com/enjin037/kotha-rust ` passes through untouched!
+        for ch in "https://github".chars() {
+            assert!(session.on_key(KeyEvent::Char(ch)).is_empty());
+        }
+        assert!(session.on_key(KeyEvent::Boundary(BoundaryKey::Punctuation('.'))).is_empty());
+        for ch in "com/enjin037/kotha".chars() {
+            assert!(session.on_key(KeyEvent::Char(ch)).is_empty());
+        }
+        assert!(session.on_key(KeyEvent::Boundary(BoundaryKey::Punctuation('-'))).is_empty());
+        for ch in "rust".chars() {
+            assert!(session.on_key(KeyEvent::Char(ch)).is_empty());
+        }
+        assert!(session.on_key(KeyEvent::Boundary(BoundaryKey::Space)).is_empty());
     }
 
     #[test]

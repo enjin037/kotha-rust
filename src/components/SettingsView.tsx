@@ -265,6 +265,9 @@ export function SettingsView({
     setFeedback(null);
     try {
       await onDeleteModel(model.id);
+      if (model.isCustom && settings.localModelId === model.id) {
+        await onSaveSettings({ ...settings, localModelId: "large-v3-turbo-q5_0" });
+      }
       if (model.customSource === "localPath") {
         setFeedback(`removed '${model.name}' from kotha (your local file was not deleted).`);
       } else {
@@ -1061,7 +1064,11 @@ export function SettingsView({
               </div>
 
               {customBusy && downloadProgress && (
-                <div className="hairline-progress">
+                <div
+                  className={`hairline-progress ${
+                    downloadProgress.percent === null ? "is-indeterminate" : ""
+                  }`}
+                >
                   <div
                     className="hairline-progress-fill"
                     style={

@@ -213,67 +213,79 @@ fn save_settings(app: AppHandle, new_settings: AppSettings) -> Result<AppSetting
 
     let clean = new_settings.sanitized();
 
-    let dictation_hotkey_changed = prev
-        .as_ref()
-        .is_none_or(|p| p.hotkey != clean.hotkey);
-    let phonetic_hotkey_changed = prev
-        .as_ref()
-        .is_none_or(|p| p.phonetic_hotkey != clean.phonetic_hotkey);
+    let prev_active_dict = app
+        .state::<ActiveDictationShortcut>()
+        .0
+        .lock()
+        .ok()
+        .and_then(|g| *g);
+    let prev_active_phon = app
+        .state::<ActivePhoneticShortcut>()
+        .0
+        .lock()
+        .ok()
+        .and_then(|g| *g);
 
-    if dictation_hotkey_changed {
-        register_dictation_hotkey(&app, &clean.hotkey)?;
-    }
-
-    if phonetic_hotkey_changed {
-        if let Err(err) = register_phonetic_hotkey(&app, &clean.phonetic_hotkey) {
-            if dictation_hotkey_changed {
-                if let Some(ref p) = prev {
-                    let _ = register_dictation_hotkey(&app, &p.hotkey);
-                }
-            }
-            return Err(err);
-        }
-    }
+    let next_dict = parse_shortcut_string(&clean.hotkey)?;
+    let next_phon = parse_shortcut_string(&clean.phonetic_hotkey)?;
+    let dictation_hotkey_changed = prev_active_dict != Some(next_dict);
+    let phonetic_hotkey_changed = prev_active_phon != Some(next_phon);
 
     let phonetic_mgr = app.state::<PhoneticKeyboardManager>();
-    phonetic_mgr.sync_config(clean.phonetic_pause_in_code, clean.phonetic_bangla_digits);
+    let (prev_pause_in_code, prev_bangla_digits) = phonetic_mgr.current_config();
     let prev_phonetic_enabled = phonetic_mgr.is_enabled();
     let phonetic_changed = prev_phonetic_enabled != clean.phonetic_keyboard_enabled;
-    if phonetic_changed {
-        if let Err(err) = phonetic_mgr.set_enabled(clean.phonetic_keyboard_enabled) {
-            if phonetic_hotkey_changed {
-                if let Some(ref p) = prev {
-                    let _ = register_phonetic_hotkey(&app, &p.phonetic_hotkey);
-                }
-            }
-            if dictation_hotkey_changed {
-                if let Some(ref p) = prev {
-                    let _ = register_dictation_hotkey(&app, &p.hotkey);
-                }
-            }
-            return Err(err);
-        }
-    }
 
     let launch_changed = prev
         .as_ref()
         .is_none_or(|p| p.launch_on_login != clean.launch_on_login);
     let prev_launch_on_login = prev.as_ref().map(|p| p.launch_on_login).unwrap_or(false);
+
+    let rollback_shortcuts = |app: &AppHandle| {
+        if dictation_hotkey_changed {
+            let _ = apply_dictation_shortcut(app, prev_active_dict);
+        }
+        if phonetic_hotkey_changed {
+            let _ = apply_phonetic_shortcut(app, prev_active_phon);
+        }
+    };
+
+    // When both shortcuts change (including swapping them), unregister both first so they never collide.
+    if dictation_hotkey_changed && phonetic_hotkey_changed {
+        let _ = apply_dictation_shortcut(&app, None);
+        let _ = apply_phonetic_shortcut(&app, None);
+    }
+
+    if dictation_hotkey_changed {
+        if let Err(err) = apply_dictation_shortcut(&app, Some(next_dict)) {
+            rollback_shortcuts(&app);
+            return Err(err);
+        }
+    }
+
+    if phonetic_hotkey_changed {
+        if let Err(err) = apply_phonetic_shortcut(&app, Some(next_phon)) {
+            rollback_shortcuts(&app);
+            return Err(err);
+        }
+    }
+
+    phonetic_mgr.sync_config(clean.phonetic_pause_in_code, clean.phonetic_bangla_digits);
+    if phonetic_changed {
+        if let Err(err) = phonetic_mgr.set_enabled(clean.phonetic_keyboard_enabled) {
+            phonetic_mgr.sync_config(prev_pause_in_code, prev_bangla_digits);
+            rollback_shortcuts(&app);
+            return Err(err);
+        }
+    }
+
     if launch_changed {
         if let Err(err) = autostart::set_launch_on_login(clean.launch_on_login) {
             if phonetic_changed {
                 let _ = phonetic_mgr.set_enabled(prev_phonetic_enabled);
             }
-            if phonetic_hotkey_changed {
-                if let Some(ref p) = prev {
-                    let _ = register_phonetic_hotkey(&app, &p.phonetic_hotkey);
-                }
-            }
-            if dictation_hotkey_changed {
-                if let Some(ref p) = prev {
-                    let _ = register_dictation_hotkey(&app, &p.hotkey);
-                }
-            }
+            phonetic_mgr.sync_config(prev_pause_in_code, prev_bangla_digits);
+            rollback_shortcuts(&app);
             return Err(err);
         }
     }
@@ -287,16 +299,8 @@ fn save_settings(app: AppHandle, new_settings: AppSettings) -> Result<AppSetting
             if phonetic_changed {
                 let _ = phonetic_mgr.set_enabled(prev_phonetic_enabled);
             }
-            if phonetic_hotkey_changed {
-                if let Some(ref p) = prev {
-                    let _ = register_phonetic_hotkey(&app, &p.phonetic_hotkey);
-                }
-            }
-            if dictation_hotkey_changed {
-                if let Some(ref p) = prev {
-                    let _ = register_dictation_hotkey(&app, &p.hotkey);
-                }
-            }
+            phonetic_mgr.sync_config(prev_pause_in_code, prev_bangla_digits);
+            rollback_shortcuts(&app);
             return Err(err);
         }
     };
@@ -382,7 +386,7 @@ fn delete_model(app: AppHandle, model_id: String) -> Result<Vec<ModelCatalogEntr
 }
 
 #[tauri::command]
-fn import_custom_local_model(
+async fn import_custom_local_model(
     app: AppHandle,
     request: CustomLocalImportRequest,
 ) -> Result<(String, Vec<ModelCatalogEntry>), String> {
@@ -390,11 +394,19 @@ fn import_custom_local_model(
         .path()
         .app_data_dir()
         .map_err(|err| format!("Failed to resolve app data dir: {err}"))?;
+    let backend = current_gpu_backend(&app);
     let record = models::import_custom_local_model(&data_dir, request)?;
-    Ok((
-        record.id,
-        models::list_models(&data_dir, current_gpu_backend(&app)),
-    ))
+    let app_for_progress = app.clone();
+    if let Err(err) =
+        models::ensure_runtime_for_custom_model(&data_dir, &record, backend, move |progress| {
+            let _ = app_for_progress.emit(EVENT_MODEL_DOWNLOAD_PROGRESS, progress);
+        })
+        .await
+    {
+        let _ = models::delete_model(&data_dir, &record.id);
+        return Err(err);
+    }
+    Ok((record.id, models::list_models(&data_dir, backend)))
 }
 
 #[tauri::command]
@@ -1022,33 +1034,36 @@ fn bind_dictation_shortcut(app: &AppHandle, shortcut: Shortcut) -> Result<(), St
         .map_err(|err| format!("failed to register dictation hotkey: {err}"))
 }
 
-fn register_dictation_hotkey(app: &AppHandle, hotkey_str: &str) -> Result<(), String> {
-    let parsed = parse_shortcut_string(hotkey_str)?;
-
+fn apply_dictation_shortcut(app: &AppHandle, target: Option<Shortcut>) -> Result<(), String> {
     let state = app.state::<ActiveDictationShortcut>();
     let mut guard = state
         .0
         .lock()
         .map_err(|_| "dictation shortcut lock poisoned".to_string())?;
-    if guard.as_ref() == Some(&parsed) {
+    if *guard == target {
         return Ok(());
     }
     let prev = guard.take();
     if let Some(prev_shortcut) = prev {
         let _ = app.global_shortcut().unregister(prev_shortcut);
     }
-
-    if let Err(err) = bind_dictation_shortcut(app, parsed) {
-        if let Some(prev_shortcut) = prev {
-            if bind_dictation_shortcut(app, prev_shortcut).is_ok() {
-                *guard = Some(prev_shortcut);
+    if let Some(next_shortcut) = target {
+        if let Err(err) = bind_dictation_shortcut(app, next_shortcut) {
+            if let Some(prev_shortcut) = prev {
+                if bind_dictation_shortcut(app, prev_shortcut).is_ok() {
+                    *guard = Some(prev_shortcut);
+                }
             }
+            return Err(err);
         }
-        return Err(err);
+        *guard = Some(next_shortcut);
     }
-
-    *guard = Some(parsed);
     Ok(())
+}
+
+fn register_dictation_hotkey(app: &AppHandle, hotkey_str: &str) -> Result<(), String> {
+    let parsed = parse_shortcut_string(hotkey_str)?;
+    apply_dictation_shortcut(app, Some(parsed))
 }
 
 fn bind_phonetic_shortcut(app: &AppHandle, shortcut: Shortcut) -> Result<(), String> {
@@ -1063,33 +1078,36 @@ fn bind_phonetic_shortcut(app: &AppHandle, shortcut: Shortcut) -> Result<(), Str
         .map_err(|err| format!("failed to register phonetic hotkey: {err}"))
 }
 
-fn register_phonetic_hotkey(app: &AppHandle, hotkey_str: &str) -> Result<(), String> {
-    let parsed = parse_shortcut_string(hotkey_str)?;
-
+fn apply_phonetic_shortcut(app: &AppHandle, target: Option<Shortcut>) -> Result<(), String> {
     let state = app.state::<ActivePhoneticShortcut>();
     let mut guard = state
         .0
         .lock()
         .map_err(|_| "phonetic shortcut lock poisoned".to_string())?;
-    if guard.as_ref() == Some(&parsed) {
+    if *guard == target {
         return Ok(());
     }
     let prev = guard.take();
     if let Some(prev_shortcut) = prev {
         let _ = app.global_shortcut().unregister(prev_shortcut);
     }
-
-    if let Err(err) = bind_phonetic_shortcut(app, parsed) {
-        if let Some(prev_shortcut) = prev {
-            if bind_phonetic_shortcut(app, prev_shortcut).is_ok() {
-                *guard = Some(prev_shortcut);
+    if let Some(next_shortcut) = target {
+        if let Err(err) = bind_phonetic_shortcut(app, next_shortcut) {
+            if let Some(prev_shortcut) = prev {
+                if bind_phonetic_shortcut(app, prev_shortcut).is_ok() {
+                    *guard = Some(prev_shortcut);
+                }
             }
+            return Err(err);
         }
-        return Err(err);
+        *guard = Some(next_shortcut);
     }
-
-    *guard = Some(parsed);
     Ok(())
+}
+
+fn register_phonetic_hotkey(app: &AppHandle, hotkey_str: &str) -> Result<(), String> {
+    let parsed = parse_shortcut_string(hotkey_str)?;
+    apply_phonetic_shortcut(app, Some(parsed))
 }
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]

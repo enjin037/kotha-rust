@@ -134,12 +134,18 @@ impl SessionRecorder {
     }
 }
 
+struct LocalChunkOutcome {
+    text: String,
+    device: String,
+    decoded_any_chunk: bool,
+}
+
 struct ActiveSession {
     recorder: SessionRecorder,
     pcm_tx: Option<UnboundedSender<Vec<u8>>>,
     f32_tx: Option<UnboundedSender<Vec<f32>>>,
     live_task: Option<tauri::async_runtime::JoinHandle<Result<String, String>>>,
-    local_chunk_task: Option<tauri::async_runtime::JoinHandle<Result<(String, String), String>>>,
+    local_chunk_task: Option<tauri::async_runtime::JoinHandle<Result<LocalChunkOutcome, String>>>,
     watcher_stop: Arc<AtomicBool>,
     settings: AppSettings,
     plan: DictationPlan,
@@ -203,14 +209,6 @@ impl LocalVadChunker {
         }
     }
 
-    fn frame_rms(frame: &[f32]) -> f32 {
-        if frame.is_empty() {
-            return 0.0;
-        }
-        let sum_sq: f64 = frame.iter().map(|&s| (s as f64) * (s as f64)).sum();
-        (sum_sq / (frame.len() as f64)).sqrt() as f32
-    }
-
     fn push_pre_roll(&mut self, frame: &[f32]) {
         for &s in frame {
             self.pre_roll.push_back(s);
@@ -226,7 +224,7 @@ impl LocalVadChunker {
 
         while self.pending.len() >= Self::FRAME_SAMPLES {
             let frame: Vec<f32> = self.pending.drain(..Self::FRAME_SAMPLES).collect();
-            let voiced = Self::frame_rms(&frame) >= Self::VOICE_RMS_THRESHOLD;
+            let voiced = compute_rms(&frame) >= Self::VOICE_RMS_THRESHOLD;
 
             if !self.in_speech {
                 self.push_pre_roll(&frame);
@@ -356,6 +354,40 @@ fn stitch_chunk_texts(chunks: &[String]) -> String {
         .join(" ")
 }
 
+async fn decode_and_emit_local_chunk(
+    chunk: Vec<f32>,
+    whisper_mgr: &WhisperWorkerManager,
+    local_model: &ResolvedLocalModel,
+    initial_prompt: Option<&str>,
+    language_override: Option<&'static str>,
+    decoded_chunks: &mut Vec<String>,
+    active_device: &mut String,
+    app: &AppHandle,
+) -> Result<(), String> {
+    // Compute RMS over trimmed voiced speech (excluding 900 ms pre-roll + silence hangover)
+    // so genuine short utterances like "Thank you." are never misclassified as silence hallucinations.
+    let voiced_rms = compute_rms(&trim_silence_16k(&chunk));
+    let mgr = whisper_mgr.clone();
+    let model = local_model.clone();
+    let prompt = initial_prompt.map(str::to_string);
+    let (text, device) = tauri::async_runtime::spawn_blocking(move || {
+        mgr.transcribe(&model, &chunk, prompt.as_deref(), language_override)
+    })
+    .await
+    .map_err(|err| format!("local chunk worker join error: {err}"))??;
+
+    *active_device = device;
+    if !is_whisper_hallucination(&text, voiced_rms) {
+        decoded_chunks.push(text.trim().to_string());
+        let stitched = stitch_chunk_texts(decoded_chunks);
+        let _ = app.emit(
+            EVENT_DICTATION_INTERIM,
+            DictationInterimPayload { text: stitched },
+        );
+    }
+    Ok(())
+}
+
 async fn run_local_whisper_chunked_session(
     mut f32_rx: mpsc::UnboundedReceiver<Vec<f32>>,
     whisper_mgr: WhisperWorkerManager,
@@ -364,64 +396,52 @@ async fn run_local_whisper_chunked_session(
     initial_prompt: Option<String>,
     language_override: Option<&'static str>,
     app: AppHandle,
-) -> Result<(String, String), String> {
+) -> Result<LocalChunkOutcome, String> {
     // 6 GB VRAM mutual exclusion: unload llama-server before running Whisper chunks.
     llama_mgr.unload();
 
     let mut chunker = LocalVadChunker::new();
     let mut decoded_chunks: Vec<String> = Vec::new();
     let mut active_device = String::new();
+    let mut decoded_any_chunk = false;
 
     while let Some(frame_batch) = f32_rx.recv().await {
-        let ready_chunks = chunker.push_samples(&frame_batch);
-        for chunk in ready_chunks {
-            let chunk_rms = compute_rms(&chunk);
-            let mgr = whisper_mgr.clone();
-            let model = local_model.clone();
-            let prompt = initial_prompt.clone();
-            let res = tauri::async_runtime::spawn_blocking(move || {
-                mgr.transcribe(&model, &chunk, prompt.as_deref(), language_override)
-            })
-            .await
-            .map_err(|err| format!("local chunk worker join error: {err}"))??;
-
-            let (text, device) = res;
-            active_device = device;
-            if !is_whisper_hallucination(&text, chunk_rms) {
-                decoded_chunks.push(text.trim().to_string());
-                let stitched = stitch_chunk_texts(&decoded_chunks);
-                let _ = app.emit(
-                    EVENT_DICTATION_INTERIM,
-                    DictationInterimPayload { text: stitched },
-                );
-            }
+        for chunk in chunker.push_samples(&frame_batch) {
+            decoded_any_chunk = true;
+            decode_and_emit_local_chunk(
+                chunk,
+                &whisper_mgr,
+                &local_model,
+                initial_prompt.as_deref(),
+                language_override,
+                &mut decoded_chunks,
+                &mut active_device,
+                &app,
+            )
+            .await?;
         }
     }
 
     if let Some(tail) = chunker.finish() {
-        let chunk_rms = compute_rms(&tail);
-        let mgr = whisper_mgr.clone();
-        let model = local_model.clone();
-        let prompt = initial_prompt.clone();
-        let res = tauri::async_runtime::spawn_blocking(move || {
-            mgr.transcribe(&model, &tail, prompt.as_deref(), language_override)
-        })
-        .await
-        .map_err(|err| format!("local tail worker join error: {err}"))??;
-
-        let (text, device) = res;
-        active_device = device;
-        if !is_whisper_hallucination(&text, chunk_rms) {
-            decoded_chunks.push(text.trim().to_string());
-            let stitched = stitch_chunk_texts(&decoded_chunks);
-            let _ = app.emit(
-                EVENT_DICTATION_INTERIM,
-                DictationInterimPayload { text: stitched },
-            );
-        }
+        decoded_any_chunk = true;
+        decode_and_emit_local_chunk(
+            tail,
+            &whisper_mgr,
+            &local_model,
+            initial_prompt.as_deref(),
+            language_override,
+            &mut decoded_chunks,
+            &mut active_device,
+            &app,
+        )
+        .await?;
     }
 
-    Ok((stitch_chunk_texts(&decoded_chunks), active_device))
+    Ok(LocalChunkOutcome {
+        text: stitch_chunk_texts(&decoded_chunks),
+        device: active_device,
+        decoded_any_chunk,
+    })
 }
 
 /// Deterministic silence-pause auto-stop tracker driven by ~50 ms RMS audio level ticks.
@@ -436,8 +456,10 @@ struct SilenceAutoStopTracker {
 }
 
 impl SilenceAutoStopTracker {
-    const SPEECH_THRESHOLD: f32 = 0.16;
-    const SILENCE_THRESHOLD: f32 = 0.10;
+    // Aligned with `rms_to_level(rms) = (rms * 4.5).sqrt()`:
+    // 0.28 ~= 0.017 RMS (clear speech), 0.22 ~= 0.011 RMS (comfortably above laptop mic room noise).
+    const SPEECH_THRESHOLD: f32 = 0.28;
+    const SILENCE_THRESHOLD: f32 = 0.22;
     const SPEECH_TICKS_REQUIRED: u32 = 3; // ~150 ms of speech before arming
     const SILENCE_TICKS_REQUIRED: u32 = 60; // ~3.0 s of silence at 50 ms / tick
 
@@ -1098,19 +1120,25 @@ fn stop_dictation(app: &AppHandle) -> DictationStatus {
         }
 
         // 3. Await Chunked Local Whisper Streaming if active (already decoded pauses while speaking!)
+        let mut local_chunk_handled = false;
         if final_text.is_empty() {
             if let Some(chunk_handle) = session.local_chunk_task.take() {
                 let local_t0 = Instant::now();
                 match chunk_handle.await {
-                    Ok(Ok((text, device))) if !text.trim().is_empty() => {
-                        final_text = text.trim().to_string();
-                        engine_kind = classify_local_engine(&device, session.settings.gpu_backend);
-                        backend_used = format!("whisper-rs ({})", device.to_lowercase());
-                        used_local_whisper = true;
-                    }
-                    Ok(Ok(_)) => {
-                        // Chunked VAD found no >= 300ms pause chunks (e.g. very short single word);
-                        // fall through to single-shot local fallback below if audio has speech.
+                    Ok(Ok(outcome)) => {
+                        if !outcome.text.trim().is_empty() {
+                            final_text = outcome.text.trim().to_string();
+                            engine_kind =
+                                classify_local_engine(&outcome.device, session.settings.gpu_backend);
+                            backend_used =
+                                format!("whisper-rs ({})", outcome.device.to_lowercase());
+                            used_local_whisper = true;
+                            local_chunk_handled = true;
+                        } else if outcome.decoded_any_chunk {
+                            // All chunks were decoded and filtered as silence hallucinations;
+                            // do not re-run a redundant full-utterance decode.
+                            local_chunk_handled = true;
+                        }
                     }
                     Ok(Err(err)) => errors.push(format!("local chunk worker: {err}")),
                     Err(join_err) => errors.push(format!("local chunk join error: {join_err}")),
@@ -1159,10 +1187,11 @@ fn stop_dictation(app: &AppHandle) -> DictationStatus {
         }
 
         // 5. Tier 3: Isolated local GPU worker (`whisper-rs` Vulkan or on-demand `llama-server` Vulkan)
-        let allow_local = session.settings.mode == TranscriptionMode::Local
-            || (session.settings.mode == TranscriptionMode::Auto
-                && !cloud_confirmed_silence
-                && (session.api_key.is_none() || !errors.is_empty()));
+        let allow_local = !local_chunk_handled
+            && (session.settings.mode == TranscriptionMode::Local
+                || (session.settings.mode == TranscriptionMode::Auto
+                    && !cloud_confirmed_silence
+                    && (session.api_key.is_none() || !errors.is_empty())));
 
         if final_text.is_empty() && allow_local {
             let local_t0 = Instant::now();
@@ -1291,39 +1320,21 @@ fn stop_dictation(app: &AppHandle) -> DictationStatus {
             format_ms = fmt_t0.elapsed().as_millis() as u64;
         }
 
-        // 7. Deliver transcript concurrently with HUD dismissal & `dictation-completed` emission
+        // 7. Deliver transcript (clipboard set + Ctrl+V; clipboard restore runs async in paste.rs),
+        //    then immediately emit `dictation-completed` & hide HUD.
         if !final_text.is_empty() {
             let paste_t0 = Instant::now();
             let text_to_paste = final_text.clone();
             let auto_paste = session.settings.auto_paste;
             let restore_clipboard = session.settings.restore_clipboard;
 
-            let paste_handle = tauri::async_runtime::spawn_blocking(move || {
+            let paste_res = tauri::async_runtime::spawn_blocking(move || {
                 paste::deliver_transcript(&text_to_paste, auto_paste, restore_clipboard)
-            });
-
-            let latency_ms = stop_started.elapsed().as_millis() as u64;
-            let fallback_used = compute_fallback_used(
-                session.settings.mode,
-                cloud_attempted,
-                live_failed,
-                engine_kind,
-            );
-
-            let _ = app_handle.emit(
-                EVENT_DICTATION_COMPLETED,
-                DictationCompletedPayload {
-                    text: final_text,
-                    backend: backend_used.clone(),
-                    latency_ms,
-                    engine_kind,
-                    fallback_used,
-                },
-            );
-            set_status_and_notify(&app_handle, DictationStatus::Idle);
-
-            let paste_res = paste_handle.await;
+            })
+            .await;
             let paste_ms = paste_t0.elapsed().as_millis() as u64;
+            let latency_ms = stop_started.elapsed().as_millis() as u64;
+
             eprintln!(
                 "[Kotha Latency] backend={} total={}ms (mic_stop={}ms live_ws={}ms unary={}ms local={}ms format={}ms paste={}ms)",
                 backend_used,
@@ -1339,6 +1350,25 @@ fn stop_dictation(app: &AppHandle) -> DictationStatus {
             if let Ok(Err(err)) = paste_res {
                 emit_error(&app_handle, format!("transcribed, but auto-paste failed: {err}"));
             }
+
+            let fallback_used = compute_fallback_used(
+                session.settings.mode,
+                cloud_attempted,
+                live_failed,
+                engine_kind,
+            );
+
+            let _ = app_handle.emit(
+                EVENT_DICTATION_COMPLETED,
+                DictationCompletedPayload {
+                    text: final_text,
+                    backend: backend_used,
+                    latency_ms,
+                    engine_kind,
+                    fallback_used,
+                },
+            );
+            set_status_and_notify(&app_handle, DictationStatus::Idle);
         } else {
             if !errors.is_empty() {
                 emit_error(&app_handle, errors.join(" | "));

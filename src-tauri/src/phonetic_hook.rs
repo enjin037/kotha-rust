@@ -416,8 +416,39 @@ mod imp {
         }
     }
 
-    fn dispatch_actions(actions: &[KeyAction], boundary: Option<BoundaryKey>) {
-        let mut inputs = Vec::with_capacity(32);
+    fn dispatch_actions(actions: &[KeyAction], boundary: Option<BoundaryKey>, release_shift: bool) {
+        let mut inputs = Vec::with_capacity(36);
+        let lshift_down = release_shift && key_is_down(VK_LSHIFT);
+        let rshift_down = release_shift && key_is_down(VK_RSHIFT);
+        if lshift_down {
+            inputs.push(INPUT {
+                r#type: INPUT_KEYBOARD,
+                Anonymous: INPUT_0 {
+                    ki: KEYBDINPUT {
+                        wVk: VK_LSHIFT,
+                        wScan: 0,
+                        dwFlags: KEYEVENTF_KEYUP,
+                        time: 0,
+                        dwExtraInfo: KOTHA_EXTRA_INFO,
+                    },
+                },
+            });
+        }
+        if rshift_down {
+            inputs.push(INPUT {
+                r#type: INPUT_KEYBOARD,
+                Anonymous: INPUT_0 {
+                    ki: KEYBDINPUT {
+                        wVk: VK_RSHIFT,
+                        wScan: 0,
+                        dwFlags: KEYEVENTF_KEYUP,
+                        time: 0,
+                        dwExtraInfo: KOTHA_EXTRA_INFO,
+                    },
+                },
+            });
+        }
+
         for action in actions {
             match action {
                 KeyAction::SendBackspaces(count) => {
@@ -426,6 +457,7 @@ mod imp {
                     }
                 }
                 KeyAction::SendUnicode(text) => push_unicode(&mut inputs, text),
+                KeyAction::SendEnter => push_vk(&mut inputs, VK_RETURN),
             }
         }
 
@@ -507,11 +539,11 @@ mod imp {
                             if !actions.is_empty() {
                                 match event {
                                     KeyEvent::Boundary(boundary) => {
-                                        dispatch_actions(&actions, Some(boundary));
+                                        dispatch_actions(&actions, Some(boundary), false);
                                         return true;
                                     }
                                     KeyEvent::RevertLast => {
-                                        dispatch_actions(&actions, None);
+                                        dispatch_actions(&actions, None, true);
                                         return true;
                                     }
                                     _ => {}
@@ -554,6 +586,13 @@ pub struct PhoneticKeyboardManager {
 }
 
 impl PhoneticKeyboardManager {
+    pub fn current_config(&self) -> (bool, bool) {
+        (
+            self.config.pause_in_code.load(Ordering::Relaxed),
+            self.config.bangla_digits.load(Ordering::Relaxed),
+        )
+    }
+
     pub fn sync_config(&self, pause_in_code: bool, bangla_digits: bool) {
         self.config
             .pause_in_code

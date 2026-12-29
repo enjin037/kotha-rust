@@ -175,6 +175,26 @@ pub fn select_input_device_name(preferred: Option<&str>, available: &[String]) -
         .cloned()
 }
 
+fn flush_and_close_channels(
+    pcm_tx_shared: &Arc<Mutex<Option<UnboundedSender<Vec<u8>>>>>,
+    f32_tx_shared: &Arc<Mutex<Option<UnboundedSender<Vec<f32>>>>>,
+    chunk_buf: &Arc<Mutex<Vec<f32>>>,
+) {
+    if let Ok(mut pcm_guard) = pcm_tx_shared.lock() {
+        if let Some(sender) = pcm_guard.take() {
+            if let Ok(mut buf) = chunk_buf.lock() {
+                if !buf.is_empty() {
+                    let tail: Vec<f32> = buf.drain(..).collect();
+                    let _ = sender.send(float32_to_pcm16_bytes(&tail));
+                }
+            }
+        }
+    }
+    if let Ok(mut f32_guard) = f32_tx_shared.lock() {
+        f32_guard.take();
+    }
+}
+
 /// Handle to an active microphone capture thread.
 pub struct AudioRecorder {
     stop_flag: Arc<AtomicBool>,
@@ -368,19 +388,7 @@ impl AudioRecorder {
                 drop(stream);
 
                 // Flush any remaining buffered samples if channels were not already closed early.
-                if let Ok(mut pcm_guard) = pcm_tx_clone.lock() {
-                    if let Some(sender) = pcm_guard.take() {
-                        if let Ok(mut buf) = chunk_buf_clone.lock() {
-                            if !buf.is_empty() {
-                                let tail: Vec<f32> = buf.drain(..).collect();
-                                let _ = sender.send(float32_to_pcm16_bytes(&tail));
-                            }
-                        }
-                    }
-                }
-                if let Ok(mut f32_guard) = f32_tx_clone.lock() {
-                    f32_guard.take();
-                }
+                flush_and_close_channels(&pcm_tx_clone, &f32_tx_clone, &chunk_buf_clone);
             })
             .map_err(|err| format!("Failed to spawn audio thread: {err}"))?;
 
@@ -410,19 +418,7 @@ impl AudioRecorder {
     /// local tail-chunk decoding starts in < 1 ms.
     pub fn signal_stop_and_close_channels(&self) {
         self.stop_flag.store(true, Ordering::Release);
-        if let Ok(mut pcm_guard) = self.pcm_tx_shared.lock() {
-            if let Some(sender) = pcm_guard.take() {
-                if let Ok(mut buf) = self.chunk_buf.lock() {
-                    if !buf.is_empty() {
-                        let tail: Vec<f32> = buf.drain(..).collect();
-                        let _ = sender.send(float32_to_pcm16_bytes(&tail));
-                    }
-                }
-            }
-        }
-        if let Ok(mut f32_guard) = self.f32_tx_shared.lock() {
-            f32_guard.take();
-        }
+        flush_and_close_channels(&self.pcm_tx_shared, &self.f32_tx_shared, &self.chunk_buf);
     }
 
     /// Stop recording and return the full captured 16 kHz mono f32 audio buffer.

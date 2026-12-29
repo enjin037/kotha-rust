@@ -246,9 +246,7 @@ impl AppSettings {
             };
         }
         let trimmed_model_id = self.local_model_id.trim();
-        if trimmed_model_id.starts_with("custom:") && trimmed_model_id.len() > "custom:".len() {
-            self.local_model_id = trimmed_model_id.to_string();
-        } else if !crate::models::is_known_model_id(trimmed_model_id) {
+        if !crate::models::is_valid_model_id(trimmed_model_id) {
             self.local_model_id = default_local_model_id();
         } else {
             self.local_model_id = trimmed_model_id.to_string();
