@@ -315,6 +315,22 @@ pub(crate) fn apply_shortcut_update(
     Ok(rollback)
 }
 
+pub(crate) struct TauriShortcutsAdapter {
+    pub(crate) app: AppHandle,
+}
+
+impl crate::settings_coordinator::ShortcutsAdapter for TauriShortcutsAdapter {
+    fn apply(
+        &self,
+        dictation_hotkey: &str,
+        phonetic_hotkey: &str,
+    ) -> Result<crate::settings_coordinator::ShortcutRollbackFn, String> {
+        let rollback = apply_shortcut_update(&self.app, dictation_hotkey, phonetic_hotkey)?;
+        let app = self.app.clone();
+        Ok(Box::new(move || rollback.rollback(&app)))
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

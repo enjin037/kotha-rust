@@ -16,7 +16,7 @@ const FORBIDDEN_PATTERNS = [
 const TARGET_PATHS = [
   path.join(REPO_ROOT, "src"),
   path.join(REPO_ROOT, "src-tauri", "src", "models.rs"),
-  path.join(REPO_ROOT, "src-tauri", "src", "state.rs"),
+  path.join(REPO_ROOT, "src-tauri", "src", "dictation_pipeline.rs"),
 ];
 
 export function scanTextForForbiddenTerms(text, relPath) {

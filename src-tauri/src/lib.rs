@@ -3,11 +3,11 @@ mod audio_decode;
 mod autostart;
 mod diarization;
 mod dictation;
+mod dictation_pipeline;
 mod dictation_policy;
 mod downloader;
 mod gemini_gateway;
 mod gemini_live;
-mod gemini_unary;
 mod llama_worker;
 mod meeting_moments;
 mod meetings;
@@ -18,16 +18,17 @@ mod phonetic_hook;
 mod romanize;
 mod secrets;
 mod settings;
+mod settings_coordinator;
 mod shortcuts;
 mod spell_correct;
-mod state;
 mod updater;
 mod vad;
 mod whisper_worker;
 mod worker_runtime;
 
 use diarization::DiarizationStatus;
-use dictation::{DictationController, TRAY_ID};
+use dictation::TRAY_ID;
+use dictation_pipeline::{DictationPipeline, DictationStatus};
 use meeting_moments::MeetingMomentsResult;
 use meetings::{MeetingAudioProbe, MeetingJobRequest, MeetingJobResult};
 use models::{CustomLocalImportRequest, CustomUrlImportRequest, ModelCatalogEntry};
@@ -36,8 +37,13 @@ use serde::Serialize;
 use settings::{
     AppSettings, OutputStyle, TranscriptionMode, DEFAULT_DICTATION_HOTKEY, DEFAULT_PHONETIC_HOTKEY,
 };
-use state::{DictationState, DictationStatus};
+use settings_coordinator::{
+    AutostartAdapter, CoordinatorAdapters, PhoneticHookAdapter, SettingsCoordinator,
+    SettingsObserver,
+};
+use shortcuts::TauriShortcutsAdapter;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
 use std::time::Duration;
 use tauri::{
     menu::{CheckMenuItem, Menu, MenuItem, PredefinedMenuItem},
@@ -108,43 +114,54 @@ fn sync_tray_menu(app: &AppHandle, s: &AppSettings) {
     }
 }
 
-fn apply_phonetic_enabled(app: &AppHandle, enabled: bool) {
-    let mgr = app.state::<PhoneticKeyboardManager>();
-    if mgr.is_enabled() != enabled {
-        if let Err(err) = mgr.set_enabled(enabled) {
-            eprintln!("Warning: could not update phonetic keyboard hook: {err}");
-        }
+struct TauriPhoneticHookAdapter {
+    manager: PhoneticKeyboardManager,
+}
+
+impl PhoneticHookAdapter for TauriPhoneticHookAdapter {
+    fn current_config(&self) -> (bool, bool) {
+        self.manager.current_config()
+    }
+
+    fn sync_config(&self, pause_in_code: bool, bangla_digits: bool) {
+        self.manager.sync_config(pause_in_code, bangla_digits);
+    }
+
+    fn is_enabled(&self) -> bool {
+        self.manager.is_enabled()
+    }
+
+    fn set_enabled(&self, enabled: bool) -> Result<bool, String> {
+        self.manager.set_enabled(enabled)
+    }
+}
+
+struct SystemAutostartAdapter;
+
+impl AutostartAdapter for SystemAutostartAdapter {
+    fn set_launch_on_login(&self, enabled: bool) -> Result<(), String> {
+        autostart::set_launch_on_login(enabled)
+    }
+}
+
+struct TauriSettingsObserver {
+    app: AppHandle,
+}
+
+impl SettingsObserver for TauriSettingsObserver {
+    fn on_settings_changed(&self, saved: &AppSettings) {
+        sync_tray_menu(&self.app, saved);
+        let _ = self.app.emit(EVENT_SETTINGS_CHANGED, saved);
+    }
+
+    fn on_worker_status_changed(&self, status: WorkerStatusInfo) {
+        let _ = self.app.emit(EVENT_WORKER_STATUS_CHANGED, status);
     }
 }
 
 fn update_settings_from_tray(app: &AppHandle, mutate: impl FnOnce(&mut AppSettings)) {
-    let Ok(config_dir) = app.path().app_config_dir() else {
-        return;
-    };
-    let mut current = settings::load_settings(&config_dir).unwrap_or_default();
-    mutate(&mut current);
-    let clean = current.sanitized();
-
-    let phonetic_mgr = app.state::<PhoneticKeyboardManager>();
-    let prev_phonetic = phonetic_mgr.is_enabled();
-    if prev_phonetic != clean.phonetic_keyboard_enabled {
-        if let Err(err) = phonetic_mgr.set_enabled(clean.phonetic_keyboard_enabled) {
-            eprintln!("Warning: could not update phonetic keyboard hook: {err}");
-            return;
-        }
-    }
-
-    match settings::save_settings(&config_dir, clean) {
-        Ok(saved) => {
-            sync_tray_menu(app, &saved);
-            let _ = app.emit(EVENT_SETTINGS_CHANGED, &saved);
-        }
-        Err(err) => {
-            eprintln!("Warning: could not persist tray settings: {err}");
-            if prev_phonetic != phonetic_mgr.is_enabled() {
-                let _ = phonetic_mgr.set_enabled(prev_phonetic);
-            }
-        }
+    if let Err(err) = app.state::<SettingsCoordinator>().update(mutate) {
+        eprintln!("Warning: could not update settings from tray: {err}");
     }
 }
 
@@ -177,8 +194,8 @@ fn show_main_window(app: &AppHandle) {
 }
 
 #[tauri::command]
-fn get_dictation_state(state: State<'_, DictationState>) -> DictationStatus {
-    state.get()
+fn get_dictation_state(pipeline: State<'_, DictationPipeline>) -> DictationStatus {
+    pipeline.status()
 }
 
 #[tauri::command]
@@ -187,88 +204,16 @@ fn toggle_dictation(app: AppHandle) -> DictationStatus {
 }
 
 #[tauri::command]
-fn get_settings(app: AppHandle) -> Result<AppSettings, String> {
-    let config_dir = app
-        .path()
-        .app_config_dir()
-        .map_err(|err| format!("Failed to resolve app config dir: {err}"))?;
-    settings::load_settings(&config_dir)
+fn get_settings(coordinator: State<'_, SettingsCoordinator>) -> AppSettings {
+    coordinator.current()
 }
 
 #[tauri::command]
-fn save_settings(app: AppHandle, new_settings: AppSettings) -> Result<AppSettings, String> {
-    let config_dir = app
-        .path()
-        .app_config_dir()
-        .map_err(|err| format!("Failed to resolve app config dir: {err}"))?;
-    let prev = settings::load_settings(&config_dir).ok();
-
-    let shortcut_rollback = shortcuts::apply_shortcut_update(
-        &app,
-        &new_settings.hotkey,
-        &new_settings.phonetic_hotkey,
-    )?;
-
-    let clean = new_settings.sanitized();
-
-    let phonetic_mgr = app.state::<PhoneticKeyboardManager>();
-    let (prev_pause_in_code, prev_bangla_digits) = phonetic_mgr.current_config();
-    let prev_phonetic_enabled = phonetic_mgr.is_enabled();
-    let phonetic_changed = prev_phonetic_enabled != clean.phonetic_keyboard_enabled;
-
-    let launch_changed = prev
-        .as_ref()
-        .is_none_or(|p| p.launch_on_login != clean.launch_on_login);
-    let prev_launch_on_login = prev.as_ref().map(|p| p.launch_on_login).unwrap_or(false);
-
-    phonetic_mgr.sync_config(clean.phonetic_pause_in_code, clean.phonetic_bangla_digits);
-    if phonetic_changed {
-        if let Err(err) = phonetic_mgr.set_enabled(clean.phonetic_keyboard_enabled) {
-            phonetic_mgr.sync_config(prev_pause_in_code, prev_bangla_digits);
-            shortcut_rollback.rollback(&app);
-            return Err(err);
-        }
-    }
-
-    if launch_changed {
-        if let Err(err) = autostart::set_launch_on_login(clean.launch_on_login) {
-            if phonetic_changed {
-                let _ = phonetic_mgr.set_enabled(prev_phonetic_enabled);
-            }
-            phonetic_mgr.sync_config(prev_pause_in_code, prev_bangla_digits);
-            shortcut_rollback.rollback(&app);
-            return Err(err);
-        }
-    }
-
-    let saved = match settings::save_settings(&config_dir, clean) {
-        Ok(s) => s,
-        Err(err) => {
-            if launch_changed {
-                let _ = autostart::set_launch_on_login(prev_launch_on_login);
-            }
-            if phonetic_changed {
-                let _ = phonetic_mgr.set_enabled(prev_phonetic_enabled);
-            }
-            phonetic_mgr.sync_config(prev_pause_in_code, prev_bangla_digits);
-            shortcut_rollback.rollback(&app);
-            return Err(err);
-        }
-    };
-
-    if prev
-        .as_ref()
-        .is_some_and(|p| p.gpu_backend != saved.gpu_backend)
-    {
-        let status = app
-            .state::<LocalWorkerRuntime>()
-            .evict_for_backend_switch();
-        let _ = app.emit(EVENT_WORKER_STATUS_CHANGED, status);
-    }
-
-    sync_tray_menu(&app, &saved);
-    let _ = app.emit(EVENT_SETTINGS_CHANGED, &saved);
-    Ok(saved)
+fn save_settings(
+    coordinator: State<'_, SettingsCoordinator>,
+    new_settings: AppSettings,
+) -> Result<AppSettings, String> {
+    coordinator.apply_and_save(new_settings)
 }
 
 #[tauri::command]
@@ -292,12 +237,7 @@ fn clear_api_key() -> Result<(), String> {
 }
 
 fn current_gpu_backend(app: &AppHandle) -> settings::GpuBackend {
-    app.path()
-        .app_config_dir()
-        .ok()
-        .and_then(|dir| settings::load_settings(&dir).ok())
-        .map(|s| s.gpu_backend)
-        .unwrap_or_default()
+    app.state::<SettingsCoordinator>().current().gpu_backend
 }
 
 #[tauri::command]
@@ -471,12 +411,9 @@ fn spawn_worker_idle_watchdog(app: AppHandle) {
             }
 
             let idle_secs = app
-                .path()
-                .app_config_dir()
-                .ok()
-                .and_then(|dir| settings::load_settings(&dir).ok())
-                .map(|s| s.worker_idle_unload_secs)
-                .unwrap_or(300);
+                .state::<SettingsCoordinator>()
+                .current()
+                .worker_idle_unload_secs;
 
             let runtime_for_status = runtime.clone();
             let unloaded_any = tauri::async_runtime::spawn_blocking(move || {
@@ -493,13 +430,7 @@ fn spawn_worker_idle_watchdog(app: AppHandle) {
     });
 }
 
-fn setup_tray(app: &tauri::App) -> tauri::Result<()> {
-    let initial = app
-        .path()
-        .app_config_dir()
-        .ok()
-        .and_then(|dir| settings::load_settings(&dir).ok())
-        .unwrap_or_default();
+fn setup_tray(app: &tauri::App, initial: &AppSettings) -> tauri::Result<()> {
 
     let show_item = MenuItem::with_id(app, "show_hide", "show / hide kotha", true, None::<&str>)?;
     let toggle_item = MenuItem::with_id(
@@ -615,7 +546,7 @@ fn setup_tray(app: &tauri::App) -> tauri::Result<()> {
 
     let mut builder = TrayIconBuilder::with_id(TRAY_ID)
         .menu(&menu)
-        .tooltip(DictationStatus::Idle.tray_tooltip())
+        .tooltip(DictationStatus::Idle.tray_tooltip_with_hotkey(&initial.hotkey))
         .show_menu_on_left_click(false)
         .on_menu_event(|app, event| match event.id.as_ref() {
             "show_hide" => toggle_main_window(app),
@@ -686,8 +617,6 @@ pub fn run() {
         .plugin(tauri_plugin_single_instance::init(|app, _args, _cwd| {
             show_main_window(app);
         }))
-        .manage(DictationState::default())
-        .manage(DictationController::default())
         .manage(LocalWorkerRuntime::new())
         .manage(PhoneticKeyboardManager::default())
         .manage(shortcuts::ActiveShortcuts::default())
@@ -695,12 +624,32 @@ pub fn run() {
         .plugin(tauri_plugin_global_shortcut::Builder::new().build())
         .plugin(tauri_plugin_dialog::init())
         .setup(|app| {
-            let initial_settings = app
-                .path()
-                .app_config_dir()
-                .ok()
-                .and_then(|dir| settings::load_settings(&dir).ok())
-                .unwrap_or_default();
+            let config_dir = app.path().app_config_dir()?;
+            let runtime = app.state::<LocalWorkerRuntime>().inner().clone();
+            let phonetic_mgr = app.state::<PhoneticKeyboardManager>().inner().clone();
+            let settings_coordinator = SettingsCoordinator::hydrate(
+                config_dir,
+                CoordinatorAdapters {
+                    shortcuts: Arc::new(TauriShortcutsAdapter {
+                        app: app.handle().clone(),
+                    }),
+                    phonetic: Arc::new(TauriPhoneticHookAdapter {
+                        manager: phonetic_mgr.clone(),
+                    }),
+                    autostart: Arc::new(SystemAutostartAdapter),
+                    backend_evictor: Arc::new(runtime.clone()),
+                    observer: Arc::new(TauriSettingsObserver {
+                        app: app.handle().clone(),
+                    }),
+                },
+            );
+            let initial_settings = settings_coordinator.current();
+            app.manage(settings_coordinator.clone());
+            app.manage(dictation::build_pipeline(
+                app.handle().clone(),
+                settings_coordinator,
+                runtime,
+            ));
 
             let args: Vec<String> = std::env::args().collect();
             if autostart::should_start_minimized(&args) {
@@ -710,7 +659,7 @@ pub fn run() {
             }
 
             dictation::position_hud_window(app.handle());
-            setup_tray(app)?;
+            setup_tray(app, &initial_settings)?;
             if let Err(err) =
                 shortcuts::register_dictation_hotkey(app.handle(), &initial_settings.hotkey)
             {
@@ -739,12 +688,14 @@ pub fn run() {
                     );
                 }
             }
-            app.state::<PhoneticKeyboardManager>().sync_config(
+            phonetic_mgr.sync_config(
                 initial_settings.phonetic_pause_in_code,
                 initial_settings.phonetic_bangla_digits,
             );
-            if initial_settings.phonetic_keyboard_enabled {
-                apply_phonetic_enabled(app.handle(), true);
+            if initial_settings.phonetic_keyboard_enabled && !phonetic_mgr.is_enabled() {
+                if let Err(err) = phonetic_mgr.set_enabled(true) {
+                    eprintln!("Warning: could not update phonetic keyboard hook: {err}");
+                }
             }
             spawn_worker_idle_watchdog(app.handle().clone());
             Ok(())
