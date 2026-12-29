@@ -682,7 +682,8 @@ export function SettingsView({
             <div>
               <div className="editorial-row-title">phonetic keyboard</div>
               <div className="editorial-row-desc">
-                avro / ridmik · converts on space · try pechalo →{" "}
+                avro / ridmik · converts on space · backtick <code>`Word</code> keeps english ·{" "}
+                <code>shift+backspace</code> reverts · try pechalo →{" "}
                 <span lang="bn">প্যাঁচালো</span>
               </div>
             </div>
@@ -714,6 +715,34 @@ export function SettingsView({
                 setFeedback(`phonetic shortcut set to ${nextShortcut.toLowerCase()}.`);
               }}
             />
+          </div>
+
+          <div className="editorial-subrow">
+            <span className="mono-caption">smart typing guards</span>
+            <div className="editorial-row-actions">
+              <button
+                type="button"
+                className={`tactile-chip chip-sm ${settings.phoneticPauseInCode ? "is-active" : ""}`}
+                onClick={() =>
+                  patchSettings({ phoneticPauseInCode: !settings.phoneticPauseInCode })
+                }
+                disabled={saving}
+                title="auto-pause phonetic conversion in vs code, cursor, terminals, and ides"
+              >
+                pause in ides / terminals · {settings.phoneticPauseInCode ? "on" : "off"}
+              </button>
+              <button
+                type="button"
+                className={`tactile-chip chip-sm ${settings.phoneticBanglaDigits ? "is-active" : ""}`}
+                onClick={() =>
+                  patchSettings({ phoneticBanglaDigits: !settings.phoneticBanglaDigits })
+                }
+                disabled={saving}
+                title="convert 0-9 to ০-৯ (decimals like 3.14 always stay ascii)"
+              >
+                bangla digits · {settings.phoneticBanglaDigits ? "on" : "off"}
+              </button>
+            </div>
           </div>
         </div>
 

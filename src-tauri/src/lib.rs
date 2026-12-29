@@ -235,6 +235,7 @@ fn save_settings(app: AppHandle, new_settings: AppSettings) -> Result<AppSetting
     }
 
     let phonetic_mgr = app.state::<PhoneticKeyboardManager>();
+    phonetic_mgr.sync_config(clean.phonetic_pause_in_code, clean.phonetic_bangla_digits);
     let prev_phonetic_enabled = phonetic_mgr.is_enabled();
     let phonetic_changed = prev_phonetic_enabled != clean.phonetic_keyboard_enabled;
     if phonetic_changed {
@@ -1141,6 +1142,10 @@ pub fn run() {
                     let _ = register_phonetic_hotkey(app.handle(), DEFAULT_PHONETIC_HOTKEY);
                 }
             }
+            app.state::<PhoneticKeyboardManager>().sync_config(
+                initial_settings.phonetic_pause_in_code,
+                initial_settings.phonetic_bangla_digits,
+            );
             if initial_settings.phonetic_keyboard_enabled {
                 apply_phonetic_enabled(app.handle(), true);
             }
