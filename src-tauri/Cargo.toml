@@ -1,6 +1,6 @@
 [package]
 name = "kotha"
-version = "0.6.0"
+version = "0.6.1"
 description = "Kotha (কথা) — Bengali + English code-switching dictation and 3-hour meeting transcription desktop app"
 authors = ["enjin037"]
 edition = "2021"
