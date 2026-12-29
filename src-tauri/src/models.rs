@@ -1,10 +1,9 @@
+use crate::downloader::{ArtifactDownloader, DownloadOptions};
 use crate::llama_worker;
 use crate::settings::GpuBackend;
-use crate::updater;
-use futures_util::StreamExt;
 use serde::{Deserialize, Serialize};
 use std::fs::{self, File};
-use std::io::{Read, Write};
+use std::io::Read;
 use std::path::{Path, PathBuf};
 
 pub const DEFAULT_LOCAL_MODEL_ID: &str = "large-v3-turbo-q5_0";
@@ -50,7 +49,7 @@ pub struct ResolvedLocalModel {
     pub id: String,
     pub name: String,
     pub path: PathBuf,
-    aux_paths: Vec<PathBuf>,
+    pub(crate) aux_paths: Vec<PathBuf>,
     pub inference: ModelInferenceProfile,
 }
 
@@ -453,19 +452,6 @@ pub fn normalize_model_download_url(raw: &str) -> Result<String, String> {
     Ok(trimmed.to_string())
 }
 
-/// Parse a `github.com/enjin037/kotha-rust/releases/download/<tag>/<asset>` URL
-/// into `(tag, asset_name)` so private-repo assets can be resolved via GitHub REST API.
-pub fn parse_kotha_github_release_download(url: &str) -> Option<(String, String)> {
-    const PREFIX: &str = "https://github.com/enjin037/kotha-rust/releases/download/";
-    let rest = url.strip_prefix(PREFIX)?;
-    let (tag, asset) = rest.split_once('/')?;
-    let asset_clean = asset.split(['?', '#']).next().unwrap_or(asset);
-    if tag.is_empty() || asset_clean.is_empty() || asset_clean.contains('/') {
-        return None;
-    }
-    Some((tag.to_string(), asset_clean.to_string()))
-}
-
 fn default_supports_timestamps_for_role(role: ModelRole) -> bool {
     !matches!(role, ModelRole::BanglaOnly)
 }
@@ -672,10 +658,6 @@ where
         "{slug_prefix}-{}",
         safe_filename_from_url(&normalized_url, "model.bin")
     );
-    let client = reqwest::Client::builder()
-        .user_agent("kotha/0.6")
-        .build()
-        .map_err(|err| format!("failed to build download client: {err}"))?;
 
     let expects_gguf = normalized_url.to_ascii_lowercase().contains(".gguf");
     let needs_runtime =
@@ -686,7 +668,6 @@ where
 
     let cb0 = on_progress.clone();
     let primary_path = download_url_to_file_validated(
-        &client,
         &custom_dir,
         &id,
         &primary_name,
@@ -721,7 +702,6 @@ where
         );
         let cb1 = on_progress.clone();
         let mm_file = match download_url_to_file_validated(
-            &client,
             &custom_dir,
             &id,
             &mm_name,
@@ -1094,62 +1074,7 @@ pub fn delete_model(data_dir: &Path, model_id: &str) -> Result<(), String> {
     Ok(())
 }
 
-async fn resolve_authenticated_github_asset_request(
-    client: &reqwest::Client,
-    url: &str,
-) -> (String, Option<String>, bool) {
-    let is_kotha_gh_download = parse_kotha_github_release_download(url);
-    let is_kotha_gh_api_asset =
-        url.starts_with("https://api.github.com/repos/enjin037/kotha-rust/releases/assets/");
-
-    if !is_kotha_gh_api_asset && is_kotha_gh_download.is_none() {
-        return (url.to_string(), None, false);
-    }
-
-    let Some(token) = updater::resolve_github_token() else {
-        return (url.to_string(), None, false);
-    };
-
-    if is_kotha_gh_api_asset {
-        return (url.to_string(), Some(token), true);
-    }
-
-    if let Some((tag, asset_name)) = is_kotha_gh_download {
-        let release_api = format!(
-            "https://api.github.com/repos/enjin037/kotha-rust/releases/tags/{tag}"
-        );
-        if let Ok(resp) = client
-            .get(&release_api)
-            .header("Accept", "application/vnd.github+json")
-            .header("Authorization", format!("Bearer {token}"))
-            .send()
-            .await
-        {
-            if resp.status().is_success() {
-                if let Ok(val) = resp.json::<serde_json::Value>().await {
-                    if let Some(assets) = val.get("assets").and_then(|v| v.as_array()) {
-                        for asset in assets {
-                            let name_matches = asset
-                                .get("name")
-                                .and_then(|v| v.as_str())
-                                .is_some_and(|n| n == asset_name);
-                            if name_matches {
-                                if let Some(api_url) = asset.get("url").and_then(|v| v.as_str()) {
-                                    return (api_url.to_string(), Some(token), true);
-                                }
-                            }
-                        }
-                    }
-                }
-            }
-        }
-    }
-
-    (url.to_string(), None, false)
-}
-
 async fn download_url_to_file_validated<F>(
-    client: &reqwest::Client,
     dir: &Path,
     model_id: &str,
     filename: &str,
@@ -1160,113 +1085,25 @@ where
     F: Fn(ModelDownloadProgress) + Send + Sync + 'static,
 {
     let final_path = dir.join(filename);
-    let part_path = dir.join(format!("{filename}.part"));
+    let model_id_owned = model_id.to_string();
+    let opts = DownloadOptions::default()
+        .with_github_release_auth(true)
+        .with_context_label(format!("Model download ({filename})"))
+        .with_header_validator(|header| validate_model_header_bytes(header).map(|_| ()));
 
-    let (resolved_url, gh_token, is_api_asset) =
-        resolve_authenticated_github_asset_request(client, url).await;
-
-    let mut req = client.get(&resolved_url);
-    if is_api_asset {
-        req = req.header("Accept", "application/octet-stream");
-    }
-    if let Some(ref tok) = gh_token {
-        req = req.header("Authorization", format!("Bearer {tok}"));
-    }
-
-    let response = req
-        .send()
-        .await
-        .map_err(|err| format!("Model download request failed ({filename}): {err}"))?;
-
-    if !response.status().is_success() {
-        return Err(format!(
-            "Model download failed ({filename}) with HTTP {}",
-            response.status()
-        ));
-    }
-
-    let total_bytes = response.content_length();
-    let mut file = File::create(&part_path)
-        .map_err(|err| format!("Failed to create {}: {err}", part_path.display()))?;
-
-    let mut stream = response.bytes_stream();
-    let mut downloaded: u64 = 0;
-    let mut last_percent: Option<u8> = None;
-    let mut header_buf: Vec<u8> = Vec::with_capacity(16);
-    let mut header_validated = false;
-
-    while let Some(chunk_res) = stream.next().await {
-        let chunk = chunk_res.map_err(|err| {
-            let _ = fs::remove_file(&part_path);
-            format!("Download stream error: {err}")
-        })?;
-
-        // Fail fast on the first chunk(s) so HTML 404 pages or CTranslate2 binaries
-        // abort in < 1 KB instead of downloading gigabytes first.
-        if !header_validated {
-            let need = 16usize.saturating_sub(header_buf.len());
-            header_buf.extend_from_slice(&chunk[..chunk.len().min(need)]);
-            if header_buf.len() >= 16 || (total_bytes.is_some_and(|t| t <= header_buf.len() as u64))
-            {
-                if let Err(err) = validate_model_header_bytes(&header_buf) {
-                    drop(file);
-                    let _ = fs::remove_file(&part_path);
-                    return Err(err);
-                }
-                header_validated = true;
-            }
-        }
-
-        file.write_all(&chunk).map_err(|err| {
-            let _ = fs::remove_file(&part_path);
-            format!("Failed writing model data: {err}")
-        })?;
-        downloaded += chunk.len() as u64;
-
-        let percent = total_bytes
-            .filter(|&t| t > 0)
-            .map(|t| ((downloaded.saturating_mul(100)) / t).min(100) as u8);
-
-        if percent != last_percent || downloaded == total_bytes.unwrap_or(0) {
-            last_percent = percent;
+    ArtifactDownloader::shared()
+        .download_to_file(url, &final_path, opts, move |p| {
             on_progress(ModelDownloadProgress {
-                model_id: model_id.to_string(),
-                downloaded_bytes: downloaded,
-                total_bytes,
-                percent,
+                model_id: model_id_owned.clone(),
+                downloaded_bytes: p.downloaded_bytes,
+                total_bytes: p.total_bytes,
+                percent: p.percent,
             });
-        }
-    }
-
-    file.flush().map_err(|err| {
-        let _ = fs::remove_file(&part_path);
-        format!("Failed flushing model file: {err}")
-    })?;
-    drop(file);
-
-    if !header_validated {
-        if let Err(err) = validate_model_header(&part_path) {
-            let _ = fs::remove_file(&part_path);
-            return Err(err);
-        }
-    }
-
-    if final_path.exists() {
-        let _ = fs::remove_file(&final_path);
-    }
-    fs::rename(&part_path, &final_path).map_err(|err| {
-        let _ = fs::remove_file(&part_path);
-        format!(
-            "Failed finalizing downloaded model {}: {err}",
-            final_path.display()
-        )
-    })?;
-
-    Ok(final_path)
+        })
+        .await
 }
 
 async fn download_single_artifact<F>(
-    client: &reqwest::Client,
     dir: &Path,
     model_id: &str,
     artifact: &ArtifactSpec,
@@ -1280,15 +1117,8 @@ where
         return Ok(final_path);
     }
 
-    download_url_to_file_validated(
-        client,
-        dir,
-        model_id,
-        artifact.filename,
-        artifact.url,
-        on_progress,
-    )
-    .await
+    download_url_to_file_validated(dir, model_id, artifact.filename, artifact.url, on_progress)
+        .await
 }
 
 pub async fn download_model<F>(
@@ -1340,15 +1170,10 @@ where
         completed_steps += 1;
     }
 
-    let client = reqwest::Client::builder()
-        .user_agent("kotha/0.6")
-        .build()
-        .map_err(|err| format!("Failed to build download client: {err}"))?;
-
     for artifact in missing_artifacts {
         let cb = on_progress.clone();
         let step_base = completed_steps;
-        download_single_artifact(&client, &dir, model_id, artifact, &move |mut p| {
+        download_single_artifact(&dir, model_id, artifact, &move |mut p| {
             if let Some(step_pct) = p.percent {
                 let agg_pct = ((step_base * 100 + step_pct as usize) / total_steps).min(100) as u8;
                 p.percent = Some(agg_pct);
@@ -1365,6 +1190,7 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::downloader::parse_kotha_github_release_download;
     use std::time::{SystemTime, UNIX_EPOCH};
 
     fn unique_temp_dir(name: &str) -> PathBuf {

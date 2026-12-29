@@ -1,11 +1,14 @@
 use crate::dictation_policy::{style_and_cursor_directives, CursorAppCategory};
+use crate::downloader::{ArtifactDownloader, DownloadOptions};
 use crate::settings::{GpuBackend, OutputStyle};
-use crate::whisper_worker::WorkerStatusInfo;
+use crate::worker_runtime::{
+    open_rolling_worker_log, LlamaLaunchError, LlamaLaunchMode, LlamaProcess, LlamaProcessAdapter,
+    LlamaServerConfig, RuntimeFuture,
+};
 use base64::engine::general_purpose::STANDARD as BASE64;
 use base64::Engine;
-use futures_util::StreamExt;
 use serde::Deserialize;
-use std::fs::{self, File, OpenOptions};
+use std::fs::{self, File};
 use std::io::{self, Write};
 use std::net::TcpListener;
 use std::path::{Path, PathBuf};
@@ -46,13 +49,6 @@ const INFERENCE_TIMEOUT: Duration = Duration::from_secs(45);
 const MMPROJ_OFFLOAD_MIN_FREE_MIB: u64 = 6656;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-struct LlamaServerConfig {
-    backend: GpuBackend,
-    model_path: PathBuf,
-    mmproj_path: Option<PathBuf>,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
 struct DetectedGpuDevice {
     id: String,
     name: String,
@@ -60,25 +56,13 @@ struct DetectedGpuDevice {
     is_discrete: bool,
 }
 
-struct RunningLlamaServer {
-    child: Child,
+pub struct RealLlamaProcess {
+    child: Mutex<Option<Child>>,
     port: u16,
     device: String,
-    config: LlamaServerConfig,
-    last_used: Instant,
 }
 
-impl RunningLlamaServer {
-    fn shutdown(mut self) {
-        let _ = self.child.kill();
-        let _ = self.child.wait();
-    }
-}
-
-#[derive(Clone, Default)]
-pub struct LlamaWorkerManager {
-    inner: Arc<Mutex<Option<RunningLlamaServer>>>,
-}
+pub struct RealLlamaProcessAdapter;
 
 pub fn llama_runtime_dir(data_dir: &Path, backend: GpuBackend) -> PathBuf {
     let sub = match backend {
@@ -205,50 +189,16 @@ fn extract_runtime_zips(zip_paths: &[&Path], dest_dir: &Path) -> Result<PathBuf,
     Ok(server_to)
 }
 
-async fn download_zip_to<F>(
-    client: &reqwest::Client,
-    url: &str,
-    dest_path: &Path,
-    on_progress: &F,
-) -> Result<(), String>
+async fn download_zip_to<F>(url: &str, dest_path: &Path, on_progress: &F) -> Result<(), String>
 where
     F: Fn(u64, Option<u64>) + Send + Sync,
 {
-    let response = client
-        .get(url)
-        .send()
-        .await
-        .map_err(|err| format!("llama-server runtime download failed: {err}"))?;
-
-    if !response.status().is_success() {
-        return Err(format!(
-            "llama-server runtime download failed with HTTP {}",
-            response.status()
-        ));
-    }
-
-    let total_bytes = response.content_length();
-    let mut file = File::create(dest_path)
-        .map_err(|err| format!("Failed creating {}: {err}", dest_path.display()))?;
-
-    let mut stream = response.bytes_stream();
-    let mut downloaded: u64 = 0;
-    let mut last_percent: Option<u8> = None;
-    while let Some(chunk_res) = stream.next().await {
-        let chunk = chunk_res.map_err(|err| format!("llama-server download stream error: {err}"))?;
-        file.write_all(&chunk)
-            .map_err(|err| format!("Failed writing llama-server zip: {err}"))?;
-        downloaded += chunk.len() as u64;
-        let percent = total_bytes
-            .filter(|&t| t > 0)
-            .map(|t| ((downloaded.saturating_mul(100)) / t).min(100) as u8);
-        if percent != last_percent || downloaded == total_bytes.unwrap_or(0) {
-            last_percent = percent;
-            on_progress(downloaded, total_bytes);
-        }
-    }
-    file.flush()
-        .map_err(|err| format!("Failed flushing llama-server zip: {err}"))?;
+    let opts = DownloadOptions::default().with_context_label("llama-server runtime download");
+    ArtifactDownloader::shared()
+        .download_to_file(url, dest_path, opts, |p| {
+            on_progress(p.downloaded_bytes, p.total_bytes);
+        })
+        .await?;
     Ok(())
 }
 
@@ -269,27 +219,25 @@ where
     fs::create_dir_all(&runtime_dir)
         .map_err(|err| format!("Failed creating runtime dir {}: {err}", runtime_dir.display()))?;
 
-    let client = reqwest::Client::builder()
-        .user_agent("kotha/0.4")
-        .build()
-        .map_err(|err| format!("Failed to build llama runtime download client: {err}"))?;
-
     match backend {
         GpuBackend::Vulkan => {
             let zip_path =
-                runtime_dir.join(format!("llama-{LLAMA_CPP_RELEASE_TAG}-win-vulkan-x64.zip.part"));
-            download_zip_to(&client, LLAMA_CPP_WIN_VULKAN_URL, &zip_path, &on_progress).await?;
+                runtime_dir.join(format!("llama-{LLAMA_CPP_RELEASE_TAG}-win-vulkan-x64.zip"));
+            download_zip_to(LLAMA_CPP_WIN_VULKAN_URL, &zip_path, &on_progress).await?;
             let extract_res = extract_runtime_zips(&[zip_path.as_path()], &runtime_dir);
             let _ = fs::remove_file(&zip_path);
             extract_res
         }
         GpuBackend::Cuda => {
             let cudart_zip =
-                runtime_dir.join(format!("cudart-{LLAMA_CPP_RELEASE_TAG}-win-cuda-12.4.zip.part"));
+                runtime_dir.join(format!("cudart-{LLAMA_CPP_RELEASE_TAG}-win-cuda-12.4.zip"));
             let server_zip =
-                runtime_dir.join(format!("llama-{LLAMA_CPP_RELEASE_TAG}-win-cuda-12.4.zip.part"));
-            download_zip_to(&client, LLAMA_CPP_WIN_CUDART_URL, &cudart_zip, &on_progress).await?;
-            download_zip_to(&client, LLAMA_CPP_WIN_CUDA_URL, &server_zip, &on_progress).await?;
+                runtime_dir.join(format!("llama-{LLAMA_CPP_RELEASE_TAG}-win-cuda-12.4.zip"));
+            download_zip_to(LLAMA_CPP_WIN_CUDART_URL, &cudart_zip, &on_progress).await?;
+            if let Err(err) = download_zip_to(LLAMA_CPP_WIN_CUDA_URL, &server_zip, &on_progress).await {
+                let _ = fs::remove_file(&cudart_zip);
+                return Err(err);
+            }
             let extract_res =
                 extract_runtime_zips(&[cudart_zip.as_path(), server_zip.as_path()], &runtime_dir);
             let _ = fs::remove_file(&cudart_zip);
@@ -413,7 +361,7 @@ pub fn build_gemma4_audio_prompt(
     instruction
 }
 
-fn build_gemma4_audio_payload(
+pub(crate) fn build_gemma4_audio_payload(
     wav_bytes: &[u8],
     custom_vocabulary: &[String],
     output_style: OutputStyle,
@@ -457,7 +405,7 @@ fn trim_prefix_output(s: &str) -> &str {
         .trim()
 }
 
-fn clean_llm_output(raw: &str, normalize_nfc: bool) -> String {
+pub(crate) fn clean_llm_output(raw: &str, normalize_nfc: bool) -> String {
     let mut text = raw.trim().to_string();
     for (open, close) in [("<think>", "</think>"), ("<thought>", "</thought>")] {
         while let Some(start) = text.find(open) {
@@ -493,350 +441,235 @@ struct ChatMessage {
     content: Option<String>,
 }
 
-impl LlamaWorkerManager {
-    pub fn new() -> Self {
-        Self::default()
+fn resolve_llama_binary(
+    data_dir: &Path,
+    backend: GpuBackend,
+) -> Result<(PathBuf, GpuBackend), String> {
+    if let Some(bin) = llama_server_binary(data_dir, backend) {
+        return Ok((bin, backend));
     }
-
-    pub fn status(&self) -> WorkerStatusInfo {
-        let guard = self.inner.lock().expect("llama worker mutex poisoned");
-        match guard.as_ref() {
-            Some(w) => WorkerStatusInfo {
-                running: true,
-                device: Some(format!("{} · llama", w.device)),
-                model_path: Some(w.config.model_path.display().to_string()),
-            },
-            None => WorkerStatusInfo {
-                running: false,
-                device: None,
-                model_path: None,
-            },
+    if backend == GpuBackend::Cuda {
+        if let Some(vk_bin) = llama_server_binary(data_dir, GpuBackend::Vulkan) {
+            return Ok((vk_bin, GpuBackend::Vulkan));
         }
+        return Err(
+            "llama-server CUDA runtime is not installed yet. Re-download this Model Profile in Settings to install CUDA."
+                .to_string(),
+        );
     }
+    Err(
+        "llama-server Vulkan runtime is not installed yet. Download this Model Profile in Settings first."
+            .to_string(),
+    )
+}
 
-    pub fn unload(&self) {
-        let server = {
-            let mut guard = self.inner.lock().expect("llama worker mutex poisoned");
-            guard.take()
-        };
-        if let Some(s) = server {
-            s.shutdown();
-            eprintln!("[kotha LLM Worker] Unloaded llama-server (0 MB VRAM).");
-        }
-    }
+async fn spawn_and_wait_ready(
+    data_dir: &Path,
+    server_bin: &Path,
+    config: &LlamaServerConfig,
+    gpu_layers: u32,
+    gpu_device: Option<&DetectedGpuDevice>,
+) -> Result<(Child, u16), String> {
+    let port = allocate_ephemeral_port()?;
 
-    pub fn unload_if_idle(&self, idle_timeout: Duration) -> bool {
-        let server = {
-            let mut guard = self.inner.lock().expect("llama worker mutex poisoned");
-            let should_unload = guard
-                .as_ref()
-                .is_some_and(|w| w.last_used.elapsed() >= idle_timeout);
-            if should_unload {
-                guard.take()
-            } else {
-                None
-            }
-        };
-        if let Some(s) = server {
-            s.shutdown();
-            eprintln!(
-                "[kotha LLM Worker] Idle timeout ({}s) reached — terminated llama-server for 0 MB VRAM D3cold sleep.",
-                idle_timeout.as_secs()
-            );
-            return true;
-        }
-        false
-    }
+    let mut cmd = Command::new(server_bin);
+    cmd.arg("--model")
+        .arg(&config.model_path)
+        .arg("--host")
+        .arg("127.0.0.1")
+        .arg("--port")
+        .arg(port.to_string())
+        .arg("--parallel")
+        .arg("1")
+        .arg("--ctx-size")
+        .arg("1024")
+        .arg("--cache-type-k")
+        .arg("q8_0")
+        .arg("--cache-type-v")
+        .arg("q8_0")
+        .arg("--flash-attn")
+        .arg("on")
+        .arg("--n-gpu-layers")
+        .arg(gpu_layers.to_string())
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(open_rolling_worker_log(data_dir, "llama-worker.log"));
 
-    const WORKER_LOG_MAX_BYTES: u64 = 5 * 1024 * 1024;
-
-    fn open_rolling_worker_log(data_dir: &Path) -> Stdio {
-        let logs_dir = data_dir.join("logs");
-        if fs::create_dir_all(&logs_dir).is_err() {
-            return Stdio::inherit();
-        }
-        let log_path = logs_dir.join("llama-worker.log");
-        let truncate =
-            fs::metadata(&log_path).is_ok_and(|m| m.len() >= Self::WORKER_LOG_MAX_BYTES);
-        let file_res = if truncate {
-            OpenOptions::new()
-                .create(true)
-                .write(true)
-                .truncate(true)
-                .open(&log_path)
-        } else {
-            OpenOptions::new()
-                .create(true)
-                .append(true)
-                .open(&log_path)
-        };
-        file_res.map(Stdio::from).unwrap_or_else(|_| Stdio::inherit())
-    }
-
-    async fn spawn_and_wait_ready(
-        data_dir: &Path,
-        server_bin: &Path,
-        config: &LlamaServerConfig,
-        gpu_layers: u32,
-        gpu_device: Option<&DetectedGpuDevice>,
-    ) -> Result<(Child, u16), String> {
-        let port = allocate_ephemeral_port()?;
-
-        let mut cmd = Command::new(server_bin);
-        cmd.arg("--model")
-            .arg(&config.model_path)
-            .arg("--host")
-            .arg("127.0.0.1")
-            .arg("--port")
-            .arg(port.to_string())
-            .arg("--parallel")
-            .arg("1")
-            .arg("--ctx-size")
-            .arg("1024")
-            .arg("--cache-type-k")
-            .arg("q8_0")
-            .arg("--cache-type-v")
-            .arg("q8_0")
-            .arg("--flash-attn")
-            .arg("on")
-            .arg("--n-gpu-layers")
-            .arg(gpu_layers.to_string())
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Self::open_rolling_worker_log(data_dir));
-
-        if gpu_layers > 0 {
-            if let Some(dev) = gpu_device {
-                cmd.arg("--device").arg(&dev.id);
-            }
-        }
-
-        if let Some(mmproj) = &config.mmproj_path {
-            cmd.arg("--mmproj").arg(mmproj);
-            // Keep mmproj on CPU on <=6.5 GiB free VRAM GPUs (e.g. RTX 3060 6 GB) to prevent slow Vulkan/CUDA spillover.
-            let should_skip_mmproj_gpu = gpu_layers == 0
-                || gpu_device.is_some_and(|d| d.free_mib > 0 && d.free_mib <= MMPROJ_OFFLOAD_MIN_FREE_MIB);
-            if should_skip_mmproj_gpu {
-                cmd.arg("--no-mmproj-offload");
-            }
-        }
-
-        #[cfg(windows)]
-        cmd.creation_flags(CREATE_NO_WINDOW);
-
-        let mut child = cmd
-            .spawn()
-            .map_err(|err| format!("Failed spawning {}: {err}", server_bin.display()))?;
-
-        let client = shared_llama_http_client();
-        let health_url = format!("http://127.0.0.1:{port}/health");
-        let deadline = Instant::now() + HEALTH_POLL_TIMEOUT;
-
-        loop {
-            if let Ok(Some(exit_status)) = child.try_wait() {
-                return Err(format!(
-                    "llama-server exited early ({exit_status}) while loading {}.",
-                    config.model_path.display()
-                ));
-            }
-            if let Ok(resp) = client
-                .get(&health_url)
-                .timeout(Duration::from_secs(2))
-                .send()
-                .await
-            {
-                if resp.status().is_success() {
-                    return Ok((child, port));
-                }
-            }
-            if Instant::now() >= deadline {
-                let _ = child.kill();
-                let _ = child.wait();
-                return Err("Timed out waiting for llama-server to become ready.".to_string());
-            }
-            tokio::time::sleep(Duration::from_millis(150)).await;
+    if gpu_layers > 0 {
+        if let Some(dev) = gpu_device {
+            cmd.arg("--device").arg(&dev.id);
         }
     }
 
-    async fn ensure_server(
-        &self,
-        data_dir: &Path,
-        config: LlamaServerConfig,
-    ) -> Result<(u16, String), String> {
-        {
-            let mut guard = self.inner.lock().expect("llama worker mutex poisoned");
-            if let Some(running) = guard.as_mut() {
-                let alive = running.child.try_wait().ok().flatten().is_none();
-                if alive && running.config == config {
-                    running.last_used = Instant::now();
-                    return Ok((running.port, running.device.clone()));
-                }
-                if let Some(old) = guard.take() {
-                    old.shutdown();
-                }
-            }
+    if let Some(mmproj) = &config.mmproj_path {
+        cmd.arg("--mmproj").arg(mmproj);
+        // Keep mmproj on CPU on <=6.5 GiB free VRAM GPUs (e.g. RTX 3060 6 GB) to prevent slow Vulkan/CUDA spillover.
+        let should_skip_mmproj_gpu = gpu_layers == 0
+            || gpu_device
+                .is_some_and(|d| d.free_mib > 0 && d.free_mib <= MMPROJ_OFFLOAD_MIN_FREE_MIB);
+        if should_skip_mmproj_gpu {
+            cmd.arg("--no-mmproj-offload");
         }
-
-        let (server_bin, active_backend) =
-            if let Some(bin) = llama_server_binary(data_dir, config.backend) {
-                (bin, config.backend)
-            } else if config.backend == GpuBackend::Cuda {
-                if let Some(vk_bin) = llama_server_binary(data_dir, GpuBackend::Vulkan) {
-                    (vk_bin, GpuBackend::Vulkan)
-                } else {
-                    return Err(
-                        "llama-server CUDA runtime is not installed yet. Re-download this Model Profile in Settings to install CUDA."
-                            .to_string(),
-                    );
-                }
-            } else {
-                return Err(
-                    "llama-server Vulkan runtime is not installed yet. Download this Model Profile in Settings first."
-                        .to_string(),
-                );
-            };
-
-        let detected_gpu = detect_best_gpu_device(&server_bin);
-        if let Some(ref gpu) = detected_gpu {
-            eprintln!(
-                "[kotha LLM Worker] Selected {} ({}, {} MiB free).",
-                gpu.id, gpu.name, gpu.free_mib
-            );
-        }
-
-        let backend_label = match active_backend {
-            GpuBackend::Vulkan => "vulkan",
-            GpuBackend::Cuda => "cuda",
-        };
-
-        // Try GPU offload first; fall back non-mutatingly to CPU if GPU init/VRAM fails.
-        let (child, port, device) = match Self::spawn_and_wait_ready(
-            data_dir,
-            &server_bin,
-            &config,
-            99,
-            detected_gpu.as_ref(),
-        )
-        .await
-        {
-            Ok((child, port)) => (child, port, backend_label.to_string()),
-            Err(gpu_err) => {
-                eprintln!(
-                    "[kotha LLM Worker] {backend_label} startup failed ({gpu_err}); retrying on CPU..."
-                );
-                let (child, port) =
-                    Self::spawn_and_wait_ready(data_dir, &server_bin, &config, 0, None)
-                        .await
-                        .map_err(|cpu_err| {
-                            format!(
-                                "llama-server failed on {backend_label} ({gpu_err}) and CPU ({cpu_err})"
-                            )
-                        })?;
-                (child, port, "cpu".to_string())
-            }
-        };
-
-        let mut guard = self.inner.lock().expect("llama worker mutex poisoned");
-        if let Some(old) = guard.take() {
-            old.shutdown();
-        }
-        *guard = Some(RunningLlamaServer {
-            child,
-            port,
-            device: device.clone(),
-            config,
-            last_used: Instant::now(),
-        });
-        Ok((port, device))
     }
 
-    /// Pre-warm `llama-server` asynchronously while the user speaks so stop latency is minimal.
-    pub async fn prewarm(
-        &self,
-        data_dir: &Path,
-        backend: GpuBackend,
-        model_path: &Path,
-        mmproj_path: Option<&Path>,
-    ) {
-        let _ = self
-            .ensure_server(
-                data_dir,
-                LlamaServerConfig {
-                    backend,
-                    model_path: model_path.to_path_buf(),
-                    mmproj_path: mmproj_path.map(Path::to_path_buf),
-                },
-            )
-            .await;
-    }
+    #[cfg(windows)]
+    cmd.creation_flags(CREATE_NO_WINDOW);
 
-    async fn post_completion(
-        &self,
-        port: u16,
-        payload: &serde_json::Value,
-    ) -> Result<String, String> {
-        let client = shared_llama_http_client();
-        let url = format!("http://127.0.0.1:{port}/v1/chat/completions");
+    let mut child = cmd
+        .spawn()
+        .map_err(|err| format!("Failed spawning {}: {err}", server_bin.display()))?;
 
-        let resp = client
-            .post(&url)
-            .timeout(INFERENCE_TIMEOUT)
-            .json(payload)
+    let client = shared_llama_http_client();
+    let health_url = format!("http://127.0.0.1:{port}/health");
+    let deadline = Instant::now() + HEALTH_POLL_TIMEOUT;
+
+    loop {
+        if let Ok(Some(exit_status)) = child.try_wait() {
+            return Err(format!(
+                "llama-server exited early ({exit_status}) while loading {}.",
+                config.model_path.display()
+            ));
+        }
+        if let Ok(resp) = client
+            .get(&health_url)
+            .timeout(Duration::from_secs(2))
             .send()
             .await
-            .map_err(|err| format!("llama-server request failed: {err}"))?;
-
-        if !resp.status().is_success() {
-            let status = resp.status();
-            let body = resp.text().await.unwrap_or_default();
-            return Err(format!("llama-server returned HTTP {status}: {body}"));
+        {
+            if resp.status().is_success() {
+                return Ok((child, port));
+            }
         }
-
-        let parsed: ChatCompletionResponse = resp
-            .json()
-            .await
-            .map_err(|err| format!("Failed parsing llama-server response: {err}"))?;
-
-        let mut guard = self.inner.lock().expect("llama worker mutex poisoned");
-        if let Some(running) = guard.as_mut() {
-            running.last_used = Instant::now();
+        if Instant::now() >= deadline {
+            let _ = child.kill();
+            let _ = child.wait();
+            return Err("Timed out waiting for llama-server to become ready.".to_string());
         }
+        tokio::time::sleep(Duration::from_millis(150)).await;
+    }
+}
 
-        let text = parsed
-            .choices
-            .into_iter()
-            .next()
-            .and_then(|c| c.message.content)
-            .unwrap_or_default();
-        Ok(text)
+impl LlamaProcessAdapter for RealLlamaProcessAdapter {
+    fn launch<'a>(
+        &'a self,
+        data_dir: &'a Path,
+        config: &'a LlamaServerConfig,
+        mode: LlamaLaunchMode,
+    ) -> RuntimeFuture<'a, Result<Arc<dyn LlamaProcess>, LlamaLaunchError>> {
+        Box::pin(async move {
+            let (server_bin, active_backend) =
+                resolve_llama_binary(data_dir, config.backend).map_err(LlamaLaunchError::Fatal)?;
+
+            match mode {
+                LlamaLaunchMode::Gpu => {
+                    let detected_gpu = detect_best_gpu_device(&server_bin);
+                    if let Some(ref gpu) = detected_gpu {
+                        eprintln!(
+                            "[kotha LLM Worker] Selected {} ({}, {} MiB free).",
+                            gpu.id, gpu.name, gpu.free_mib
+                        );
+                    }
+                    let backend_label = match active_backend {
+                        GpuBackend::Vulkan => "vulkan",
+                        GpuBackend::Cuda => "cuda",
+                    };
+                    let (child, port) = spawn_and_wait_ready(
+                        data_dir,
+                        &server_bin,
+                        config,
+                        99,
+                        detected_gpu.as_ref(),
+                    )
+                    .await
+                    .map_err(LlamaLaunchError::GpuInitFailed)?;
+
+                    Ok(Arc::new(RealLlamaProcess {
+                        child: Mutex::new(Some(child)),
+                        port,
+                        device: backend_label.to_string(),
+                    }) as Arc<dyn LlamaProcess>)
+                }
+                LlamaLaunchMode::CpuFallback => {
+                    let (child, port) =
+                        spawn_and_wait_ready(data_dir, &server_bin, config, 0, None)
+                            .await
+                            .map_err(LlamaLaunchError::Fatal)?;
+                    Ok(Arc::new(RealLlamaProcess {
+                        child: Mutex::new(Some(child)),
+                        port,
+                        device: "cpu".to_string(),
+                    }) as Arc<dyn LlamaProcess>)
+                }
+            }
+        })
+    }
+}
+
+impl LlamaProcess for RealLlamaProcess {
+    fn device(&self) -> &str {
+        &self.device
     }
 
-    pub async fn transcribe_gemma4_audio(
-        &self,
-        req: Gemma4AudioRequest<'_>,
-    ) -> Result<(String, String), String> {
-        let (port, device) = self
-            .ensure_server(
-                req.data_dir,
-                LlamaServerConfig {
-                    backend: req.backend,
-                    model_path: req.model_path.to_path_buf(),
-                    mmproj_path: Some(req.mmproj_path.to_path_buf()),
-                },
-            )
-            .await?;
+    fn is_alive(&self) -> bool {
+        let mut guard = self.child.lock().expect("llama child mutex poisoned");
+        guard
+            .as_mut()
+            .is_some_and(|c| c.try_wait().ok().flatten().is_none())
+    }
 
-        let payload = build_gemma4_audio_payload(
-            req.wav_bytes,
-            req.custom_vocabulary,
-            req.output_style,
-            req.cursor_category,
-        );
-        let raw = self.post_completion(port, &payload).await?;
-        Ok((
-            clean_llm_output(&raw, req.normalize_nfc),
-            format!("{device} · gemma-4-e2b"),
-        ))
+    fn complete<'a>(
+        &'a self,
+        payload: serde_json::Value,
+    ) -> RuntimeFuture<'a, Result<String, String>> {
+        let port = self.port;
+        Box::pin(async move {
+            let client = shared_llama_http_client();
+            let url = format!("http://127.0.0.1:{port}/v1/chat/completions");
+
+            let resp = client
+                .post(&url)
+                .timeout(INFERENCE_TIMEOUT)
+                .json(&payload)
+                .send()
+                .await
+                .map_err(|err| format!("llama-server request failed: {err}"))?;
+
+            if !resp.status().is_success() {
+                let status = resp.status();
+                let body = resp.text().await.unwrap_or_default();
+                return Err(format!("llama-server returned HTTP {status}: {body}"));
+            }
+
+            let parsed: ChatCompletionResponse = resp
+                .json()
+                .await
+                .map_err(|err| format!("Failed parsing llama-server response: {err}"))?;
+
+            let text = parsed
+                .choices
+                .into_iter()
+                .next()
+                .and_then(|c| c.message.content)
+                .unwrap_or_default();
+            Ok(text)
+        })
+    }
+
+    fn shutdown(&self) {
+        let child = {
+            let mut guard = self.child.lock().expect("llama child mutex poisoned");
+            guard.take()
+        };
+        if let Some(mut c) = child {
+            let _ = c.kill();
+            let _ = c.wait();
+        }
+    }
+}
+
+impl Drop for RealLlamaProcess {
+    fn drop(&mut self) {
+        self.shutdown();
     }
 }
 
@@ -950,14 +783,5 @@ Available devices:
             true,
         );
         assert_eq!(out, "আজকের deployment টা production এ য় push করেছি।");
-    }
-
-    #[test]
-    fn fresh_llama_manager_reports_unloaded_status() {
-        let mgr = LlamaWorkerManager::new();
-        let st = mgr.status();
-        assert!(!st.running);
-        assert!(st.device.is_none());
-        assert!(!mgr.unload_if_idle(Duration::from_secs(300)));
     }
 }
