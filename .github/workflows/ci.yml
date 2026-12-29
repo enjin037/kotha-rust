@@ -27,6 +27,7 @@ jobs:
       - run: npm run test:models
       - run: npm run check:models
       - run: npm run test:ui
+      - run: npm run test:bridge
 
   rust-tests:
     name: Rust Tests (Vulkan + sherpa-onnx)

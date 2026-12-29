@@ -1,13 +1,12 @@
-import { useEffect, useRef, useState } from "react";
-import { invoke } from "@tauri-apps/api/core";
-import { listen } from "@tauri-apps/api/event";
-import { getCurrentWindow } from "@tauri-apps/api/window";
+import { useEffect, useState } from "react";
 import pkg from "../package.json";
+import { KothaBridgeProvider, useKothaBridge, useKothaSnapshot } from "./bridgeContext";
 import { DictationView } from "./components/DictationView";
 import { DismissIcon, MaximizeIcon, MinimizeIcon, MoonIcon, SunIcon } from "./components/Icons";
 import { InfoBar } from "./components/InfoBar";
 import { MeetingsView } from "./components/MeetingsView";
 import { SettingsView } from "./components/SettingsView";
+import { createTauriBridge } from "./tauriTransport";
 import {
   applyBodyFont,
   getResolvedTheme,
@@ -15,22 +14,7 @@ import {
   subscribeSystemAndStorageTheme,
   type ThemeChoice,
 } from "./theme";
-import type {
-  AppSettings,
-  CustomLocalImportRequest,
-  CustomUrlImportRequest,
-  DiarizationDownloadPayload,
-  DiarizationStatus,
-  DictationCompletedPayload,
-  DictationErrorPayload,
-  DictationEventPayload,
-  DictationStatus,
-  EngineKind,
-  ModelCatalogEntry,
-  ModelDownloadProgress,
-  WorkerStatusInfo,
-} from "./types";
-import { DEFAULT_LOCAL_MODEL_ID, formatHotkeyLabel, resolveActiveEngineBadge } from "./utils";
+import { formatHotkeyLabel } from "./utils";
 
 type StageId = "dictation" | "meetings" | "settings";
 
@@ -42,58 +26,19 @@ const STAGE_LABELS: Record<StageId, string> = {
   settings: "settings",
 };
 
-const DEFAULT_SETTINGS: AppSettings = {
-  mode: "auto",
-  customVocabulary: [],
-  hotkey: "Ctrl+Alt+Space",
-  triggerMode: "toggle",
-  autoStopOnPause: false,
-  autoPaste: true,
-  restoreClipboard: true,
-  localModelId: DEFAULT_LOCAL_MODEL_ID,
-  gpuBackend: "vulkan",
-  workerIdleUnloadSecs: 300,
-  outputStyle: "mixedScript",
-  cursorModeEnabled: false,
-  activeVocabPacks: [],
-  batterySaver: false,
-  englishSpellFix: true,
-  phoneticKeyboardEnabled: false,
-  phoneticHotkey: "Ctrl+Alt+B",
-  phoneticPauseInCode: true,
-  phoneticBanglaDigits: true,
-  bodyFontPreset: "jakarta-siliguri",
-  customBodyFont: null,
-  inputDeviceName: null,
-  launchOnLogin: false,
-  meetingCloud: false,
-  meetingDiarize: true,
-  meetingPolish: false,
-  meetingOutputDir: null,
-};
-
-export default function App() {
+function EditorialShell() {
+  const bridge = useKothaBridge();
+  const {
+    bootError,
+    settings,
+    engineFallbackFlashing,
+    fallbackFlashSeq,
+    activeEngine,
+    vramStatusLabel,
+    vramDotClass,
+  } = useKothaSnapshot();
   const [activeStage, setActiveStage] = useState<StageId>("dictation");
   const [theme, setTheme] = useState<ThemeChoice>(getResolvedTheme);
-  const [status, setStatus] = useState<DictationStatus>("idle");
-  const [settings, setSettings] = useState<AppSettings>(DEFAULT_SETTINGS);
-  const [hasApiKey, setHasApiKey] = useState<boolean>(false);
-  const [models, setModels] = useState<ModelCatalogEntry[]>([]);
-  const [downloadProgress, setDownloadProgress] = useState<ModelDownloadProgress | null>(null);
-  const [diarStatus, setDiarStatus] = useState<DiarizationStatus | null>(null);
-  const [diarDownloading, setDiarDownloading] = useState<DiarizationDownloadPayload | null>(null);
-  const [workerStatus, setWorkerStatus] = useState<WorkerStatusInfo>({
-    running: false,
-    device: null,
-    modelPath: null,
-  });
-  const [lastResult, setLastResult] = useState<DictationCompletedPayload | null>(null);
-  const [lastEngineKind, setLastEngineKind] = useState<EngineKind | null>(null);
-  const [completedSeq, setCompletedSeq] = useState<number>(0);
-  const [engineFallbackFlashing, setEngineFallbackFlashing] = useState<boolean>(false);
-  const [dictationError, setDictationError] = useState<string | null>(null);
-  const [bootError, setBootError] = useState<string | null>(null);
-  const fallbackTimerRef = useRef<number | null>(null);
 
   useEffect(() => subscribeSystemAndStorageTheme(setTheme), []);
 
@@ -102,96 +47,11 @@ export default function App() {
   }, [settings.bodyFontPreset, settings.customBodyFont]);
 
   useEffect(() => {
-    const unlisteners: Array<() => void> = [];
-
-    async function hydrate() {
-      try {
-        const [initialStatus, loadedSettings, keyPresent, catalog, worker, diar] =
-          await Promise.all([
-            invoke<DictationStatus>("get_dictation_state"),
-            invoke<AppSettings>("get_settings"),
-            invoke<boolean>("has_api_key"),
-            invoke<ModelCatalogEntry[]>("list_models"),
-            invoke<WorkerStatusInfo>("get_worker_status"),
-            invoke<DiarizationStatus>("get_diarization_status").catch(() => null),
-          ]);
-
-        setStatus(initialStatus);
-        setSettings(loadedSettings);
-        setHasApiKey(keyPresent);
-        setModels(catalog);
-        setWorkerStatus(worker);
-        if (diar) setDiarStatus(diar);
-
-        unlisteners.push(
-          await listen<AppSettings>("settings-changed", (event) => {
-            setSettings((prev) => {
-              if (
-                prev.mode !== event.payload.mode ||
-                prev.gpuBackend !== event.payload.gpuBackend
-              ) {
-                setLastEngineKind(null);
-              }
-              return event.payload;
-            });
-          }),
-          await listen<DictationEventPayload>("dictation-state-changed", (event) => {
-            setStatus(event.payload.status);
-            if (event.payload.status === "listening") {
-              setDictationError(null);
-            }
-          }),
-          await listen<DictationCompletedPayload>("dictation-completed", async (event) => {
-            setLastResult(event.payload);
-            setLastEngineKind(event.payload.engineKind);
-            setCompletedSeq((seq) => seq + 1);
-            setDictationError(null);
-
-            if (event.payload.fallbackUsed) {
-              setEngineFallbackFlashing(false);
-              window.requestAnimationFrame(() => setEngineFallbackFlashing(true));
-              if (fallbackTimerRef.current !== null) {
-                window.clearTimeout(fallbackTimerRef.current);
-              }
-              fallbackTimerRef.current = window.setTimeout(() => {
-                setEngineFallbackFlashing(false);
-                fallbackTimerRef.current = null;
-              }, 1450);
-            }
-
-            const refreshed = await invoke<WorkerStatusInfo>("get_worker_status").catch(
-              () => null,
-            );
-            if (refreshed) setWorkerStatus(refreshed);
-          }),
-          await listen<WorkerStatusInfo>("worker-status-changed", (event) => {
-            setWorkerStatus(event.payload);
-          }),
-          await listen<DictationErrorPayload>("dictation-error", (event) => {
-            setDictationError(event.payload.message.toLowerCase());
-          }),
-          await listen<ModelDownloadProgress>("model-download-progress", (event) => {
-            setDownloadProgress(event.payload);
-          }),
-          await listen<DiarizationDownloadPayload>("diarization-download-progress", (event) => {
-            setDiarDownloading(event.payload);
-          }),
-        );
-      } catch (err) {
-        setBootError(String(err).toLowerCase());
-      }
-    }
-
-    hydrate();
+    void bridge.hydrate();
     return () => {
-      if (fallbackTimerRef.current !== null) {
-        window.clearTimeout(fallbackTimerRef.current);
-      }
-      for (const unlisten of unlisteners) {
-        unlisten();
-      }
+      bridge.dispose();
     };
-  }, []);
+  }, [bridge]);
 
   function stageStateClass(id: StageId): string {
     const activeIdx = STAGE_ORDER.indexOf(activeStage);
@@ -205,139 +65,6 @@ export default function App() {
     setTheme(next);
     persistThemeOverride(next);
   }
-
-  async function handleToggleDictation() {
-    setDictationError(null);
-    const next = await invoke<DictationStatus>("toggle_dictation");
-    setStatus(next);
-  }
-
-  async function handleSaveSettings(next: AppSettings) {
-    const prevBackend = settings.gpuBackend;
-    const prevMode = settings.mode;
-    const saved = await invoke<AppSettings>("save_settings", { newSettings: next });
-    setSettings(saved);
-    if (saved.mode !== prevMode || saved.gpuBackend !== prevBackend) {
-      setLastEngineKind(null);
-    }
-    if (saved.gpuBackend !== prevBackend) {
-      const [refreshedModels, refreshedWorker] = await Promise.all([
-        invoke<ModelCatalogEntry[]>("list_models"),
-        invoke<WorkerStatusInfo>("get_worker_status"),
-      ]);
-      setModels(refreshedModels);
-      setWorkerStatus(refreshedWorker);
-    }
-  }
-
-  async function handleSaveApiKey(apiKey: string) {
-    await invoke("set_api_key", { apiKey });
-    setHasApiKey(true);
-    setLastEngineKind(null);
-    setDictationError(null);
-  }
-
-  async function handleClearApiKey() {
-    await invoke("clear_api_key");
-    setHasApiKey(false);
-    setLastEngineKind(null);
-  }
-
-  async function handleDownloadModel(modelId: string) {
-    setDownloadProgress({ modelId, downloadedBytes: 0, totalBytes: null, percent: 0 });
-    try {
-      const updated = await invoke<ModelCatalogEntry[]>("download_model", { modelId });
-      setModels(updated);
-    } finally {
-      setDownloadProgress(null);
-    }
-  }
-
-  async function handleDeleteModel(modelId: string) {
-    const updated = await invoke<ModelCatalogEntry[]>("delete_model", { modelId });
-    setModels(updated);
-  }
-
-  async function handleImportCustomLocalModel(req: CustomLocalImportRequest): Promise<string> {
-    const [modelId, updated] = await invoke<[string, ModelCatalogEntry[]]>(
-      "import_custom_local_model",
-      { request: req },
-    );
-    setModels(updated);
-    return modelId;
-  }
-
-  async function handleDownloadCustomUrlModel(req: CustomUrlImportRequest): Promise<string> {
-    setDownloadProgress({
-      modelId: "custom-download",
-      downloadedBytes: 0,
-      totalBytes: null,
-      percent: 0,
-    });
-    try {
-      const [modelId, updated] = await invoke<[string, ModelCatalogEntry[]]>(
-        "download_custom_url_model",
-        { request: req },
-      );
-      setModels(updated);
-      return modelId;
-    } finally {
-      setDownloadProgress(null);
-    }
-  }
-
-  async function handleUnloadWorker() {
-    const updated = await invoke<WorkerStatusInfo>("unload_local_worker");
-    setWorkerStatus(updated);
-  }
-
-  async function handleDownloadDiarization() {
-    setDiarDownloading({ label: "starting download…", percent: 0 });
-    try {
-      const updated = await invoke<DiarizationStatus>("download_diarization_models");
-      setDiarStatus(updated);
-    } finally {
-      setDiarDownloading(null);
-    }
-  }
-
-  async function handleWindowAction(action: "minimize" | "maximize" | "hide") {
-    try {
-      const win = getCurrentWindow();
-      if (action === "minimize") await win.minimize();
-      else if (action === "maximize") await win.toggleMaximize();
-      else await win.hide();
-    } catch {
-      // Browser preview outside Tauri
-    }
-  }
-
-  const vramStatusLabel =
-    status === "listening"
-      ? "listening"
-      : status === "transcribing"
-        ? "transcribing…"
-        : workerStatus.running
-          ? `gpu · ${(workerStatus.device ?? "active").toLowerCase()}`
-          : "0 mb vram · idle";
-
-  const vramDotClass =
-    status === "listening"
-      ? "listening"
-      : status === "transcribing"
-        ? "transcribing"
-        : workerStatus.running
-          ? "gpu"
-          : "idle";
-
-  const activeEngine = resolveActiveEngineBadge({
-    mode: settings.mode,
-    gpuBackend: settings.gpuBackend,
-    hasApiKey,
-    workerRunning: workerStatus.running,
-    workerDevice: workerStatus.device,
-    lastEngineKind,
-  });
 
   const activeStageIndex = STAGE_ORDER.indexOf(activeStage);
 
@@ -357,6 +84,7 @@ export default function App() {
             <span>{vramStatusLabel}</span>
           </span>
           <span
+            key={engineFallbackFlashing ? `fallback-${fallbackFlashSeq}` : "engine-idle"}
             className={`dock-engine-badge dock-drag-pass ${
               engineFallbackFlashing ? "is-fallback-flash" : ""
             }`}
@@ -410,7 +138,7 @@ export default function App() {
             <button
               type="button"
               className="win-btn"
-              onClick={() => handleWindowAction("minimize")}
+              onClick={() => void bridge.windowAction("minimize")}
               aria-label="minimize window"
             >
               <MinimizeIcon size={13} />
@@ -418,7 +146,7 @@ export default function App() {
             <button
               type="button"
               className="win-btn"
-              onClick={() => handleWindowAction("maximize")}
+              onClick={() => void bridge.windowAction("maximize")}
               aria-label="maximize or restore window"
             >
               <MaximizeIcon size={12} />
@@ -426,7 +154,7 @@ export default function App() {
             <button
               type="button"
               className="win-btn win-btn-close"
-              onClick={() => handleWindowAction("hide")}
+              onClick={() => void bridge.windowAction("hide")}
               aria-label="hide to system tray"
               title="hide to system tray"
             >
@@ -448,22 +176,10 @@ export default function App() {
                 <InfoBar
                   severity="error"
                   message={`tauri backend unavailable: ${bootError}`}
-                  onDismiss={() => setBootError(null)}
+                  onDismiss={() => bridge.clearBootError()}
                 />
               )}
-              <DictationView
-                status={status}
-                hotkey={settings.hotkey}
-                mode={settings.mode}
-                gpuBackend={settings.gpuBackend}
-                hasApiKey={hasApiKey}
-                lastResult={lastResult}
-                completedSeq={completedSeq}
-                error={dictationError}
-                onDismissError={() => setDictationError(null)}
-                onToggle={handleToggleDictation}
-                onGoToSettings={() => setActiveStage("settings")}
-              />
+              <DictationView onGoToSettings={() => setActiveStage("settings")} />
             </div>
           </div>
         </section>
@@ -475,14 +191,7 @@ export default function App() {
         >
           <div className="stage-scroll-inner stage-centered">
             <div className="stage-container">
-              <MeetingsView
-                settings={settings}
-                hasApiKey={hasApiKey}
-                diarStatus={diarStatus}
-                diarDownloading={diarDownloading}
-                onDownloadDiarization={handleDownloadDiarization}
-                onGoToSettings={() => setActiveStage("settings")}
-              />
+              <MeetingsView onGoToSettings={() => setActiveStage("settings")} />
             </div>
           </div>
         </section>
@@ -494,24 +203,7 @@ export default function App() {
         >
           <div className="stage-scroll-inner">
             <div className="stage-container stage-settings-container">
-              <SettingsView
-                settings={settings}
-                hasApiKey={hasApiKey}
-                models={models}
-                downloadProgress={downloadProgress}
-                workerStatus={workerStatus}
-                diarStatus={diarStatus}
-                diarDownloading={diarDownloading}
-                onSaveSettings={handleSaveSettings}
-                onSaveApiKey={handleSaveApiKey}
-                onClearApiKey={handleClearApiKey}
-                onDownloadModel={handleDownloadModel}
-                onDeleteModel={handleDeleteModel}
-                onImportCustomLocalModel={handleImportCustomLocalModel}
-                onDownloadCustomUrlModel={handleDownloadCustomUrlModel}
-                onUnloadWorker={handleUnloadWorker}
-                onDownloadDiarization={handleDownloadDiarization}
-              />
+              <SettingsView />
 
               <footer className="editorial-footer">
                 <span className="mono-caption">
@@ -527,5 +219,14 @@ export default function App() {
         </section>
       </main>
     </div>
+  );
+}
+
+export default function App() {
+  const [bridge] = useState(() => createTauriBridge());
+  return (
+    <KothaBridgeProvider bridge={bridge}>
+      <EditorialShell />
+    </KothaBridgeProvider>
   );
 }

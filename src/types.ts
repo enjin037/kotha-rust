@@ -174,6 +174,21 @@ export interface MeetingMomentsResult {
   source: string;
 }
 
+export interface VocabPackInfo {
+  id: string;
+  label: string;
+  count: number;
+  hint: string;
+}
+
+export interface TranscriptTurn {
+  index: number;
+  timestamp: string | null;
+  seconds: number | null;
+  speaker: string | null;
+  text: string;
+}
+
 export interface MeetingJobResult {
   outputPath: string;
   polishedPath: string | null;
@@ -183,6 +198,7 @@ export interface MeetingJobResult {
   segmentCount: number;
   mode: string;
   timeline: MeetingSpeakerTimeline;
+  turns: TranscriptTurn[];
 }
 
 export interface UpdateCheckResult {

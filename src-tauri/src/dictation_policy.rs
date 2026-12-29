@@ -1,4 +1,5 @@
 use crate::settings::{AppSettings, OutputStyle, TranscriptionMode};
+use serde::Serialize;
 use std::collections::HashSet;
 
 pub const MAX_VOCABULARY_TERMS: usize = 1000;
@@ -8,6 +9,42 @@ pub struct VocabPack {
     pub id: &'static str,
     pub label: &'static str,
     pub terms: &'static [&'static str],
+}
+
+#[derive(Debug, Clone, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct VocabPackInfo {
+    pub id: String,
+    pub label: String,
+    pub count: usize,
+    pub hint: String,
+}
+
+fn format_vocab_pack_hint(terms: &[&str]) -> String {
+    let preview: Vec<String> = if terms.len() > 8 {
+        terms
+            .iter()
+            .take(5)
+            .chain(terms.iter().rev().take(3).rev())
+            .map(|term| term.to_lowercase())
+            .collect()
+    } else {
+        terms.iter().map(|term| term.to_lowercase()).collect()
+    };
+    preview.join(", ")
+}
+
+/// Expose canonical BD vocabulary pack metadata to the frontend so TS never duplicates it.
+pub fn list_vocab_packs() -> Vec<VocabPackInfo> {
+    VOCAB_PACKS
+        .iter()
+        .map(|pack| VocabPackInfo {
+            id: pack.id.to_string(),
+            label: pack.label.to_string(),
+            count: pack.terms.len(),
+            hint: format_vocab_pack_hint(pack.terms),
+        })
+        .collect()
 }
 
 pub const VOCAB_PACKS: &[VocabPack] = &[
@@ -1031,5 +1068,20 @@ mod tests {
             PowerStatus::default(),
         );
         assert!(clean_plan.needs_cloud_formatting());
+    }
+
+    #[test]
+    fn lists_vocab_pack_metadata_derived_from_canonical_table() {
+        let packs = list_vocab_packs();
+        assert_eq!(packs.len(), VOCAB_PACKS.len());
+        for (info, raw) in packs.iter().zip(VOCAB_PACKS.iter()) {
+            assert_eq!(info.id, raw.id);
+            assert_eq!(info.label, raw.label);
+            assert_eq!(info.count, raw.terms.len());
+            assert!(!info.hint.is_empty());
+            assert!(!info.hint.chars().any(|c| c.is_ascii_uppercase()));
+        }
+        assert!(packs[0].hint.contains("react"));
+        assert!(packs[0].hint.contains("কোড"));
     }
 }

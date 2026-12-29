@@ -24,6 +24,15 @@ pub enum GpuBackend {
     Cuda,
 }
 
+impl GpuBackend {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Vulkan => "vulkan",
+            Self::Cuda => "cuda",
+        }
+    }
+}
+
 impl Default for GpuBackend {
     fn default() -> Self {
         Self::Vulkan

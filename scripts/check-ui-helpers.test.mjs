@@ -13,7 +13,6 @@ import {
   hasAsciiUppercase,
   keyboardEventToShortcutString,
   normalizeTimestamp,
-  parseTranscriptMarkdown,
   resolveActiveEngineBadge,
   resolveBodyFontStack,
   sanitizeCustomFontName,
@@ -203,35 +202,36 @@ test("normalizeTimestamp canonicalizes mm:ss and hh:mm:ss timestamps", () => {
   assert.equal(normalizeTimestamp("  [12:34] "), "00:12:34");
 });
 
-test("parseTranscriptMarkdown extracts structured timestamped turns and matches jump targets", () => {
-  const md = [
-    "# Meeting Transcript: weekly_sync",
-    "",
-    "- **Source file:** `weekly_sync.m4a`",
-    "",
-    "---",
-    "",
-    "**[00:00:05] SPEAKER_00:** আসসালামু আলাইকুম, sprint review শুরু করি।",
-    "",
-    "**[00:01:15] SPEAKER_01:** api migration আমরা friday এর মধ্যে deploy করবো।",
-    "",
-    "**[00:03:00]** closing summary note without speaker.",
-  ].join("\n");
+test("findMatchingTurnIndex matches structured Meeting Session turns by exact or nearest timestamp", () => {
+  const turns = [
+    {
+      index: 0,
+      timestamp: "00:00:05",
+      seconds: 5,
+      speaker: "SPEAKER_00",
+      text: "আসসালামু আলাইকুম, sprint review শুরু করি।",
+    },
+    {
+      index: 1,
+      timestamp: "00:01:15",
+      seconds: 75,
+      speaker: "SPEAKER_01",
+      text: "api migration আমরা friday এর মধ্যে deploy করবো।",
+    },
+    {
+      index: 2,
+      timestamp: "00:03:00",
+      seconds: 180,
+      speaker: null,
+      text: "closing summary note without speaker.",
+    },
+  ];
 
-  const parsed = parseTranscriptMarkdown(md);
-  assert.equal(parsed.turns.length, 3);
-  assert.equal(parsed.turns[0].timestamp, "00:00:05");
-  assert.equal(parsed.turns[0].speaker, "SPEAKER_00");
-  assert.equal(parsed.turns[0].seconds, 5);
-  assert.equal(parsed.turns[1].timestamp, "00:01:15");
-  assert.equal(parsed.turns[1].speaker, "SPEAKER_01");
-  assert.equal(parsed.turns[2].timestamp, "00:03:00");
-  assert.equal(parsed.turns[2].speaker, null);
-
-  assert.equal(findMatchingTurnIndex(parsed.turns, "00:01:15"), 1);
-  assert.equal(findMatchingTurnIndex(parsed.turns, "01:15"), 1);
-  assert.equal(findMatchingTurnIndex(parsed.turns, "00:01:18"), 1);
-  assert.equal(findMatchingTurnIndex(parsed.turns, "00:02:55"), 2);
+  assert.equal(findMatchingTurnIndex(turns, "00:01:15"), 1);
+  assert.equal(findMatchingTurnIndex(turns, "01:15"), 1);
+  assert.equal(findMatchingTurnIndex(turns, "00:01:18"), 1);
+  assert.equal(findMatchingTurnIndex(turns, "00:02:55"), 2);
+  assert.equal(findMatchingTurnIndex([], "00:01:00"), -1);
 });
 
 test("formatFileSizeLabel formats byte counts in strictly lowercase units", () => {
