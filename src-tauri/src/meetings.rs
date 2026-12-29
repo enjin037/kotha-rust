@@ -4,7 +4,7 @@ use crate::dictation_policy;
 use crate::gemini_gateway::{GeminiGateway, DEFAULT_UNARY_MODEL};
 use crate::models;
 use crate::secrets;
-use crate::settings;
+use crate::settings_coordinator::SettingsCoordinator;
 use crate::whisper_worker::TimedSegment;
 use crate::worker_runtime::LocalWorkerRuntime;
 use chrono::Local;
@@ -89,11 +89,7 @@ pub async fn probe_meeting_audio(
         .map_err(|err| format!("failed reading audio metadata: {err}"))?
         .len();
 
-    let config_dir = app
-        .path()
-        .app_config_dir()
-        .map_err(|err| format!("failed resolving config dir: {err}"))?;
-    let app_settings = settings::load_settings(&config_dir)?;
+    let app_settings = app.state::<SettingsCoordinator>().current();
 
     let probe_path = path.clone();
     let duration_sec = tauri::async_runtime::spawn_blocking(move || {
@@ -684,15 +680,11 @@ pub async fn run_meeting_job(
         return Err(format!("Audio file not found: {}", audio_path.display()));
     }
 
-    let config_dir = app
-        .path()
-        .app_config_dir()
-        .map_err(|err| format!("Failed resolving config dir: {err}"))?;
     let data_dir = app
         .path()
         .app_data_dir()
         .map_err(|err| format!("Failed resolving data dir: {err}"))?;
-    let app_settings = settings::load_settings(&config_dir)?;
+    let app_settings = app.state::<SettingsCoordinator>().current();
     let merged_vocabulary = dictation_policy::merge_vocabulary(
         &app_settings.custom_vocabulary,
         &app_settings.active_vocab_packs,
