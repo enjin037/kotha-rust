@@ -32,6 +32,10 @@ _Avoid_: Checkpoint, weight file, model preset
 An isolated, on-demand `llama-server` (Vulkan/CUDA) child process used for offline Speech-LLM transcription (**Gemma 4 E2B-it**), managed under the same inactivity unload timer as the **Local GPU Worker** so the discrete GPU returns to 0 MB VRAM idle sleep.
 _Avoid_: LLM daemon, inference server
 
+**Local CPU Worker**:
+An isolated, CPU-only background transcription process (0 MB VRAM even while active) managed under the same inactivity unload timer as the **Local GPU Worker** so idle memory returns to baseline.
+_Avoid_: CPU engine, in-process runner, CPU daemon
+
 **Output Style**:
 The selectable script formatting mode applied to **Dictation** transcripts: `mixed script` (`বাংলা` + English), `clean bangla` (pure `বাংলা`), or `romanized` (Latin-script phonetic Bengali).
 _Avoid_: Transliteration mode, script preset, language style
@@ -55,6 +59,10 @@ _Avoid_: IME, input method, transliterator, Avro clone
 **Chunked Local Streaming**:
 Pause-segmented local **Dictation** decoding that transcribes completed speech pauses on the warm local worker while the speaker continues talking, streaming live previews into the **Floating HUD Pill** and delivering the stitched transcript cleanly on stop.
 _Avoid_: local live mode, VAD mode
+
+**Live Local Streaming**:
+Continuous sub-second local **Dictation** decoding with periodic full-context re-decoding on a warm local worker, streaming live previews into the **Floating HUD Pill** and delivering the final transcript on stop.
+_Avoid_: local live mode, chunked streaming, real-time VAD
 
 **Custom Model**:
 A user-imported local model file or user-supplied HTTPS model URL registered alongside Kotha's built-in **Model Profiles** with an explicit language role and binary header validation.

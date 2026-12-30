@@ -27,8 +27,13 @@ const SPEAKER_PALETTE_SIZE = 5;
 
 export function MeetingsView({ onGoToSettings }: MeetingsViewProps) {
   const bridge = useKothaBridge();
-  const { settings, hasApiKey, diarStatus, diarDownloading, meetingProgress: progress } =
+  const { settings, models, hasApiKey, diarStatus, diarDownloading, meetingProgress: progress } =
     useKothaSnapshot();
+  const selectedModel = useMemo(
+    () => models.find((m) => m.id === settings.localModelId),
+    [models, settings.localModelId],
+  );
+  const isTinyAsr = selectedModel?.engine === "tinyAsr";
   const [selectedPath, setSelectedPath] = useState<string | null>(null);
   const [isDragging, setIsDragging] = useState<boolean>(false);
   const [cloud, setCloud] = useState<boolean>(settings.meetingCloud);
@@ -313,7 +318,9 @@ export function MeetingsView({ onGoToSettings }: MeetingsViewProps) {
           <div className="dropzone-sub">
             {selectedPath
               ? selectedPath
-              : "up to 3 hours — processed privately on your vulkan gpu or via auto-deleted gemini files api."}
+              : isTinyAsr
+                ? "up to 3 hours — processed privately on cpu (0 mb vram, single-language) or via auto-deleted gemini files api."
+                : `up to 3 hours — processed privately on your ${settings.gpuBackend} gpu or via auto-deleted gemini files api.`}
           </div>
           {selectedPath && (
             <div className="dropzone-probe-row" aria-live="polite">
@@ -365,7 +372,9 @@ export function MeetingsView({ onGoToSettings }: MeetingsViewProps) {
           onClick={() => setCloud(false)}
           disabled={running}
         >
-          local vulkan · free
+          {isTinyAsr
+            ? "local cpu · free (single-language)"
+            : `local ${settings.gpuBackend} · free`}
         </button>
         <button
           type="button"

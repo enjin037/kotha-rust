@@ -272,3 +272,36 @@ test("KothaBridge leaves hydrated false and cleans listeners when listener regis
   assert.match(bridge.getSnapshot().bootError ?? "", /listen boom/);
   assert.equal(transport.listenerCount(), 0);
 });
+
+test("KothaBridge displays 0 mb vram · cpu without gpu prefix for active TinyASR worker", async () => {
+  const transport = makeBaseTransport({
+    settings: { ...DEFAULT_SETTINGS, mode: "local", localModelId: "cpu-model" },
+    models: [
+      {
+        id: "cpu-model",
+        name: "tinyasr cpu",
+        filename: "tinyasr.tzf",
+        sizeLabel: "~37 mb",
+        description: "desc",
+        downloadUrl: "https://example.com/tinyasr.tzf.gz",
+        role: "codeSwitch",
+        engine: "tinyAsr",
+        supportsTimestamps: true,
+        recommended: false,
+        installed: true,
+        fileSizeBytes: 42_000_000,
+      },
+    ],
+    worker: { running: true, device: "0 mb vram · cpu", modelPath: "tinyasr.tzf" },
+  });
+  const bridge = new KothaBridge(transport);
+
+  await bridge.hydrate();
+  const snap = bridge.getSnapshot();
+
+  assert.equal(snap.activeEngine, "cpu");
+  assert.equal(snap.vramStatusLabel, "0 mb vram · cpu");
+  assert.equal(snap.vramDotClass, "idle");
+
+  bridge.dispose();
+});

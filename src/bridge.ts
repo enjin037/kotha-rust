@@ -112,13 +112,18 @@ const EMPTY_WORKER_STATUS: WorkerStatusInfo = {
 function computeDerived(
   base: Omit<KothaSnapshot, "activeEngine" | "vramStatusLabel" | "vramDotClass">,
 ): Pick<KothaSnapshot, "activeEngine" | "vramStatusLabel" | "vramDotClass"> {
+  const lowerDevice = (base.workerStatus.device ?? "").toLowerCase();
+  const isCpuZeroVram = base.workerStatus.running && lowerDevice.includes("0 mb vram");
+
   const vramStatusLabel =
     base.status === "listening"
       ? "listening"
       : base.status === "transcribing"
         ? "transcribing…"
         : base.workerStatus.running
-          ? `gpu · ${(base.workerStatus.device ?? "active").toLowerCase()}`
+          ? isCpuZeroVram
+            ? lowerDevice
+            : `gpu · ${lowerDevice || "active"}`
           : "0 mb vram · idle";
 
   const vramDotClass: VramDotClass =
@@ -126,13 +131,15 @@ function computeDerived(
       ? "listening"
       : base.status === "transcribing"
         ? "transcribing"
-        : base.workerStatus.running
+        : base.workerStatus.running && !isCpuZeroVram
           ? "gpu"
           : "idle";
 
+  const selectedModel = base.models.find((m) => m.id === base.settings.localModelId);
   const activeEngine = resolveActiveEngineBadge({
     mode: base.settings.mode,
     gpuBackend: base.settings.gpuBackend,
+    selectedModelEngine: selectedModel?.engine,
     hasApiKey: base.hasApiKey,
     workerRunning: base.workerStatus.running,
     workerDevice: base.workerStatus.device,

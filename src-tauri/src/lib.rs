@@ -21,6 +21,7 @@ mod settings;
 mod settings_coordinator;
 mod shortcuts;
 mod spell_correct;
+mod tinyasr_worker;
 mod updater;
 mod vad;
 mod whisper_worker;

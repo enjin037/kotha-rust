@@ -18,6 +18,10 @@ path = "src/main.rs"
 name = "kotha-whisper-worker"
 path = "src/bin/kotha-whisper-worker.rs"
 
+[[bin]]
+name = "kotha-tinyasr-worker"
+path = "src/bin/kotha-tinyasr-worker.rs"
+
 [build-dependencies]
 tauri-build = { version = "2", features = [] }
 
@@ -42,6 +46,8 @@ sherpa-onnx = "2.0"
 chrono = "0.4"
 unicode-normalization = "0.1"
 zip = { version = "2", default-features = false, features = ["deflate"] }
+flate2 = "1"
+tinyasr = { path = "vendor/tinyasr" }
 
 [target.'cfg(windows)'.dependencies]
 winreg = "0.55"

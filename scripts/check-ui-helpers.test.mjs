@@ -168,6 +168,32 @@ test("resolveActiveEngineBadge derives cloud, vulkan, cuda, and cpu deterministi
     }),
     "cuda",
   );
+
+  // Selected TinyASR CPU model reports "cpu" in local/keyless-auto mode even before worker warm-up.
+  assert.equal(
+    resolveActiveEngineBadge({
+      mode: "local",
+      gpuBackend: "vulkan",
+      selectedModelEngine: "tinyAsr",
+      hasApiKey: false,
+      workerRunning: false,
+      workerDevice: null,
+      lastEngineKind: null,
+    }),
+    "cpu",
+  );
+  assert.equal(
+    resolveActiveEngineBadge({
+      mode: "auto",
+      gpuBackend: "vulkan",
+      selectedModelEngine: "tinyAsr",
+      hasApiKey: false,
+      workerRunning: false,
+      workerDevice: null,
+      lastEngineKind: null,
+    }),
+    "cpu",
+  );
 });
 
 test("formatHotkeyLabel normalizes Windows shortcut strings to spaced lowercase", () => {

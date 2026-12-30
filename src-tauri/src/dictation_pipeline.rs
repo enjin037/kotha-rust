@@ -15,6 +15,9 @@ use crate::romanize;
 use crate::settings::{AppSettings, GpuBackend, OutputStyle, TranscriptionMode, TriggerMode};
 use crate::settings_coordinator::SettingsCoordinator;
 use crate::spell_correct;
+use crate::tinyasr_worker::{
+    dedupe_bengali_danda_dot, resolve_tinyasr_threads, TinyAsrWorkerConfig, DEFAULT_TINYASR_BEAM,
+};
 use crate::vad::{
     compute_rms, is_whisper_hallucination, stitch_chunk_texts, trim_silence_16k, LocalVadChunker,
     SilenceAutoStopTracker,
@@ -117,12 +120,25 @@ fn compute_fallback_used(
     cloud_attempted: bool,
     live_failed: bool,
     engine_kind: EngineKind,
+    intentional_cpu_model: bool,
 ) -> bool {
     match engine_kind {
         EngineKind::Cloud => mode == TranscriptionMode::Auto && live_failed,
-        EngineKind::Cpu => true,
+        EngineKind::Cpu => {
+            if intentional_cpu_model {
+                mode == TranscriptionMode::Auto && cloud_attempted
+            } else {
+                true
+            }
+        }
         EngineKind::Vulkan | EngineKind::Cuda => mode == TranscriptionMode::Auto && cloud_attempted,
     }
+}
+
+/// Resolve the single language code passed to TinyASR: never force `"bn"` onto
+/// an English-only TinyASR profile when `OutputStyle::CleanBangla` is selected.
+fn resolve_tinyasr_language(model: &ResolvedLocalModel, _output_style: OutputStyle) -> &'static str {
+    model.inference.language.unwrap_or("bn")
 }
 
 pub trait AudioCaptureHandle: Send {
@@ -213,6 +229,7 @@ struct LocalChunkOutcome {
     text: String,
     device: String,
     decoded_any_chunk: bool,
+    backend_prefix: &'static str,
 }
 
 struct ActiveSession {
@@ -415,7 +432,12 @@ impl PipelineCore {
         self.adapters.ui.on_error(msg);
     }
 
-    fn prewarm_local_worker(&self, local_model: &ResolvedLocalModel, gpu_backend: GpuBackend) {
+    fn prewarm_local_worker(
+        &self,
+        local_model: &ResolvedLocalModel,
+        gpu_backend: GpuBackend,
+        battery_saver_active: bool,
+    ) {
         let model = local_model.clone();
         let runtime = self.worker_runtime.clone();
         let data_dir = match self.adapters.env.data_dir() {
@@ -438,6 +460,16 @@ impl PipelineCore {
                     if let Some((model_path, mmproj_path)) = model.gemma4_paths() {
                         runtime
                             .prewarm_llama(&data_dir, gpu_backend, model_path, Some(mmproj_path))
+                            .await;
+                    }
+                }
+                ModelEngine::TinyAsr => {
+                    let threads = resolve_tinyasr_threads(battery_saver_active);
+                    if let Ok(cfg) = TinyAsrWorkerConfig::from_model(&model, threads) {
+                        let _ = handle
+                            .spawn_blocking(move || {
+                                runtime.prewarm_tinyasr(&cfg);
+                            })
                             .await;
                     }
                 }
@@ -567,7 +599,11 @@ impl PipelineCore {
 
         if !use_cloud {
             if let Some(ref model) = local_model {
-                self.prewarm_local_worker(model, app_settings.gpu_backend);
+                self.prewarm_local_worker(
+                    model,
+                    app_settings.gpu_backend,
+                    plan.battery_saver_active,
+                );
             }
         }
 
@@ -603,24 +639,50 @@ impl PipelineCore {
 
         let (f32_tx, local_chunk_task) = if !use_cloud {
             if let Some(ref model) = local_model {
-                if model.inference.engine == ModelEngine::Whisper {
-                    let (tx, rx) = mpsc::unbounded_channel::<Vec<f32>>();
-                    let ctx = LocalChunkContext {
-                        runtime: self.worker_runtime.clone(),
-                        local_model: model.clone(),
-                        initial_prompt: model.build_initial_prompt(&plan.merged_vocabulary),
-                        language_override: (plan.output_style == OutputStyle::CleanBangla)
-                            .then_some("bn"),
-                        ui: Arc::clone(&self.adapters.ui),
-                        handle: self.runtime_handle.clone(),
-                        aborted: Arc::clone(&aborted),
-                    };
-                    let task = self
-                        .runtime_handle
-                        .spawn(run_local_whisper_chunked_session(rx, ctx));
-                    (Some(tx), Some(task))
-                } else {
-                    (None, None)
+                match model.inference.engine {
+                    ModelEngine::Whisper => {
+                        let (tx, rx) = mpsc::unbounded_channel::<Vec<f32>>();
+                        let ctx = LocalChunkContext {
+                            runtime: self.worker_runtime.clone(),
+                            local_model: model.clone(),
+                            initial_prompt: model.build_initial_prompt(&plan.merged_vocabulary),
+                            language_override: (plan.output_style == OutputStyle::CleanBangla)
+                                .then_some("bn"),
+                            ui: Arc::clone(&self.adapters.ui),
+                            handle: self.runtime_handle.clone(),
+                            aborted: Arc::clone(&aborted),
+                        };
+                        let task = self
+                            .runtime_handle
+                            .spawn(run_local_whisper_chunked_session(rx, ctx));
+                        (Some(tx), Some(task))
+                    }
+                    ModelEngine::TinyAsr if model.inference.supports_live_streaming => {
+                        let threads = resolve_tinyasr_threads(plan.battery_saver_active);
+                        if let Ok(cfg) = TinyAsrWorkerConfig::from_model(model, threads) {
+                            let (tx, rx) = mpsc::unbounded_channel::<Vec<f32>>();
+                            let lang = resolve_tinyasr_language(model, plan.output_style);
+                            let ctx = TinyAsrLiveContext {
+                                runtime: self.worker_runtime.clone(),
+                                config: cfg,
+                                lang,
+                                context_phrases: plan.merged_vocabulary.clone(),
+                                beam: DEFAULT_TINYASR_BEAM,
+                                low_cpu: plan.battery_saver_active,
+                                normalize_nfc: model.inference.normalize_nfc,
+                                ui: Arc::clone(&self.adapters.ui),
+                                handle: self.runtime_handle.clone(),
+                                aborted: Arc::clone(&aborted),
+                            };
+                            let task = self
+                                .runtime_handle
+                                .spawn(run_local_tinyasr_live_session(rx, ctx));
+                            (Some(tx), Some(task))
+                        } else {
+                            (None, None)
+                        }
+                    }
+                    _ => (None, None),
                 }
             } else {
                 (None, None)
@@ -794,7 +856,7 @@ impl PipelineCore {
             let mut final_text = String::new();
             let mut backend_used = String::new();
             let mut engine_kind = EngineKind::Cloud;
-            let mut used_local_whisper = false;
+            let mut used_local_spell_eligible = false;
             let mut live_failed = false;
             let cloud_attempted =
                 session.settings.mode != TranscriptionMode::Local && session.api_key.is_some();
@@ -864,13 +926,13 @@ impl PipelineCore {
                             if !outcome.text.trim().is_empty() {
                                 final_text = outcome.text.trim().to_string();
                                 let (ek, be) = classify_and_label_local_backend(
-                                    "whisper-rs",
+                                    outcome.backend_prefix,
                                     &outcome.device,
                                     session.settings.gpu_backend,
                                 );
                                 engine_kind = ek;
                                 backend_used = be;
-                                used_local_whisper = true;
+                                used_local_spell_eligible = true;
                                 local_chunk_handled = true;
                             } else if outcome.decoded_any_chunk {
                                 // All chunks decoded and filtered as silence hallucinations;
@@ -982,7 +1044,7 @@ impl PipelineCore {
                                     );
                                     engine_kind = ek;
                                     backend_used = be;
-                                    used_local_whisper = true;
+                                    used_local_spell_eligible = true;
                                 }
                                 Ok(Ok(_)) => {}
                                 Ok(Err(err)) => errors.push(format!("local worker: {err}")),
@@ -1030,6 +1092,61 @@ impl PipelineCore {
                                 )),
                             }
                         }
+                        ModelEngine::TinyAsr => {
+                            let threads =
+                                resolve_tinyasr_threads(session.plan.battery_saver_active);
+                            match TinyAsrWorkerConfig::from_model(&local_model, threads) {
+                                Ok(cfg) => {
+                                    let lang = resolve_tinyasr_language(
+                                        &local_model,
+                                        session.plan.output_style,
+                                    );
+                                    let audio_for_local = trimmed_audio.clone();
+                                    let vocab = session.plan.merged_vocabulary.clone();
+                                    let local_res = core
+                                        .runtime_handle
+                                        .spawn_blocking(move || {
+                                            runtime.transcribe_tinyasr(
+                                                &local_model,
+                                                &cfg,
+                                                &audio_for_local,
+                                                &vocab,
+                                                DEFAULT_TINYASR_BEAM,
+                                            )
+                                        })
+                                        .await;
+
+                                    match local_res {
+                                        Ok(Ok((text, device))) if !text.trim().is_empty() => {
+                                            let trimmed = text.trim();
+                                            final_text = if lang == "bn" {
+                                                dedupe_bengali_danda_dot(trimmed)
+                                            } else {
+                                                trimmed.to_string()
+                                            };
+                                            let (ek, be) = classify_and_label_local_backend(
+                                                "tinyasr",
+                                                &device,
+                                                gpu_backend,
+                                            );
+                                            engine_kind = ek;
+                                            backend_used = be;
+                                            used_local_spell_eligible = true;
+                                        }
+                                        Ok(Ok(_)) => {}
+                                        Ok(Err(err)) => {
+                                            errors.push(format!("tinyasr worker: {err}"));
+                                        }
+                                        Err(join_err) => {
+                                            errors.push(format!(
+                                                "tinyasr worker join error: {join_err}"
+                                            ));
+                                        }
+                                    }
+                                }
+                                Err(err) => errors.push(err),
+                            }
+                        }
                     }
                 } else if session.settings.mode == TranscriptionMode::Local {
                     errors.push("selected local model is not downloaded.".to_string());
@@ -1045,7 +1162,7 @@ impl PipelineCore {
             //    Spell Corrector -> Cloud rewrite -> Filler strip -> Offline romanizer.
             if !final_text.is_empty() {
                 let fmt_t0 = Instant::now();
-                if used_local_whisper && session.settings.english_spell_fix {
+                if used_local_spell_eligible && session.settings.english_spell_fix {
                     final_text = spell_correct::correct_text(&final_text);
                 }
 
@@ -1121,11 +1238,16 @@ impl PipelineCore {
                     Ok(Err(err)) => Some(format!("transcribed, but auto-paste failed: {err}")),
                     _ => None,
                 };
+                let intentional_cpu_model = session
+                    .local_model
+                    .as_ref()
+                    .is_some_and(|m| m.inference.engine == ModelEngine::TinyAsr);
                 let fallback_used = compute_fallback_used(
                     session.settings.mode,
                     cloud_attempted,
                     live_failed,
                     engine_kind,
+                    intentional_cpu_model,
                 );
                 core.finish_if_current(
                     captured_id,
@@ -1298,6 +1420,76 @@ async fn run_local_whisper_chunked_session(
         text: stitch_chunk_texts(&decoded_chunks),
         device: active_device,
         decoded_any_chunk,
+        backend_prefix: "whisper-rs",
+    })
+}
+
+struct TinyAsrLiveContext {
+    runtime: LocalWorkerRuntime,
+    config: TinyAsrWorkerConfig,
+    lang: &'static str,
+    context_phrases: Vec<String>,
+    beam: usize,
+    low_cpu: bool,
+    normalize_nfc: bool,
+    ui: Arc<dyn DictationUiAdapter>,
+    handle: tokio::runtime::Handle,
+    aborted: Arc<AtomicBool>,
+}
+
+async fn run_local_tinyasr_live_session(
+    mut f32_rx: UnboundedReceiver<Vec<f32>>,
+    ctx: TinyAsrLiveContext,
+) -> Result<LocalChunkOutcome, String> {
+    let lang = ctx.lang;
+    let ui = ctx.ui;
+    let aborted = ctx.aborted;
+    let rt = ctx.runtime;
+    let cfg = ctx.config;
+    let context_phrases = ctx.context_phrases;
+    let beam = ctx.beam;
+    let low_cpu = ctx.low_cpu;
+    let normalize_nfc = ctx.normalize_nfc;
+
+    let (raw_text, device) = ctx
+        .handle
+        .spawn_blocking(move || {
+            let aborted_cb = Arc::clone(&aborted);
+            rt.run_tinyasr_live_session(
+                &cfg,
+                lang,
+                &context_phrases,
+                beam,
+                low_cpu,
+                normalize_nfc,
+                &mut f32_rx,
+                &aborted,
+                &move |preview| {
+                    if !aborted_cb.load(Ordering::Acquire) {
+                        let cleaned = if lang == "bn" {
+                            dedupe_bengali_danda_dot(&preview)
+                        } else {
+                            preview
+                        };
+                        ui.on_interim(cleaned);
+                    }
+                },
+            )
+        })
+        .await
+        .map_err(|err| format!("tinyasr live session join error: {err}"))??;
+
+    let cleaned = if lang == "bn" {
+        dedupe_bengali_danda_dot(raw_text.trim())
+    } else {
+        raw_text.trim().to_string()
+    };
+
+    Ok(LocalChunkOutcome {
+        text: cleaned,
+        device,
+        decoded_any_chunk: true,
+        backend_prefix: "tinyasr",
     })
 }
 
@@ -1475,6 +1667,7 @@ mod tests {
                 engine: ModelEngine::Whisper,
                 language: None,
                 supports_timestamps: true,
+                supports_live_streaming: false,
                 normalize_nfc: false,
                 default_prompt: None,
             },
@@ -2189,37 +2382,318 @@ mod tests {
             TranscriptionMode::Auto,
             true,
             false,
-            EngineKind::Cloud
+            EngineKind::Cloud,
+            false
         ));
         assert!(compute_fallback_used(
             TranscriptionMode::Auto,
             true,
             true,
-            EngineKind::Cloud
+            EngineKind::Cloud,
+            false
         ));
         assert!(compute_fallback_used(
             TranscriptionMode::Auto,
             true,
             true,
-            EngineKind::Vulkan
+            EngineKind::Vulkan,
+            false
         ));
         assert!(!compute_fallback_used(
             TranscriptionMode::Auto,
             false,
             false,
-            EngineKind::Vulkan
+            EngineKind::Vulkan,
+            false
         ));
         assert!(!compute_fallback_used(
             TranscriptionMode::Local,
             false,
             false,
-            EngineKind::Vulkan
+            EngineKind::Vulkan,
+            false
         ));
         assert!(compute_fallback_used(
             TranscriptionMode::Local,
             false,
             false,
-            EngineKind::Cpu
+            EngineKind::Cpu,
+            false
         ));
+        assert!(!compute_fallback_used(
+            TranscriptionMode::Local,
+            false,
+            false,
+            EngineKind::Cpu,
+            true
+        ));
+        assert!(!compute_fallback_used(
+            TranscriptionMode::Auto,
+            false,
+            false,
+            EngineKind::Cpu,
+            true
+        ));
+        assert!(compute_fallback_used(
+            TranscriptionMode::Auto,
+            true,
+            true,
+            EngineKind::Cpu,
+            true
+        ));
+    }
+
+    struct FakeTinyAsrPipelineProc {
+        last_lang: Arc<Mutex<Option<String>>>,
+        last_ctx: Arc<Mutex<Vec<String>>>,
+        live_interim: String,
+        live_result: String,
+        full_result: String,
+    }
+    impl crate::worker_runtime::TinyAsrProcess for FakeTinyAsrPipelineProc {
+        fn device(&self) -> &str {
+            "0 mb vram · cpu"
+        }
+        fn is_alive(&mut self) -> bool {
+            true
+        }
+        fn session_start(
+            &mut self,
+            lang: &str,
+            context_phrases: &[String],
+            _beam: usize,
+            _low_cpu: bool,
+            _normalize_nfc: bool,
+        ) -> Result<(), String> {
+            *self.last_lang.lock().unwrap() = Some(lang.to_string());
+            *self.last_ctx.lock().unwrap() = context_phrases.to_vec();
+            Ok(())
+        }
+        fn session_push(
+            &mut self,
+            _samples_16k: &[f32],
+            on_interim: &dyn Fn(String),
+        ) -> Result<(), String> {
+            on_interim(self.live_interim.clone());
+            Ok(())
+        }
+        fn session_finish(&mut self) -> Result<String, String> {
+            Ok(self.live_result.clone())
+        }
+        fn session_cancel(&mut self) {}
+        fn transcribe(
+            &mut self,
+            model: &ResolvedLocalModel,
+            _samples_16k: &[f32],
+            context_phrases: &[String],
+            _beam: usize,
+        ) -> Result<String, String> {
+            *self.last_lang.lock().unwrap() = model.inference.language.map(str::to_string);
+            *self.last_ctx.lock().unwrap() = context_phrases.to_vec();
+            Ok(self.full_result.clone())
+        }
+        fn transcribe_meeting_segments(
+            &mut self,
+            _model: &ResolvedLocalModel,
+            _samples_16k: &[f32],
+            _context_phrases: &[String],
+            _beam: usize,
+            _on_progress: &dyn Fn(u8),
+        ) -> Result<Vec<TimedSegment>, String> {
+            Ok(Vec::new())
+        }
+        fn shutdown(&mut self) {}
+    }
+
+    struct FakeTinyAsrPipelineAdapter {
+        last_lang: Arc<Mutex<Option<String>>>,
+        last_ctx: Arc<Mutex<Vec<String>>>,
+        live_interim: String,
+        live_result: String,
+        full_result: String,
+    }
+    impl crate::worker_runtime::TinyAsrProcessAdapter for FakeTinyAsrPipelineAdapter {
+        fn spawn(
+            &self,
+            _config: &TinyAsrWorkerConfig,
+        ) -> Result<Box<dyn crate::worker_runtime::TinyAsrProcess>, String> {
+            Ok(Box::new(FakeTinyAsrPipelineProc {
+                last_lang: self.last_lang.clone(),
+                last_ctx: self.last_ctx.clone(),
+                live_interim: self.live_interim.clone(),
+                live_result: self.live_result.clone(),
+                full_result: self.full_result.clone(),
+            }))
+        }
+    }
+
+    #[tokio::test]
+    async fn tinyasr_live_streaming_emits_interim_runs_spell_fix_dedupes_danda_and_sets_no_fallback()
+    {
+        let last_lang = Arc::new(Mutex::new(None));
+        let last_ctx = Arc::new(Mutex::new(Vec::new()));
+        let rt = LocalWorkerRuntime::with_all_adapters(
+            Arc::new(FakeWhisperAdapter {
+                device: "vulkan".to_string(),
+                spawns: Arc::new(AtomicUsize::new(0)),
+                calls: Arc::new(AtomicUsize::new(0)),
+                responses: Arc::new(Mutex::new(VecDeque::new())),
+            }),
+            Arc::new(FakeLlamaAdapter {
+                spawns: Arc::new(AtomicUsize::new(0)),
+            }),
+            Arc::new(FakeTinyAsrPipelineAdapter {
+                last_lang: last_lang.clone(),
+                last_ctx: last_ctx.clone(),
+                live_interim: "আমি footbal করেছি।.".to_string(),
+                live_result: "আমি footbal করেছি।.".to_string(),
+                full_result: String::new(),
+            }),
+        );
+        let ui = Arc::new(FakeUiAdapter::default());
+        let paste = Arc::new(FakePasteAdapter::default());
+        let model = ResolvedLocalModel {
+            id: "test-tinyasr-live".to_string(),
+            name: "test tinyasr live".to_string(),
+            path: PathBuf::from("indic.tzf"),
+            aux_paths: vec![
+                PathBuf::from("silero_vad.onnx"),
+                PathBuf::from("tinypar.tpar"),
+            ],
+            inference: ModelInferenceProfile {
+                role: ModelRole::CodeSwitch,
+                engine: ModelEngine::TinyAsr,
+                language: Some("bn"),
+                supports_timestamps: true,
+                supports_live_streaming: true,
+                normalize_nfc: true,
+                default_prompt: None,
+            },
+        };
+        let pipeline = DictationPipeline::new(
+            test_settings(AppSettings {
+                mode: TranscriptionMode::Local,
+                english_spell_fix: true,
+                custom_vocabulary: vec!["JSX".to_string()],
+                ..AppSettings::default()
+            }),
+            rt,
+            PipelineAdapters {
+                audio: Arc::new(FakeAudioAdapter {
+                    samples: speech_samples(4_000, 0.2),
+                    chunks_to_push: vec![vec![0.2; 1_600]],
+                    stopped_flags: Arc::new(Mutex::new(Vec::new())),
+                }),
+                cloud: FakeCloudAdapter::new(LiveBehavior::Hang, Err("unused".to_string())),
+                paste: paste.clone(),
+                ui: ui.clone(),
+                env: Arc::new(FakeEnvAdapter {
+                    api_key: None,
+                    local_model: Some(model),
+                }),
+            },
+            tokio::runtime::Handle::current(),
+            Duration::from_millis(40),
+        );
+
+        assert_eq!(pipeline.toggle(), DictationStatus::Listening);
+        assert_eq!(pipeline.toggle(), DictationStatus::Transcribing);
+        pipeline.wait_for_idle().await;
+
+        assert_eq!(last_lang.lock().unwrap().as_deref(), Some("bn"));
+        assert!(last_ctx.lock().unwrap().contains(&"JSX".to_string()));
+        assert!(ui
+            .interims
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|s| s == "আমি footbal করেছি।"));
+
+        let completed = ui.completed.lock().unwrap();
+        assert_eq!(completed.len(), 1);
+        assert_eq!(completed[0].text, "আমি football করেছি।");
+        assert_eq!(completed[0].engine_kind, EngineKind::Cpu);
+        assert_eq!(completed[0].backend, "tinyasr (0 mb vram · cpu)");
+        assert!(!completed[0].fallback_used);
+    }
+
+    #[tokio::test]
+    async fn tinyasr_f32_uses_full_utterance_and_clean_bangla_preserves_en_language() {
+        let last_lang = Arc::new(Mutex::new(None));
+        let rt = LocalWorkerRuntime::with_all_adapters(
+            Arc::new(FakeWhisperAdapter {
+                device: "vulkan".to_string(),
+                spawns: Arc::new(AtomicUsize::new(0)),
+                calls: Arc::new(AtomicUsize::new(0)),
+                responses: Arc::new(Mutex::new(VecDeque::new())),
+            }),
+            Arc::new(FakeLlamaAdapter {
+                spawns: Arc::new(AtomicUsize::new(0)),
+            }),
+            Arc::new(FakeTinyAsrPipelineAdapter {
+                last_lang: last_lang.clone(),
+                last_ctx: Arc::new(Mutex::new(Vec::new())),
+                live_interim: String::new(),
+                live_result: String::new(),
+                full_result: "hello world".to_string(),
+            }),
+        );
+        let ui = Arc::new(FakeUiAdapter::default());
+        let model = ResolvedLocalModel {
+            id: "test-tinyasr-en-full".to_string(),
+            name: "test tinyasr en full".to_string(),
+            path: PathBuf::from("en.tzf"),
+            aux_paths: vec![
+                PathBuf::from("silero_vad.onnx"),
+                PathBuf::from("tinypar.tpar"),
+            ],
+            inference: ModelInferenceProfile {
+                role: ModelRole::EnglishOnly,
+                engine: ModelEngine::TinyAsr,
+                language: Some("en"),
+                supports_timestamps: true,
+                supports_live_streaming: false,
+                normalize_nfc: false,
+                default_prompt: None,
+            },
+        };
+        let pipeline = DictationPipeline::new(
+            test_settings(AppSettings {
+                mode: TranscriptionMode::Local,
+                output_style: OutputStyle::CleanBangla,
+                ..AppSettings::default()
+            }),
+            rt,
+            PipelineAdapters {
+                audio: Arc::new(FakeAudioAdapter {
+                    samples: speech_samples(4_000, 0.2),
+                    chunks_to_push: vec![],
+                    stopped_flags: Arc::new(Mutex::new(Vec::new())),
+                }),
+                cloud: FakeCloudAdapter::new(LiveBehavior::Hang, Err("unused".to_string())),
+                paste: Arc::new(FakePasteAdapter::default()),
+                ui: ui.clone(),
+                env: Arc::new(FakeEnvAdapter {
+                    api_key: None,
+                    local_model: Some(model),
+                }),
+            },
+            tokio::runtime::Handle::current(),
+            Duration::from_millis(40),
+        );
+
+        assert_eq!(pipeline.toggle(), DictationStatus::Listening);
+        assert_eq!(pipeline.toggle(), DictationStatus::Transcribing);
+        pipeline.wait_for_idle().await;
+
+        assert_eq!(
+            last_lang.lock().unwrap().as_deref(),
+            Some("en"),
+            "CleanBangla must never force 'bn' onto English-only TinyASR profiles"
+        );
+        let completed = ui.completed.lock().unwrap();
+        assert_eq!(completed.len(), 1);
+        assert_eq!(completed[0].text, "hello world");
+        assert!(!completed[0].fallback_used);
     }
 }

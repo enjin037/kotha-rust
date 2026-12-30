@@ -61,7 +61,7 @@ export interface DictationErrorPayload {
 }
 
 export type ModelRole = "codeSwitch" | "banglaOnly" | "englishOnly";
-export type ModelEngine = "whisper" | "gemma4Audio";
+export type ModelEngine = "whisper" | "gemma4Audio" | "tinyAsr";
 export type CustomModelSource = "localPath" | "urlDownload";
 
 export interface ModelCatalogEntry {

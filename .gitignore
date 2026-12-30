@@ -22,9 +22,17 @@ src-tauri/binaries/
 *.bin
 *.gguf
 *.onnx
+*.tzf
+*.tzf.gz
+*.tpar
+*.tpar.gz
+*.safetensors
 *.wav
 *.m4a
 *.mp3
+
+# Local scratch tickets & notes
+.scratch/
 
 # OS & editor files
 .DS_Store

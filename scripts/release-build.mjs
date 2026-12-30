@@ -20,11 +20,15 @@ if (isWin) {
   });
 }
 
-console.log("\n==> Building release kotha-whisper-worker binary");
-execFileSync("cargo", ["build", "--release", "--bin", "kotha-whisper-worker"], {
-  cwd: TAURI_DIR,
-  env,
-  stdio: "inherit",
-});
+console.log("\n==> Building release worker binaries (kotha-whisper-worker + kotha-tinyasr-worker)");
+execFileSync(
+  "cargo",
+  ["build", "--release", "--bin", "kotha-whisper-worker", "--bin", "kotha-tinyasr-worker"],
+  {
+    cwd: TAURI_DIR,
+    env,
+    stdio: "inherit",
+  },
+);
 
-console.log("\nRelease build complete (installers + kotha-whisper-worker).");
+console.log("\nRelease build complete (installers + kotha-whisper-worker + kotha-tinyasr-worker).");

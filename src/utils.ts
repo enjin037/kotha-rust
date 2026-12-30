@@ -1,4 +1,4 @@
-import type { EngineKind, GpuBackend, TranscriptTurn, TranscriptionMode } from "./types.ts";
+import type { EngineKind, GpuBackend, ModelEngine, TranscriptTurn, TranscriptionMode } from "./types.ts";
 
 export const DEFAULT_LOCAL_MODEL_ID = "large-v3-turbo-q5_0";
 
@@ -31,6 +31,7 @@ export const STAGE_QUOTES: Record<"dictation" | "meetings" | "settings", StageQu
 export interface ActiveEngineBadgeInput {
   mode: TranscriptionMode;
   gpuBackend: GpuBackend;
+  selectedModelEngine?: ModelEngine;
   hasApiKey: boolean;
   workerRunning: boolean;
   workerDevice: string | null;
@@ -77,8 +78,11 @@ export function resolveActiveEngineBadge(input: ActiveEngineBadgeInput): EngineK
 
   const warmDevice = input.workerRunning ? parseWorkerDevice(input.workerDevice) : null;
 
+  const configuredLocal: EngineKind =
+    input.selectedModelEngine === "tinyAsr" ? "cpu" : input.gpuBackend;
+
   if (input.mode === "local") {
-    return warmDevice ?? input.gpuBackend;
+    return warmDevice ?? configuredLocal;
   }
 
   if (input.lastEngineKind) {
@@ -87,7 +91,7 @@ export function resolveActiveEngineBadge(input: ActiveEngineBadgeInput): EngineK
   if (warmDevice) {
     return warmDevice;
   }
-  return input.hasApiKey ? "cloud" : input.gpuBackend;
+  return input.hasApiKey ? "cloud" : configuredLocal;
 }
 
 export function formatHotkeyLabel(hotkey: string): string {
