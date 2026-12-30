@@ -6,6 +6,7 @@ use crate::models;
 use crate::secrets;
 use crate::settings::GpuBackend;
 use crate::settings_coordinator::SettingsCoordinator;
+use crate::tinyasr_worker::{resolve_tinyasr_threads, TinyAsrWorkerConfig, DEFAULT_TINYASR_BEAM};
 use crate::whisper_worker::TimedSegment;
 use crate::worker_runtime::LocalWorkerRuntime;
 use chrono::Local;
@@ -45,21 +46,28 @@ pub struct MeetingAudioProbe {
     pub vram_label: String,
 }
 
-/// Estimate peak VRAM (in MB) for a Meeting Session based on the selected local Whisper model
-/// and optional sherpa-onnx speaker diarization overhead. Cloud mode always uses 0 MB VRAM.
+/// Estimate peak VRAM (in MB) for a Meeting Session based on the selected local model
+/// and optional sherpa-onnx CPU speaker diarization overhead. Cloud and CPU-only models
+/// always report 0 MB VRAM.
 pub fn estimate_meeting_vram_mb(model_id: &str, cloud: bool, diarize: bool) -> u32 {
     if cloud {
         return 0;
     }
     let base_mb = models::estimated_vram_mb(model_id);
+    if base_mb == 0 {
+        return 0;
+    }
     let diarize_overhead_mb = if diarize { 250 } else { 0 };
     base_mb + diarize_overhead_mb
 }
 
 /// Format a strictly lowercase VRAM estimate label for the Meetings dropzone.
 pub fn format_vram_label(estimated_vram_mb: u32, cloud: bool, gpu_backend: &str) -> String {
-    if cloud || estimated_vram_mb == 0 {
+    if cloud {
         return "0 mb vram · cloud".to_string();
+    }
+    if estimated_vram_mb == 0 {
+        return "0 mb vram · cpu".to_string();
     }
     let backend = gpu_backend.trim().to_ascii_lowercase();
     let backend_label = if backend.is_empty() {
@@ -883,37 +891,53 @@ pub async fn run_meeting_job(
         .map_err(|err| format!("audio decode task failed: {err}"))??;
 
         let duration_str = format_timestamp((samples_16k.len() as f64) / 16_000.0);
-        emit_progress(
-            &app,
-            "transcribing",
+        let is_tinyasr = local_model.inference.engine == models::ModelEngine::TinyAsr;
+        let transcribe_detail = if is_tinyasr {
+            format!("transcribing {duration_str} locally on cpu (single-language)…")
+        } else {
             format!(
                 "transcribing {duration_str} locally on {} gpu…",
                 app_settings.gpu_backend.as_str()
-            ),
-            Some(10),
-        );
+            )
+        };
+        emit_progress(&app, "transcribing", transcribe_detail, Some(10));
 
         let runtime = app.state::<LocalWorkerRuntime>().inner().clone();
-        let samples_for_whisper = samples_16k.clone();
+        let samples_for_worker = samples_16k.clone();
         let prompt = local_model.build_initial_prompt(&merged_vocabulary);
+        let vocab_for_tinyasr = merged_vocabulary.clone();
         let app_for_progress = app.clone();
         let (mut segments, device) = tauri::async_runtime::spawn_blocking(move || {
-            runtime.transcribe_meeting_segments(
-                &local_model,
-                &samples_for_whisper,
-                prompt.as_deref(),
-                move |pct| {
-                    emit_progress(
-                        &app_for_progress,
-                        "transcribing",
-                        format!("transcribing locally ({pct}%)…"),
-                        Some(pct),
-                    );
-                },
-            )
+            let on_prog = move |pct| {
+                emit_progress(
+                    &app_for_progress,
+                    "transcribing",
+                    format!("transcribing locally ({pct}%)…"),
+                    Some(pct),
+                );
+            };
+            if is_tinyasr {
+                let threads = resolve_tinyasr_threads(false);
+                let cfg = TinyAsrWorkerConfig::from_model(&local_model, threads)?;
+                runtime.transcribe_tinyasr_meeting_segments(
+                    &local_model,
+                    &cfg,
+                    &samples_for_worker,
+                    &vocab_for_tinyasr,
+                    DEFAULT_TINYASR_BEAM,
+                    on_prog,
+                )
+            } else {
+                runtime.transcribe_meeting_segments(
+                    &local_model,
+                    &samples_for_worker,
+                    prompt.as_deref(),
+                    on_prog,
+                )
+            }
         })
         .await
-        .map_err(|err| format!("whisper meeting task failed: {err}"))??;
+        .map_err(|err| format!("local meeting task failed: {err}"))??;
 
         let mut diarized_ok = false;
         if req.diarize {
@@ -961,7 +985,11 @@ pub async fn run_meeting_job(
         let turns = group_speaker_turns(&segments, diarized_ok);
         let tl = compute_speaker_timeline(&turns);
         let structured = build_transcript_turns(&turns, diarized_ok);
-        let model_label = format!("whisper-rs ({device}) / {}", app_settings.local_model_id);
+        let model_label = if is_tinyasr {
+            format!("tinyasr ({device}) / {}", app_settings.local_model_id)
+        } else {
+            format!("whisper-rs ({device}) / {}", app_settings.local_model_id)
+        };
         let (md, speakers) = render_local_markdown(
             &audio_path,
             &segments,
@@ -1132,6 +1160,13 @@ mod tests {
             probe_vram_estimate("large-v3-turbo-q5_0", false, false, GpuBackend::Vulkan);
         assert_eq!(vulkan_mb, turbo_base);
         assert!(vulkan_label.ends_with("vram · vulkan"));
+
+        // Local CPU-only TinyASR profiles report 0 MB VRAM · cpu even with CPU diarization enabled.
+        let (cpu_mb, cpu_label) =
+            probe_vram_estimate("tinyasr-indic-bn", false, true, GpuBackend::Vulkan);
+        assert_eq!(cpu_mb, 0);
+        assert_eq!(cpu_label, "0 mb vram · cpu");
+        assert_eq!(format_vram_label(0, false, "cuda"), "0 mb vram · cpu");
     }
 
     #[test]

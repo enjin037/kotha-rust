@@ -1,6 +1,7 @@
 use futures_util::StreamExt;
+use flate2::write::GzDecoder;
 use std::fs::{self, File};
-use std::io::Write;
+use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::{Arc, OnceLock};
@@ -14,6 +15,8 @@ const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 pub const DEFAULT_USER_AGENT: &str = "kotha/0.6";
 const MAX_REDIRECTS: usize = 5;
 const HEADER_SNIFF_LEN: usize = 16;
+const INFLATED_HEADER_SNIFF_LEN: usize = 32;
+const GZIP_MAGIC: [u8; 3] = [0x1f, 0x8b, 0x08];
 const UNKNOWN_TOTAL_PROGRESS_STEP_BYTES: u64 = 256 * 1024;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -31,6 +34,7 @@ pub struct DownloadOptions {
     pub header_validator: Option<HeaderValidator>,
     pub url_allowlist: Option<UrlValidator>,
     pub github_release_auth: bool,
+    pub gzip_inflate: bool,
     pub context_label: Option<String>,
 }
 
@@ -56,9 +60,77 @@ impl DownloadOptions {
         self
     }
 
+    pub fn with_gzip_inflate(mut self, enabled: bool) -> Self {
+        self.gzip_inflate = enabled;
+        self
+    }
+
     pub fn with_context_label(mut self, label: impl Into<String>) -> Self {
         self.context_label = Some(label.into());
         self
+    }
+}
+
+struct ValidatingFileWriter {
+    file: File,
+    header_validator: Option<HeaderValidator>,
+    header_buf: Vec<u8>,
+    header_validated: bool,
+    sniff_len: usize,
+    validation_error: Option<String>,
+    bytes_written: u64,
+}
+
+impl ValidatingFileWriter {
+    fn new(file: File, header_validator: Option<HeaderValidator>, sniff_len: usize) -> Self {
+        let header_validated = header_validator.is_none();
+        Self {
+            file,
+            header_validator,
+            header_buf: Vec::with_capacity(sniff_len),
+            header_validated,
+            sniff_len,
+            validation_error: None,
+            bytes_written: 0,
+        }
+    }
+
+    fn validate_remaining(&mut self) -> Result<(), String> {
+        if !self.header_validated {
+            if let Some(ref validator) = self.header_validator {
+                if let Err(err) = validator(&self.header_buf) {
+                    self.validation_error = Some(err.clone());
+                    return Err(err);
+                }
+            }
+            self.header_validated = true;
+        }
+        Ok(())
+    }
+}
+
+impl Write for ValidatingFileWriter {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        if !self.header_validated {
+            let need = self.sniff_len.saturating_sub(self.header_buf.len());
+            self.header_buf.extend_from_slice(&buf[..buf.len().min(need)]);
+            if self.header_buf.len() >= self.sniff_len {
+                if let Some(ref validator) = self.header_validator {
+                    if let Err(err) = validator(&self.header_buf) {
+                        self.validation_error = Some(err.clone());
+                        return Err(io::Error::new(io::ErrorKind::InvalidData, err));
+                    }
+                }
+                self.header_validated = true;
+            }
+        }
+        let written = self.file.write(buf)?;
+        self.bytes_written = self.bytes_written.saturating_add(written as u64);
+        Ok(written)
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        self.file.flush()
     }
 }
 
@@ -318,84 +390,183 @@ impl ArtifactDownloader {
         let total_bytes = response.content_length();
         let part_path = part_path_for(dest);
 
-        // Declare guard BEFORE `file` so on any error path `file` drops first (releasing the
-        // Windows handle) and `part_guard` then removes `<dest>.part`.
+        // Declare guard BEFORE `file` / `decoder` so on any error path the Windows file handle
+        // drops first and `part_guard` then removes `<dest>.part`.
         let mut part_guard = PartFileGuard::new(part_path.clone());
-        let mut file = File::create(&part_path)
+        let file = File::create(&part_path)
             .map_err(|err| format!("failed creating {}: {err}", part_path.display()))?;
 
         let mut stream = response.bytes_stream();
         let mut downloaded: u64 = 0;
         let mut last_percent: Option<u8> = None;
         let mut last_unknown_total_reported: u64 = 0;
-        let mut header_buf: Vec<u8> = Vec::with_capacity(HEADER_SNIFF_LEN);
-        let mut header_validated = options.header_validator.is_none();
 
-        while let Some(chunk_res) = stream.next().await {
-            let chunk = chunk_res.map_err(|err| format!("{label} stream error: {err}"))?;
+        if options.gzip_inflate {
+            let mut gzip_prefix: Vec<u8> = Vec::with_capacity(GZIP_MAGIC.len());
+            let mut gzip_magic_checked = false;
+            let mut decoder = GzDecoder::new(ValidatingFileWriter::new(
+                file,
+                options.header_validator.clone(),
+                INFLATED_HEADER_SNIFF_LEN,
+            ));
 
-            if !header_validated {
-                let need = HEADER_SNIFF_LEN.saturating_sub(header_buf.len());
-                header_buf.extend_from_slice(&chunk[..chunk.len().min(need)]);
-                if header_buf.len() >= HEADER_SNIFF_LEN
-                    || total_bytes.is_some_and(|t| t <= header_buf.len() as u64)
-                {
-                    if let Some(ref validator) = options.header_validator {
-                        validator(&header_buf)?;
+            while let Some(chunk_res) = stream.next().await {
+                let chunk = chunk_res.map_err(|err| format!("{label} stream error: {err}"))?;
+
+                if !gzip_magic_checked {
+                    let need = GZIP_MAGIC.len().saturating_sub(gzip_prefix.len());
+                    gzip_prefix.extend_from_slice(&chunk[..chunk.len().min(need)]);
+                    if gzip_prefix.len() >= GZIP_MAGIC.len() {
+                        if gzip_prefix != GZIP_MAGIC {
+                            return Err(format!(
+                                "{label} is not a valid gzip stream (expected 1f 8b 08 magic bytes)."
+                            ));
+                        }
+                        gzip_magic_checked = true;
                     }
-                    header_validated = true;
+                }
+
+                if let Err(err) = decoder.write_all(&chunk) {
+                    if let Some(val_err) = decoder.get_ref().validation_error.clone() {
+                        return Err(val_err);
+                    }
+                    return Err(format!("{label} gzip inflate error: {err}"));
+                }
+
+                downloaded = downloaded.saturating_add(chunk.len() as u64);
+                let percent = total_bytes
+                    .filter(|&t| t > 0)
+                    .map(|t| ((downloaded.saturating_mul(100)) / t).min(100) as u8);
+
+                let should_emit = match percent {
+                    Some(_) => {
+                        percent != last_percent || total_bytes.is_some_and(|t| downloaded == t)
+                    }
+                    None => {
+                        last_unknown_total_reported == 0
+                            || downloaded.saturating_sub(last_unknown_total_reported)
+                                >= UNKNOWN_TOTAL_PROGRESS_STEP_BYTES
+                    }
+                };
+
+                if should_emit {
+                    last_percent = percent;
+                    if percent.is_none() {
+                        last_unknown_total_reported = downloaded;
+                    }
+                    on_progress(DownloadProgress {
+                        downloaded_bytes: downloaded,
+                        total_bytes,
+                        percent,
+                    });
                 }
             }
 
-            file.write_all(&chunk)
-                .map_err(|err| format!("failed writing {label}: {err}"))?;
-            downloaded = downloaded.saturating_add(chunk.len() as u64);
-
-            let percent = total_bytes
-                .filter(|&t| t > 0)
-                .map(|t| ((downloaded.saturating_mul(100)) / t).min(100) as u8);
-
-            let should_emit = match percent {
-                Some(_) => percent != last_percent || total_bytes.is_some_and(|t| downloaded == t),
-                None => {
-                    last_unknown_total_reported == 0
-                        || downloaded.saturating_sub(last_unknown_total_reported)
-                            >= UNKNOWN_TOTAL_PROGRESS_STEP_BYTES
-                }
-            };
-
-            if should_emit {
-                last_percent = percent;
-                if percent.is_none() {
-                    last_unknown_total_reported = downloaded;
-                }
+            if total_bytes.is_none() && downloaded > 0 && downloaded != last_unknown_total_reported
+            {
                 on_progress(DownloadProgress {
                     downloaded_bytes: downloaded,
-                    total_bytes,
-                    percent,
+                    total_bytes: None,
+                    percent: None,
                 });
             }
-        }
 
-        if total_bytes.is_none() && downloaded > 0 && downloaded != last_unknown_total_reported {
-            on_progress(DownloadProgress {
-                downloaded_bytes: downloaded,
-                total_bytes: None,
-                percent: None,
-            });
-        }
+            if downloaded == 0 {
+                return Err(format!("downloaded {label} was empty."));
+            }
 
-        file.flush()
-            .map_err(|err| format!("failed flushing {label}: {err}"))?;
-        drop(file);
+            if !gzip_magic_checked {
+                return Err(format!(
+                    "{label} is not a valid gzip stream (expected 1f 8b 08 magic bytes)."
+                ));
+            }
 
-        if downloaded == 0 {
-            return Err(format!("downloaded {label} was empty."));
-        }
+            let mut writer = decoder.finish().map_err(|err| {
+                format!("{label} gzip stream ended unexpectedly or was corrupt: {err}")
+            })?;
+            writer.validate_remaining()?;
+            if writer.bytes_written == 0 {
+                return Err(format!("downloaded {label} inflated to empty output."));
+            }
+            writer
+                .file
+                .flush()
+                .map_err(|err| format!("failed flushing {label}: {err}"))?;
+            drop(writer);
+        } else {
+            let mut file = file;
+            let mut header_buf: Vec<u8> = Vec::with_capacity(HEADER_SNIFF_LEN);
+            let mut header_validated = options.header_validator.is_none();
 
-        if !header_validated {
-            if let Some(ref validator) = options.header_validator {
-                validator(&header_buf)?;
+            while let Some(chunk_res) = stream.next().await {
+                let chunk = chunk_res.map_err(|err| format!("{label} stream error: {err}"))?;
+
+                if !header_validated {
+                    let need = HEADER_SNIFF_LEN.saturating_sub(header_buf.len());
+                    header_buf.extend_from_slice(&chunk[..chunk.len().min(need)]);
+                    if header_buf.len() >= HEADER_SNIFF_LEN
+                        || total_bytes.is_some_and(|t| t <= header_buf.len() as u64)
+                    {
+                        if let Some(ref validator) = options.header_validator {
+                            validator(&header_buf)?;
+                        }
+                        header_validated = true;
+                    }
+                }
+
+                file.write_all(&chunk)
+                    .map_err(|err| format!("failed writing {label}: {err}"))?;
+                downloaded = downloaded.saturating_add(chunk.len() as u64);
+
+                let percent = total_bytes
+                    .filter(|&t| t > 0)
+                    .map(|t| ((downloaded.saturating_mul(100)) / t).min(100) as u8);
+
+                let should_emit = match percent {
+                    Some(_) => {
+                        percent != last_percent || total_bytes.is_some_and(|t| downloaded == t)
+                    }
+                    None => {
+                        last_unknown_total_reported == 0
+                            || downloaded.saturating_sub(last_unknown_total_reported)
+                                >= UNKNOWN_TOTAL_PROGRESS_STEP_BYTES
+                    }
+                };
+
+                if should_emit {
+                    last_percent = percent;
+                    if percent.is_none() {
+                        last_unknown_total_reported = downloaded;
+                    }
+                    on_progress(DownloadProgress {
+                        downloaded_bytes: downloaded,
+                        total_bytes,
+                        percent,
+                    });
+                }
+            }
+
+            if total_bytes.is_none() && downloaded > 0 && downloaded != last_unknown_total_reported
+            {
+                on_progress(DownloadProgress {
+                    downloaded_bytes: downloaded,
+                    total_bytes: None,
+                    percent: None,
+                });
+            }
+
+            file.flush()
+                .map_err(|err| format!("failed flushing {label}: {err}"))?;
+            drop(file);
+
+            if downloaded == 0 {
+                return Err(format!("downloaded {label} was empty."));
+            }
+
+            if !header_validated {
+                if let Some(ref validator) = options.header_validator {
+                    validator(&header_buf)?;
+                }
             }
         }
 
@@ -747,6 +918,270 @@ mod tests {
         let last = recorded.last().unwrap();
         assert_eq!(last.downloaded_bytes, total_size as u64);
         assert_eq!(last.total_bytes, Some(total_size as u64));
+        assert_eq!(last.percent, Some(100));
+
+        let _ = srv.join();
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    fn gzip_bytes(raw: &[u8]) -> Vec<u8> {
+        use flate2::write::GzEncoder;
+        use flate2::Compression;
+        let mut encoder = GzEncoder::new(Vec::new(), Compression::default());
+        encoder.write_all(raw).unwrap();
+        encoder.finish().unwrap()
+    }
+
+    #[tokio::test]
+    async fn gzip_inflate_aborts_html_404_under_1kb_and_cleans_part_file() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let bytes_sent = Arc::new(AtomicUsize::new(0));
+        let bytes_sent_srv = bytes_sent.clone();
+
+        let srv = thread::spawn(move || {
+            if let Ok((mut stream, _)) = listener.accept() {
+                drain_http_request(&mut stream);
+                let header = "HTTP/1.1 200 OK\r\nContent-Length: 1048576\r\nConnection: close\r\n\r\n";
+                if stream.write_all(header.as_bytes()).is_err() {
+                    return;
+                }
+                let html = b"<!DOCTYPE html><html>404 Not Found</html>";
+                if stream.write_all(html).is_err() {
+                    return;
+                }
+                let _ = stream.flush();
+                bytes_sent_srv.fetch_add(html.len(), Ordering::SeqCst);
+
+                let pad = vec![b'x'; 4096];
+                for _ in 0..16 {
+                    thread::sleep(std::time::Duration::from_millis(25));
+                    if stream.write_all(&pad).is_err() {
+                        break;
+                    }
+                    bytes_sent_srv.fetch_add(pad.len(), Ordering::SeqCst);
+                }
+            }
+        });
+
+        let dir = unique_temp_dir("gz_html_404");
+        let dest = dir.join("tinyasr.tzf");
+        let opts = DownloadOptions::default()
+            .with_gzip_inflate(true)
+            .with_header_validator(|hdr| {
+                if hdr.starts_with(b"TZF7") {
+                    Ok(())
+                } else {
+                    Err("invalid inner magic".to_string())
+                }
+            });
+
+        let err = ArtifactDownloader::new()
+            .unwrap()
+            .download_to_file(&format!("http://{addr}/tinyasr.tzf.gz"), &dest, opts, |_| {})
+            .await
+            .expect_err("HTML payload must fail gzip magic check");
+
+        assert!(err.to_ascii_lowercase().contains("gzip"), "unexpected err: {err}");
+        assert!(!dest.exists());
+        assert!(!part_path_for(&dest).exists());
+        assert!(
+            bytes_sent.load(Ordering::SeqCst) < 1024,
+            "expected < 1 KB transferred before abort, got {} bytes",
+            bytes_sent.load(Ordering::SeqCst)
+        );
+
+        let _ = srv.join();
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn gzip_inflate_aborts_invalid_inner_magic_under_1kb_and_cleans_part_file() {
+        let mut bad_raw = Vec::with_capacity(200_000);
+        bad_raw.extend_from_slice(b"NOPE_NOT_A_TZF_HEADER_AND_MORE_BYTES_");
+        // Use pseudo-varying bytes so gzip emits multiple chunks cleanly.
+        for i in 0..200_000usize {
+            bad_raw.push((i.wrapping_mul(31) ^ (i >> 3)) as u8);
+        }
+        let gz_payload = gzip_bytes(&bad_raw);
+        assert!(gz_payload.len() > 2048);
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let bytes_sent = Arc::new(AtomicUsize::new(0));
+        let bytes_sent_srv = bytes_sent.clone();
+        let server_gz = gz_payload.clone();
+
+        let srv = thread::spawn(move || {
+            if let Ok((mut stream, _)) = listener.accept() {
+                drain_http_request(&mut stream);
+                let header = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                    server_gz.len()
+                );
+                if stream.write_all(header.as_bytes()).is_err() {
+                    return;
+                }
+                for chunk in server_gz.chunks(256) {
+                    if stream.write_all(chunk).is_err() {
+                        break;
+                    }
+                    let _ = stream.flush();
+                    bytes_sent_srv.fetch_add(chunk.len(), Ordering::SeqCst);
+                    thread::sleep(std::time::Duration::from_millis(20));
+                }
+            }
+        });
+
+        let dir = unique_temp_dir("gz_bad_inner");
+        let dest = dir.join("tinyasr.tzf");
+        let opts = DownloadOptions::default()
+            .with_gzip_inflate(true)
+            .with_header_validator(|hdr| {
+                if hdr.starts_with(b"TZF7") {
+                    Ok(())
+                } else {
+                    Err("invalid inner tzf magic".to_string())
+                }
+            });
+
+        let err = ArtifactDownloader::new()
+            .unwrap()
+            .download_to_file(&format!("http://{addr}/tinyasr.tzf.gz"), &dest, opts, |_| {})
+            .await
+            .expect_err("invalid inner magic inside gzip must abort");
+
+        assert!(
+            err.contains("invalid inner tzf magic"),
+            "unexpected err: {err}"
+        );
+        assert!(!dest.exists());
+        assert!(!part_path_for(&dest).exists());
+        assert!(
+            bytes_sent.load(Ordering::SeqCst) < 1024,
+            "expected < 1 KB transferred before abort, got {} bytes",
+            bytes_sent.load(Ordering::SeqCst)
+        );
+
+        let _ = srv.join();
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn gzip_inflate_cleans_part_file_on_truncated_stream() {
+        let mut raw = Vec::with_capacity(64_000);
+        raw.extend_from_slice(b"TZF7");
+        for i in 0..64_000usize {
+            raw.push((i.wrapping_mul(17) ^ (i >> 5)) as u8);
+        }
+        let gz = gzip_bytes(&raw);
+        let truncated = gz[..gz.len() / 2].to_vec();
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let srv = thread::spawn(move || {
+            if let Ok((mut stream, _)) = listener.accept() {
+                drain_http_request(&mut stream);
+                let header = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                    truncated.len()
+                );
+                let _ = stream.write_all(header.as_bytes());
+                let _ = stream.write_all(&truncated);
+                let _ = stream.flush();
+            }
+        });
+
+        let dir = unique_temp_dir("gz_truncated");
+        let dest = dir.join("tinyasr.tzf");
+        let opts = DownloadOptions::default()
+            .with_gzip_inflate(true)
+            .with_header_validator(|hdr| {
+                if hdr.starts_with(b"TZF7") {
+                    Ok(())
+                } else {
+                    Err("bad inner magic".to_string())
+                }
+            });
+
+        let res = ArtifactDownloader::new()
+            .unwrap()
+            .download_to_file(&format!("http://{addr}/tinyasr.tzf.gz"), &dest, opts, |_| {})
+            .await;
+
+        assert!(res.is_err(), "truncated gzip stream must fail");
+        assert!(!dest.exists());
+        assert!(!part_path_for(&dest).exists());
+
+        let _ = srv.join();
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn gzip_inflate_commits_uncompressed_tzf7_atomically_with_throttled_progress() {
+        let mut raw = Vec::with_capacity(8192);
+        raw.extend_from_slice(b"TZF7");
+        for i in 0..8188usize {
+            raw.push((i.wrapping_mul(29) ^ (i >> 2)) as u8);
+        }
+        let gz = gzip_bytes(&raw);
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server_gz = gz.clone();
+        let srv = thread::spawn(move || {
+            if let Ok((mut stream, _)) = listener.accept() {
+                drain_http_request(&mut stream);
+                let header = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                    server_gz.len()
+                );
+                let _ = stream.write_all(header.as_bytes());
+                for chunk in server_gz.chunks(32) {
+                    if stream.write_all(chunk).is_err() {
+                        break;
+                    }
+                    let _ = stream.flush();
+                }
+            }
+        });
+
+        let dir = unique_temp_dir("gz_valid");
+        let dest = dir.join("tinyasr.tzf");
+        let events = Arc::new(Mutex::new(Vec::<DownloadProgress>::new()));
+        let events_cb = events.clone();
+        let opts = DownloadOptions::default()
+            .with_gzip_inflate(true)
+            .with_header_validator(|hdr| {
+                if hdr.starts_with(b"TZF7") && hdr.len() >= 16 {
+                    Ok(())
+                } else {
+                    Err("bad inner magic".to_string())
+                }
+            });
+
+        let committed = ArtifactDownloader::new()
+            .unwrap()
+            .download_to_file(&format!("http://{addr}/tinyasr.tzf.gz"), &dest, opts, move |p| {
+                events_cb.lock().unwrap().push(p);
+            })
+            .await
+            .expect("valid gzipped TZF7 download must succeed");
+
+        assert_eq!(committed, dest);
+        assert_eq!(fs::read(&dest).unwrap(), raw);
+        assert!(!part_path_for(&dest).exists());
+        assert!(!dir.join("tinyasr.tzf.gz").exists(), "must not keep duplicate .gz");
+
+        let recorded = events.lock().unwrap().clone();
+        assert!(!recorded.is_empty());
+        assert!(recorded.len() <= 101);
+        for pair in recorded.windows(2) {
+            assert!(pair[1].percent >= pair[0].percent);
+        }
+        let last = recorded.last().unwrap();
+        assert_eq!(last.downloaded_bytes, gz.len() as u64);
+        assert_eq!(last.total_bytes, Some(gz.len() as u64));
         assert_eq!(last.percent, Some(100));
 
         let _ = srv.join();

@@ -21,13 +21,17 @@ export function ModelProfilesPanel({
   const [addingCustomModel, setAddingCustomModel] = useState<boolean>(false);
   const [customBusy, setCustomBusy] = useState<boolean>(false);
 
-  async function triggerDownload(modelId: string) {
+  async function triggerDownload(model: ModelCatalogEntry) {
     setError(null);
     setFeedback(null);
     try {
-      await bridge.downloadModel(modelId);
-      const saved = await bridge.patchSettings({ localModelId: modelId });
-      setFeedback(`model '${modelId}' downloaded and active for ${saved.gpuBackend} gpu dictation.`);
+      await bridge.downloadModel(model.id);
+      const saved = await bridge.patchSettings({ localModelId: model.id });
+      const target =
+        model.engine === "tinyAsr"
+          ? "0 mb vram cpu dictation"
+          : `${saved.gpuBackend} gpu dictation`;
+      setFeedback(`model '${model.id}' downloaded and active for ${target}.`);
     } catch (err) {
       setError(String(err).toLowerCase());
     }
@@ -106,7 +110,9 @@ export function ModelProfilesPanel({
                 bridge.unloadWorker().catch((err) => setError(String(err).toLowerCase()));
               }}
             >
-              unload gpu
+              {(workerStatus.device ?? "").toLowerCase().includes("0 mb vram")
+                ? "unload cpu"
+                : "unload gpu"}
             </button>
           )}
           <button
@@ -183,6 +189,9 @@ export function ModelProfilesPanel({
                   {m.engine === "gemma4Audio" && (
                     <span className="accent-tag tag-lilac">speech-llm</span>
                   )}
+                  {m.engine === "tinyAsr" && (
+                    <span className="accent-tag tag-muted">cpu · 0 mb vram</span>
+                  )}
                   {!m.supportsTimestamps && (
                     <span className="accent-tag tag-muted">dictation only</span>
                   )}
@@ -222,7 +231,7 @@ export function ModelProfilesPanel({
                   <button
                     type="button"
                     className="tactile-chip chip-sm is-active"
-                    onClick={() => triggerDownload(m.id)}
+                    onClick={() => triggerDownload(m)}
                     disabled={Boolean(downloadProgress)}
                   >
                     {isDownloading ? "downloading…" : "download"}

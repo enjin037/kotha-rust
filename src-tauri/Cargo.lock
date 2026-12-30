@@ -2344,6 +2344,7 @@ dependencies = [
  "base64 0.22.1",
  "chrono",
  "cpal",
+ "flate2",
  "futures-util",
  "keyring",
  "reqwest 0.12.28",
@@ -2356,6 +2357,7 @@ dependencies = [
  "tauri-plugin-dialog",
  "tauri-plugin-global-shortcut",
  "tauri-plugin-single-instance",
+ "tinyasr",
  "tokio",
  "tokio-tungstenite",
  "unicode-normalization",
@@ -4779,6 +4781,10 @@ dependencies = [
  "num-conv",
  "time-core",
 ]
+
+[[package]]
+name = "tinyasr"
+version = "0.1.0"
 
 [[package]]
 name = "tinystr"

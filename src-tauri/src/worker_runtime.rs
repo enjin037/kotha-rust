@@ -3,6 +3,7 @@ use crate::llama_worker::{
 };
 use crate::models::ResolvedLocalModel;
 use crate::settings::GpuBackend;
+use crate::tinyasr_worker::{RealTinyAsrProcessAdapter, TinyAsrWorkerConfig};
 use crate::whisper_worker::{RealWhisperProcessAdapter, TimedSegment};
 use serde::Serialize;
 use std::fs::{self, OpenOptions};
@@ -72,6 +73,46 @@ pub trait WhisperProcessAdapter: Send + Sync {
     fn spawn(&self, model_path: &Path) -> Result<Box<dyn WhisperProcess>, String>;
 }
 
+pub trait TinyAsrProcess: Send {
+    fn device(&self) -> &str;
+    fn is_alive(&mut self) -> bool;
+    fn session_start(
+        &mut self,
+        lang: &str,
+        context_phrases: &[String],
+        beam: usize,
+        low_cpu: bool,
+        normalize_nfc: bool,
+    ) -> Result<(), String>;
+    fn session_push(
+        &mut self,
+        samples_16k: &[f32],
+        on_interim: &dyn Fn(String),
+    ) -> Result<(), String>;
+    fn session_finish(&mut self) -> Result<String, String>;
+    fn session_cancel(&mut self);
+    fn transcribe(
+        &mut self,
+        model: &ResolvedLocalModel,
+        samples_16k: &[f32],
+        context_phrases: &[String],
+        beam: usize,
+    ) -> Result<String, String>;
+    fn transcribe_meeting_segments(
+        &mut self,
+        model: &ResolvedLocalModel,
+        samples_16k: &[f32],
+        context_phrases: &[String],
+        beam: usize,
+        on_progress: &dyn Fn(u8),
+    ) -> Result<Vec<TimedSegment>, String>;
+    fn shutdown(&mut self);
+}
+
+pub trait TinyAsrProcessAdapter: Send + Sync {
+    fn spawn(&self, config: &TinyAsrWorkerConfig) -> Result<Box<dyn TinyAsrProcess>, String>;
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct LlamaServerConfig {
     pub backend: GpuBackend,
@@ -139,26 +180,46 @@ struct LlamaSlot {
     last_used: Instant,
 }
 
+struct TinyAsrSlot {
+    process: Box<dyn TinyAsrProcess>,
+    last_used: Instant,
+}
+
+struct TinyAsrHandle {
+    config: TinyAsrWorkerConfig,
+    device: String,
+    slot: Mutex<TinyAsrSlot>,
+}
+
 #[derive(Default)]
 struct RuntimeState {
     whisper: Option<Arc<WhisperHandle>>,
     llama: Option<LlamaSlot>,
-    /// Monotonic cross-worker VRAM ownership epoch (bumped on Whisper/Llama activation or `unload_all`).
+    tinyasr: Option<Arc<TinyAsrHandle>>,
+    /// Monotonic cross-worker ownership epoch (bumped on Whisper/Llama/TinyASR activation or `unload_all`).
     vram_epoch: u64,
-    /// Monotonic Llama-only epoch (bumped on `evict_for_backend_switch` without disturbing Whisper).
+    /// Monotonic Llama-only epoch (bumped on `evict_for_backend_switch` without disturbing Whisper/TinyASR).
     llama_epoch: u64,
-    /// Mutual exclusion flags preventing concurrent Whisper & Llama GPU spawns on 6 GB VRAM.
+    /// Mutual exclusion flags preventing concurrent Whisper, Llama, and TinyASR spawns.
     spawning_whisper: bool,
     spawning_llama: bool,
+    spawning_tinyasr: bool,
     /// Active Llama inference requests; prevents idle watchdog from killing `llama-server` mid-request.
     llama_in_flight_requests: usize,
+}
+
+#[derive(Clone, Copy)]
+enum SpawnWorkerKind {
+    Whisper,
+    Llama,
+    TinyAsr,
 }
 
 struct SpawnFlagGuard {
     state: Arc<Mutex<RuntimeState>>,
     condvar: Arc<Condvar>,
     notify: Arc<Notify>,
-    is_llama: bool,
+    kind: SpawnWorkerKind,
 }
 
 impl Drop for SpawnFlagGuard {
@@ -168,10 +229,10 @@ impl Drop for SpawnFlagGuard {
                 .state
                 .lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
-            if self.is_llama {
-                guard.spawning_llama = false;
-            } else {
-                guard.spawning_whisper = false;
+            match self.kind {
+                SpawnWorkerKind::Whisper => guard.spawning_whisper = false,
+                SpawnWorkerKind::Llama => guard.spawning_llama = false,
+                SpawnWorkerKind::TinyAsr => guard.spawning_tinyasr = false,
             }
         }
         self.condvar.notify_all();
@@ -193,14 +254,15 @@ impl Drop for LlamaRequestGuard {
     }
 }
 
-/// Unified runtime owning both the isolated Local GPU Worker (`kotha-whisper-worker`) and
-/// Local LLM Worker (`llama-server`) behind a single 6 GB VRAM mutual-exclusion coordinator,
-/// single-flight spawn serialization on both workers, non-mutating CPU fallback, and
-/// 0 MB VRAM idle-timeout unload.
+/// Unified runtime owning the isolated Local GPU Worker (`kotha-whisper-worker`),
+/// Local LLM Worker (`llama-server`), and Local CPU Worker (`kotha-tinyasr-worker`) behind
+/// single-active-worker mutual exclusion, single-flight spawn serialization, non-mutating
+/// CPU fallback for Llama, and shared idle-timeout unload.
 #[derive(Clone)]
 pub struct LocalWorkerRuntime {
     whisper_adapter: Arc<dyn WhisperProcessAdapter>,
     llama_adapter: Arc<dyn LlamaProcessAdapter>,
+    tinyasr_adapter: Arc<dyn TinyAsrProcessAdapter>,
     state: Arc<Mutex<RuntimeState>>,
     spawn_condvar: Arc<Condvar>,
     spawn_notify: Arc<Notify>,
@@ -208,6 +270,8 @@ pub struct LocalWorkerRuntime {
     whisper_spawn_lock: Arc<Mutex<()>>,
     /// Serializes cold Llama spawns so background prewarm and transcribe never spawn two servers.
     llama_spawn_lock: Arc<tokio::sync::Mutex<()>>,
+    /// Serializes cold TinyASR spawns so background prewarm and session_start never double-spawn.
+    tinyasr_spawn_lock: Arc<Mutex<()>>,
 }
 
 impl Default for LocalWorkerRuntime {
@@ -218,24 +282,40 @@ impl Default for LocalWorkerRuntime {
 
 impl LocalWorkerRuntime {
     pub fn new() -> Self {
-        Self::with_adapters(
+        Self::with_all_adapters(
             Arc::new(RealWhisperProcessAdapter),
             Arc::new(RealLlamaProcessAdapter),
+            Arc::new(RealTinyAsrProcessAdapter),
         )
     }
 
+    #[cfg(test)]
     pub fn with_adapters(
         whisper_adapter: Arc<dyn WhisperProcessAdapter>,
         llama_adapter: Arc<dyn LlamaProcessAdapter>,
     ) -> Self {
+        Self::with_all_adapters(
+            whisper_adapter,
+            llama_adapter,
+            Arc::new(RealTinyAsrProcessAdapter),
+        )
+    }
+
+    pub fn with_all_adapters(
+        whisper_adapter: Arc<dyn WhisperProcessAdapter>,
+        llama_adapter: Arc<dyn LlamaProcessAdapter>,
+        tinyasr_adapter: Arc<dyn TinyAsrProcessAdapter>,
+    ) -> Self {
         Self {
             whisper_adapter,
             llama_adapter,
+            tinyasr_adapter,
             state: Arc::new(Mutex::new(RuntimeState::default())),
             spawn_condvar: Arc::new(Condvar::new()),
             spawn_notify: Arc::new(Notify::new()),
             whisper_spawn_lock: Arc::new(Mutex::new(())),
             llama_spawn_lock: Arc::new(tokio::sync::Mutex::new(())),
+            tinyasr_spawn_lock: Arc::new(Mutex::new(())),
         }
     }
 
@@ -251,6 +331,13 @@ impl LocalWorkerRuntime {
         eprintln!("[kotha LLM Worker] Unloaded llama-server (0 MB VRAM).");
     }
 
+    fn shutdown_tinyasr_handle(handle: Arc<TinyAsrHandle>) {
+        if let Ok(mut t) = handle.slot.lock() {
+            t.process.shutdown();
+        }
+        eprintln!("[kotha TinyASR Worker] Unloaded local CPU worker (0 MB VRAM).");
+    }
+
     pub fn status(&self) -> WorkerStatusInfo {
         let guard = self.state.lock().expect("worker runtime mutex poisoned");
 
@@ -262,55 +349,76 @@ impl LocalWorkerRuntime {
                 } else {
                     handle.device.clone()
                 };
-                WorkerStatusInfo {
+                Some(WorkerStatusInfo {
                     running: true,
                     device: Some(device),
                     model_path: Some(handle.model_path.display().to_string()),
-                }
+                })
             }
-            None => WorkerStatusInfo {
-                running: false,
-                device: None,
-                model_path: None,
-            },
+            None => None,
         };
 
-        let l = match guard.llama.as_ref() {
-            Some(slot) => WorkerStatusInfo {
-                running: true,
-                device: Some(format!("{} · llama", slot.process.device())),
-                model_path: Some(slot.config.model_path.display().to_string()),
-            },
-            None => WorkerStatusInfo {
-                running: false,
-                device: None,
-                model_path: None,
-            },
-        };
+        let l = guard.llama.as_ref().map(|slot| WorkerStatusInfo {
+            running: true,
+            device: Some(format!("{} · llama", slot.process.device())),
+            model_path: Some(slot.config.model_path.display().to_string()),
+        });
 
-        match (w.running, l.running) {
-            (true, true) => WorkerStatusInfo {
+        let t = guard.tinyasr.as_ref().map(|handle| {
+            let busy = handle.slot.try_lock().is_err();
+            let device = if busy {
+                format!("{} (busy)", handle.device)
+            } else {
+                handle.device.clone()
+            };
+            WorkerStatusInfo {
                 running: true,
-                device: Some("whisper + llama".to_string()),
-                model_path: l.model_path.or(w.model_path),
-            },
-            (true, false) => w,
-            (false, true) => l,
-            (false, false) => WorkerStatusInfo {
+                device: Some(device),
+                model_path: Some(handle.config.asr_path.display().to_string()),
+            }
+        });
+
+        match (w, l, t) {
+            (Some(w), None, None) => w,
+            (None, Some(l), None) => l,
+            (None, None, Some(t)) => t,
+            (None, None, None) => WorkerStatusInfo {
                 running: false,
                 device: None,
                 model_path: None,
+            },
+            (w, l, t) => WorkerStatusInfo {
+                running: true,
+                device: Some(
+                    [
+                        w.as_ref().and_then(|s| s.device.as_deref()),
+                        l.as_ref().and_then(|s| s.device.as_deref()),
+                        t.as_ref().and_then(|s| s.device.as_deref()),
+                    ]
+                    .into_iter()
+                    .flatten()
+                    .collect::<Vec<_>>()
+                    .join(" + "),
+                ),
+                model_path: l
+                    .and_then(|s| s.model_path)
+                    .or_else(|| w.and_then(|s| s.model_path))
+                    .or_else(|| t.and_then(|s| s.model_path)),
             },
         }
     }
 
-    /// Unload both isolated local workers immediately (0 MB VRAM) and cancel any in-flight spawns.
+    /// Unload all isolated local workers immediately (0 MB VRAM) and cancel any in-flight spawns.
     pub fn unload_all(&self) {
-        let (whisper, llama) = {
+        let (whisper, llama, tinyasr) = {
             let mut guard = self.state.lock().expect("worker runtime mutex poisoned");
             guard.vram_epoch = guard.vram_epoch.wrapping_add(1);
             guard.llama_epoch = guard.llama_epoch.wrapping_add(1);
-            (guard.whisper.take(), guard.llama.take())
+            (
+                guard.whisper.take(),
+                guard.llama.take(),
+                guard.tinyasr.take(),
+            )
         };
         if let Some(w) = whisper {
             Self::shutdown_whisper_handle(w);
@@ -318,10 +426,13 @@ impl LocalWorkerRuntime {
         if let Some(l) = llama {
             Self::shutdown_llama_slot(l);
         }
+        if let Some(t) = tinyasr {
+            Self::shutdown_tinyasr_handle(t);
+        }
     }
 
     /// Evict the GPU-backend-sensitive Local LLM Worker (and cancel any in-flight Llama launch)
-    /// when the user switches Vulkan ↔ CUDA, without disturbing Whisper.
+    /// when the user switches Vulkan ↔ CUDA, without disturbing Whisper or TinyASR.
     pub fn evict_for_backend_switch(&self) -> WorkerStatusInfo {
         let llama = {
             let mut guard = self.state.lock().expect("worker runtime mutex poisoned");
@@ -338,7 +449,7 @@ impl LocalWorkerRuntime {
     /// Never terminates a worker that is actively serving an in-flight transcription.
     /// Returns `true` if at least one worker was terminated.
     pub fn unload_if_idle(&self, idle_timeout: Duration) -> bool {
-        let (whisper_to_shutdown, llama_to_shutdown) = {
+        let (whisper_to_shutdown, llama_to_shutdown, tinyasr_to_shutdown) = {
             let mut guard = self.state.lock().expect("worker runtime mutex poisoned");
             let w_idle = guard.whisper.as_ref().is_some_and(|handle| {
                 handle
@@ -354,7 +465,15 @@ impl LocalWorkerRuntime {
                     .as_ref()
                     .is_some_and(|l| l.last_used.elapsed() >= idle_timeout);
             let l = if l_idle { guard.llama.take() } else { None };
-            (w, l)
+
+            let t_idle = guard.tinyasr.as_ref().is_some_and(|handle| {
+                handle
+                    .slot
+                    .try_lock()
+                    .is_ok_and(|t| t.last_used.elapsed() >= idle_timeout)
+            });
+            let t = if t_idle { guard.tinyasr.take() } else { None };
+            (w, l, t)
         };
 
         let mut unloaded_any = false;
@@ -374,6 +493,14 @@ impl LocalWorkerRuntime {
             );
             unloaded_any = true;
         }
+        if let Some(t) = tinyasr_to_shutdown {
+            Self::shutdown_tinyasr_handle(t);
+            eprintln!(
+                "[kotha TinyASR Worker] Idle timeout ({}s) reached — terminated local CPU worker to reclaim RAM.",
+                idle_timeout.as_secs()
+            );
+            unloaded_any = true;
+        }
         unloaded_any
     }
 
@@ -383,20 +510,21 @@ impl LocalWorkerRuntime {
             .lock()
             .expect("whisper spawn lock poisoned");
 
-        // Coordinate cross-worker VRAM ownership atomically before spawning.
-        let (epoch, evicted_llama, evicted_whisper, warm_hit) = {
+        // Coordinate cross-worker ownership atomically before spawning.
+        let (epoch, evicted_llama, evicted_tinyasr, evicted_whisper, warm_hit) = {
             let mut guard = self.state.lock().expect("worker runtime mutex poisoned");
-            while guard.spawning_llama {
+            while guard.spawning_llama || guard.spawning_tinyasr {
                 guard = self
                     .spawn_condvar
                     .wait(guard)
                     .expect("worker runtime condvar poisoned");
             }
 
-            // Bump VRAM epoch so any trailing Llama call cannot claim VRAM concurrently.
+            // Bump epoch so any trailing Llama or TinyASR call cannot coexist concurrently.
             guard.vram_epoch = guard.vram_epoch.wrapping_add(1);
             let epoch = guard.vram_epoch;
             let evicted_llama = guard.llama.take();
+            let evicted_tinyasr = guard.tinyasr.take();
 
             let mut warm_hit: Option<Arc<WhisperHandle>> = None;
             let mut evicted_whisper: Option<Arc<WhisperHandle>> = None;
@@ -424,11 +552,14 @@ impl LocalWorkerRuntime {
             if warm_hit.is_none() {
                 guard.spawning_whisper = true;
             }
-            (epoch, evicted_llama, evicted_whisper, warm_hit)
+            (epoch, evicted_llama, evicted_tinyasr, evicted_whisper, warm_hit)
         };
 
         if let Some(l) = evicted_llama {
             Self::shutdown_llama_slot(l);
+        }
+        if let Some(t) = evicted_tinyasr {
+            Self::shutdown_tinyasr_handle(t);
         }
         if let Some(old_w) = evicted_whisper {
             Self::shutdown_whisper_handle(old_w);
@@ -442,7 +573,7 @@ impl LocalWorkerRuntime {
             state: self.state.clone(),
             condvar: self.spawn_condvar.clone(),
             notify: self.spawn_notify.clone(),
-            is_llama: false,
+            kind: SpawnWorkerKind::Whisper,
         };
 
         let process = self.whisper_adapter.spawn(model_path)?;
@@ -562,48 +693,60 @@ impl LocalWorkerRuntime {
 
         // Wait asynchronously if a Whisper spawn is currently active so both binaries never
         // allocate 6 GB VRAM simultaneously, then claim VRAM ownership atomically.
-        let (vram_epoch, llama_epoch, evicted_whisper, evicted_llama, warm_hit) = loop {
-            let notified = self.spawn_notify.notified();
-            tokio::pin!(notified);
-            notified.as_mut().enable();
+        let (vram_epoch, llama_epoch, evicted_whisper, evicted_tinyasr, evicted_llama, warm_hit) =
+            loop {
+                let notified = self.spawn_notify.notified();
+                tokio::pin!(notified);
+                notified.as_mut().enable();
 
-            let step = {
-                let mut guard = self.state.lock().expect("worker runtime mutex poisoned");
-                if guard.spawning_whisper {
-                    None
-                } else {
-                    guard.vram_epoch = guard.vram_epoch.wrapping_add(1);
-                    let v_epoch = guard.vram_epoch;
-                    let l_epoch = guard.llama_epoch;
-                    let evicted_whisper = guard.whisper.take();
+                let step = {
+                    let mut guard = self.state.lock().expect("worker runtime mutex poisoned");
+                    if guard.spawning_whisper || guard.spawning_tinyasr {
+                        None
+                    } else {
+                        guard.vram_epoch = guard.vram_epoch.wrapping_add(1);
+                        let v_epoch = guard.vram_epoch;
+                        let l_epoch = guard.llama_epoch;
+                        let evicted_whisper = guard.whisper.take();
+                        let evicted_tinyasr = guard.tinyasr.take();
 
-                    let mut warm_hit: Option<Arc<dyn LlamaProcess>> = None;
-                    let mut evicted_llama: Option<LlamaSlot> = None;
+                        let mut warm_hit: Option<Arc<dyn LlamaProcess>> = None;
+                        let mut evicted_llama: Option<LlamaSlot> = None;
 
-                    if let Some(running) = guard.llama.as_mut() {
-                        if running.process.is_alive() && running.config == config {
-                            running.last_used = Instant::now();
-                            warm_hit = Some(running.process.clone());
-                        } else {
-                            evicted_llama = guard.llama.take();
+                        if let Some(running) = guard.llama.as_mut() {
+                            if running.process.is_alive() && running.config == config {
+                                running.last_used = Instant::now();
+                                warm_hit = Some(running.process.clone());
+                            } else {
+                                evicted_llama = guard.llama.take();
+                            }
                         }
-                    }
 
-                    if warm_hit.is_none() {
-                        guard.spawning_llama = true;
+                        if warm_hit.is_none() {
+                            guard.spawning_llama = true;
+                        }
+                        Some((
+                            v_epoch,
+                            l_epoch,
+                            evicted_whisper,
+                            evicted_tinyasr,
+                            evicted_llama,
+                            warm_hit,
+                        ))
                     }
-                    Some((v_epoch, l_epoch, evicted_whisper, evicted_llama, warm_hit))
+                };
+
+                if let Some(res) = step {
+                    break res;
                 }
+                notified.await;
             };
-
-            if let Some(res) = step {
-                break res;
-            }
-            notified.await;
-        };
 
         if let Some(w) = evicted_whisper {
             Self::shutdown_whisper_handle(w);
+        }
+        if let Some(t) = evicted_tinyasr {
+            Self::shutdown_tinyasr_handle(t);
         }
         if let Some(old_l) = evicted_llama {
             Self::shutdown_llama_slot(old_l);
@@ -616,7 +759,7 @@ impl LocalWorkerRuntime {
             state: self.state.clone(),
             condvar: self.spawn_condvar.clone(),
             notify: self.spawn_notify.clone(),
-            is_llama: true,
+            kind: SpawnWorkerKind::Llama,
         };
 
         let is_still_current = || {
@@ -765,6 +908,213 @@ impl LocalWorkerRuntime {
             clean_llm_output(&raw, req.normalize_nfc),
             format!("{} · gemma-4-e2b", process.device()),
         ))
+    }
+
+    fn acquire_tinyasr(&self, config: &TinyAsrWorkerConfig) -> Result<Arc<TinyAsrHandle>, String> {
+        let _spawn_guard = self
+            .tinyasr_spawn_lock
+            .lock()
+            .expect("tinyasr spawn lock poisoned");
+
+        let (epoch, evicted_whisper, evicted_llama, evicted_tinyasr, warm_hit) = {
+            let mut guard = self.state.lock().expect("worker runtime mutex poisoned");
+            while guard.spawning_whisper || guard.spawning_llama {
+                guard = self
+                    .spawn_condvar
+                    .wait(guard)
+                    .expect("worker runtime condvar poisoned");
+            }
+
+            guard.vram_epoch = guard.vram_epoch.wrapping_add(1);
+            let epoch = guard.vram_epoch;
+            let evicted_whisper = guard.whisper.take();
+            let evicted_llama = guard.llama.take();
+
+            let mut warm_hit: Option<Arc<TinyAsrHandle>> = None;
+            let mut evicted_tinyasr: Option<Arc<TinyAsrHandle>> = None;
+
+            if let Some(existing) = guard.tinyasr.as_ref().cloned() {
+                let reuse = if existing.config == *config {
+                    match existing.slot.try_lock() {
+                        Ok(mut t) => t.process.is_alive(),
+                        Err(std::sync::TryLockError::WouldBlock) => true,
+                        Err(std::sync::TryLockError::Poisoned(_)) => false,
+                    }
+                } else {
+                    false
+                };
+                if reuse {
+                    warm_hit = Some(existing);
+                } else {
+                    evicted_tinyasr = guard.tinyasr.take();
+                }
+            }
+
+            if warm_hit.is_none() {
+                guard.spawning_tinyasr = true;
+            }
+            (epoch, evicted_whisper, evicted_llama, evicted_tinyasr, warm_hit)
+        };
+
+        if let Some(w) = evicted_whisper {
+            Self::shutdown_whisper_handle(w);
+        }
+        if let Some(l) = evicted_llama {
+            Self::shutdown_llama_slot(l);
+        }
+        if let Some(old_t) = evicted_tinyasr {
+            Self::shutdown_tinyasr_handle(old_t);
+        }
+        if let Some(hit) = warm_hit {
+            return Ok(hit);
+        }
+
+        let _flag_guard = SpawnFlagGuard {
+            state: self.state.clone(),
+            condvar: self.spawn_condvar.clone(),
+            notify: self.spawn_notify.clone(),
+            kind: SpawnWorkerKind::TinyAsr,
+        };
+
+        let process = self.tinyasr_adapter.spawn(config)?;
+        let device = process.device().to_string();
+        let fresh = Arc::new(TinyAsrHandle {
+            config: config.clone(),
+            device,
+            slot: Mutex::new(TinyAsrSlot {
+                process,
+                last_used: Instant::now(),
+            }),
+        });
+
+        let install_res = {
+            let mut guard = self.state.lock().expect("worker runtime mutex poisoned");
+            if guard.vram_epoch != epoch {
+                Err(fresh)
+            } else {
+                let replaced = guard.tinyasr.replace(fresh.clone());
+                Ok((fresh, replaced))
+            }
+        };
+
+        match install_res {
+            Ok((installed, replaced)) => {
+                if let Some(old) = replaced {
+                    Self::shutdown_tinyasr_handle(old);
+                }
+                Ok(installed)
+            }
+            Err(stale) => {
+                Self::shutdown_tinyasr_handle(stale);
+                Err("TinyASR worker spawn was superseded by another worker request.".to_string())
+            }
+        }
+    }
+
+    fn remove_tinyasr(&self, target: &Arc<TinyAsrHandle>) {
+        let mut guard = self.state.lock().expect("worker runtime mutex poisoned");
+        if guard
+            .tinyasr
+            .as_ref()
+            .is_some_and(|t| Arc::ptr_eq(t, target))
+        {
+            guard.tinyasr.take();
+        }
+    }
+
+    fn with_tinyasr_slot<T>(
+        &self,
+        config: &TinyAsrWorkerConfig,
+        op: impl FnOnce(&mut dyn TinyAsrProcess) -> Result<T, String>,
+    ) -> Result<(T, String), String> {
+        let handle = self.acquire_tinyasr(config)?;
+        let mut slot = handle.slot.lock().expect("tinyasr slot instance poisoned");
+
+        match op(&mut *slot.process) {
+            Ok(val) => {
+                slot.last_used = Instant::now();
+                let device = slot.process.device().to_string();
+                Ok((val, device))
+            }
+            Err(err) => {
+                let alive = slot.process.is_alive();
+                if alive {
+                    slot.last_used = Instant::now();
+                } else {
+                    drop(slot);
+                    self.remove_tinyasr(&handle);
+                }
+                Err(err)
+            }
+        }
+    }
+
+    /// Pre-warm the Local CPU Worker (`kotha-tinyasr-worker`) while the user speaks.
+    pub fn prewarm_tinyasr(&self, config: &TinyAsrWorkerConfig) {
+        let _ = self.acquire_tinyasr(config);
+    }
+
+    /// Run a native TinyASR **Live Local Streaming** session (320 ms chunks) on the warm CPU worker.
+    #[allow(clippy::too_many_arguments)]
+    pub fn run_tinyasr_live_session(
+        &self,
+        config: &TinyAsrWorkerConfig,
+        lang: &str,
+        context_phrases: &[String],
+        beam: usize,
+        low_cpu: bool,
+        normalize_nfc: bool,
+        f32_rx: &mut tokio::sync::mpsc::UnboundedReceiver<Vec<f32>>,
+        aborted: &std::sync::atomic::AtomicBool,
+        on_interim: &dyn Fn(String),
+    ) -> Result<(String, String), String> {
+        self.with_tinyasr_slot(config, |proc| {
+            proc.session_start(lang, context_phrases, beam, low_cpu, normalize_nfc)?;
+            while let Some(chunk) = f32_rx.blocking_recv() {
+                if aborted.load(std::sync::atomic::Ordering::Acquire) {
+                    proc.session_cancel();
+                    return Ok(String::new());
+                }
+                proc.session_push(&chunk, on_interim)?;
+            }
+            if aborted.load(std::sync::atomic::Ordering::Acquire) {
+                proc.session_cancel();
+                return Ok(String::new());
+            }
+            proc.session_finish()
+        })
+    }
+
+    /// Transcribe full-utterance dictation audio on the isolated Local CPU Worker (`tinyasr-indic-f32` or fallback).
+    pub fn transcribe_tinyasr(
+        &self,
+        model: &ResolvedLocalModel,
+        config: &TinyAsrWorkerConfig,
+        samples_16k: &[f32],
+        context_phrases: &[String],
+        beam: usize,
+    ) -> Result<(String, String), String> {
+        self.with_tinyasr_slot(config, |proc| {
+            proc.transcribe(model, samples_16k, context_phrases, beam)
+        })
+    }
+
+    /// Transcribe a long-form Meeting Session into timestamped segments on the Local CPU Worker.
+    pub fn transcribe_tinyasr_meeting_segments<F>(
+        &self,
+        model: &ResolvedLocalModel,
+        config: &TinyAsrWorkerConfig,
+        samples_16k: &[f32],
+        context_phrases: &[String],
+        beam: usize,
+        on_progress: F,
+    ) -> Result<(Vec<TimedSegment>, String), String>
+    where
+        F: Fn(u8),
+    {
+        self.with_tinyasr_slot(config, |proc| {
+            proc.transcribe_meeting_segments(model, samples_16k, context_phrases, beam, &on_progress)
+        })
     }
 }
 
@@ -1029,6 +1379,7 @@ mod tests {
                 engine: ModelEngine::Whisper,
                 language: None,
                 supports_timestamps: true,
+                supports_live_streaming: false,
                 normalize_nfc: false,
                 default_prompt: None,
             },
@@ -1391,5 +1742,308 @@ mod tests {
             !crash_rt.status().running,
             "crashed llama-server must be evicted from runtime slot"
         );
+    }
+
+    struct FakeTinyAsrProcess {
+        device: String,
+        alive: Arc<AtomicBool>,
+        shutdowns: Arc<AtomicUsize>,
+        live_count: Arc<AtomicUsize>,
+        cancelled: Arc<AtomicBool>,
+        crash_on_transcribe: bool,
+        push_delay: Duration,
+    }
+
+    impl TinyAsrProcess for FakeTinyAsrProcess {
+        fn device(&self) -> &str {
+            &self.device
+        }
+
+        fn is_alive(&mut self) -> bool {
+            self.alive.load(Ordering::SeqCst)
+        }
+
+        fn session_start(
+            &mut self,
+            _lang: &str,
+            _context_phrases: &[String],
+            _beam: usize,
+            _low_cpu: bool,
+            _normalize_nfc: bool,
+        ) -> Result<(), String> {
+            Ok(())
+        }
+
+        fn session_push(
+            &mut self,
+            _samples_16k: &[f32],
+            on_interim: &dyn Fn(String),
+        ) -> Result<(), String> {
+            if !self.push_delay.is_zero() {
+                std::thread::sleep(self.push_delay);
+            }
+            on_interim("হ্যালো React".to_string());
+            Ok(())
+        }
+
+        fn session_finish(&mut self) -> Result<String, String> {
+            Ok("হ্যালো React ES6।".to_string())
+        }
+
+        fn session_cancel(&mut self) {
+            self.cancelled.store(true, Ordering::SeqCst);
+        }
+
+        fn transcribe(
+            &mut self,
+            _model: &ResolvedLocalModel,
+            _samples_16k: &[f32],
+            _context_phrases: &[String],
+            _beam: usize,
+        ) -> Result<String, String> {
+            if self.crash_on_transcribe {
+                self.shutdown();
+                return Err("simulated tinyasr crash".to_string());
+            }
+            Ok("হ্যালো tinyasr".to_string())
+        }
+
+        fn transcribe_meeting_segments(
+            &mut self,
+            _model: &ResolvedLocalModel,
+            _samples_16k: &[f32],
+            _context_phrases: &[String],
+            _beam: usize,
+            on_progress: &dyn Fn(u8),
+        ) -> Result<Vec<TimedSegment>, String> {
+            on_progress(50);
+            on_progress(100);
+            Ok(vec![TimedSegment {
+                start_sec: 0.0,
+                end_sec: 3.0,
+                text: "মিটিং transcript।".to_string(),
+                speaker: None,
+            }])
+        }
+
+        fn shutdown(&mut self) {
+            if self.alive.swap(false, Ordering::SeqCst) {
+                self.shutdowns.fetch_add(1, Ordering::SeqCst);
+                self.live_count.fetch_sub(1, Ordering::SeqCst);
+            }
+        }
+    }
+
+    struct FakeTinyAsrAdapter {
+        spawns: Arc<AtomicUsize>,
+        shutdowns: Arc<AtomicUsize>,
+        live_count: Arc<AtomicUsize>,
+        cancelled: Arc<AtomicBool>,
+        crash_on_transcribe: bool,
+        push_delay: Duration,
+    }
+
+    impl FakeTinyAsrAdapter {
+        fn new(crash_on_transcribe: bool, push_delay: Duration) -> Arc<Self> {
+            Arc::new(Self {
+                spawns: Arc::new(AtomicUsize::new(0)),
+                shutdowns: Arc::new(AtomicUsize::new(0)),
+                live_count: Arc::new(AtomicUsize::new(0)),
+                cancelled: Arc::new(AtomicBool::new(false)),
+                crash_on_transcribe,
+                push_delay,
+            })
+        }
+    }
+
+    impl TinyAsrProcessAdapter for FakeTinyAsrAdapter {
+        fn spawn(&self, _config: &TinyAsrWorkerConfig) -> Result<Box<dyn TinyAsrProcess>, String> {
+            self.spawns.fetch_add(1, Ordering::SeqCst);
+            self.live_count.fetch_add(1, Ordering::SeqCst);
+            Ok(Box::new(FakeTinyAsrProcess {
+                device: "0 mb vram · cpu".to_string(),
+                alive: Arc::new(AtomicBool::new(true)),
+                shutdowns: self.shutdowns.clone(),
+                live_count: self.live_count.clone(),
+                cancelled: self.cancelled.clone(),
+                crash_on_transcribe: self.crash_on_transcribe,
+                push_delay: self.push_delay,
+            }))
+        }
+    }
+
+    fn fake_tinyasr_config() -> TinyAsrWorkerConfig {
+        TinyAsrWorkerConfig {
+            asr_path: PathBuf::from("fake.tzf"),
+            vad_path: PathBuf::from("silero_vad.onnx"),
+            para_path: Some(PathBuf::from("tinypar.tpar")),
+            threads: 4,
+        }
+    }
+
+    fn fake_tinyasr_model() -> ResolvedLocalModel {
+        ResolvedLocalModel {
+            id: "test-tinyasr".to_string(),
+            name: "test tinyasr".to_string(),
+            path: PathBuf::from("fake.tzf"),
+            aux_paths: vec![
+                PathBuf::from("silero_vad.onnx"),
+                PathBuf::from("tinypar.tpar"),
+            ],
+            inference: ModelInferenceProfile {
+                role: ModelRole::CodeSwitch,
+                engine: ModelEngine::TinyAsr,
+                language: Some("bn"),
+                supports_timestamps: true,
+                supports_live_streaming: true,
+                normalize_nfc: true,
+                default_prompt: None,
+            },
+        }
+    }
+
+    #[tokio::test]
+    async fn enforces_single_active_worker_across_whisper_tinyasr_and_llama() {
+        let whisper = FakeWhisperAdapter::new(Duration::ZERO);
+        let llama = FakeLlamaAdapter::new(Duration::ZERO, false);
+        let tinyasr = FakeTinyAsrAdapter::new(false, Duration::ZERO);
+        let rt = LocalWorkerRuntime::with_all_adapters(
+            whisper.clone(),
+            llama.clone(),
+            tinyasr.clone(),
+        );
+
+        let w_model = fake_whisper_model();
+        let t_model = fake_tinyasr_model();
+        let t_cfg = fake_tinyasr_config();
+
+        // 1. Start Whisper
+        rt.prewarm_whisper(&w_model.path);
+        assert_eq!(whisper.live_count.load(Ordering::SeqCst), 1);
+
+        // 2. Activating TinyASR evicts Whisper and reports "0 mb vram · cpu"
+        let (text, dev) = rt
+            .transcribe_tinyasr(&t_model, &t_cfg, &[0.1], &[], 4)
+            .expect("tinyasr transcribe");
+        assert_eq!(text, "হ্যালো tinyasr");
+        assert_eq!(dev, "0 mb vram · cpu");
+        assert_eq!(whisper.live_count.load(Ordering::SeqCst), 0);
+        assert_eq!(tinyasr.live_count.load(Ordering::SeqCst), 1);
+        assert_eq!(rt.status().device.as_deref(), Some("0 mb vram · cpu"));
+
+        // 3. Activating Llama evicts TinyASR
+        let _ = rt
+            .transcribe_gemma4_audio(Gemma4AudioRequest {
+                data_dir: Path::new("."),
+                backend: GpuBackend::Vulkan,
+                model_path: Path::new("gemma.gguf"),
+                mmproj_path: Path::new("mmproj.gguf"),
+                wav_bytes: b"RIFF",
+                custom_vocabulary: &[],
+                output_style: OutputStyle::MixedScript,
+                cursor_category: CursorAppCategory::General,
+                normalize_nfc: true,
+            })
+            .await
+            .expect("llama transcribe");
+        assert_eq!(tinyasr.live_count.load(Ordering::SeqCst), 0);
+        assert_eq!(llama.live_count.load(Ordering::SeqCst), 1);
+
+        // 4. Activating TinyASR again evicts Llama; activating Whisper evicts TinyASR
+        rt.prewarm_tinyasr(&t_cfg);
+        assert_eq!(llama.live_count.load(Ordering::SeqCst), 0);
+        assert_eq!(tinyasr.live_count.load(Ordering::SeqCst), 1);
+
+        rt.prewarm_whisper(&w_model.path);
+        assert_eq!(tinyasr.live_count.load(Ordering::SeqCst), 0);
+        assert_eq!(whisper.live_count.load(Ordering::SeqCst), 1);
+    }
+
+    #[tokio::test]
+    async fn tinyasr_live_session_streams_interim_protects_from_idle_unload_and_evicts_crash() {
+        let tinyasr = FakeTinyAsrAdapter::new(false, Duration::from_millis(50));
+        let rt = LocalWorkerRuntime::with_all_adapters(
+            FakeWhisperAdapter::new(Duration::ZERO),
+            FakeLlamaAdapter::new(Duration::ZERO, false),
+            tinyasr.clone(),
+        );
+        let cfg = fake_tinyasr_config();
+
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<Vec<f32>>();
+        tx.send(vec![0.1; 1600]).unwrap();
+        drop(tx);
+
+        let rt_sess = rt.clone();
+        let cfg_sess = cfg.clone();
+        let interims = Arc::new(Mutex::new(Vec::<String>::new()));
+        let interims_cb = interims.clone();
+        let aborted = Arc::new(AtomicBool::new(false));
+        let aborted_sess = aborted.clone();
+        let task = tokio::task::spawn_blocking(move || {
+            rt_sess.run_tinyasr_live_session(
+                &cfg_sess,
+                "bn",
+                &[],
+                4,
+                false,
+                true,
+                &mut rx,
+                &aborted_sess,
+                &move |s| interims_cb.lock().unwrap().push(s),
+            )
+        });
+
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        assert!(
+            !rt.unload_if_idle(Duration::from_millis(5)),
+            "idle watchdog must never unload TinyASR during an active live session"
+        );
+        let (final_text, dev) = task.await.unwrap().expect("live session result");
+        assert_eq!(final_text, "হ্যালো React ES6।");
+        assert_eq!(dev, "0 mb vram · cpu");
+        assert_eq!(*interims.lock().unwrap(), vec!["হ্যালো React".to_string()]);
+
+        // Wait past idle timeout and verify unload reclaims the worker.
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        assert!(rt.unload_if_idle(Duration::from_millis(10)));
+        assert!(!rt.status().running);
+
+        // Verify cancel path invokes session_cancel.
+        let (tx2, mut rx2) = tokio::sync::mpsc::unbounded_channel::<Vec<f32>>();
+        tx2.send(vec![0.1; 1600]).unwrap();
+        drop(tx2);
+        let rt_cancel = rt.clone();
+        let cfg_cancel = cfg.clone();
+        let (cancelled_text, _) = tokio::task::spawn_blocking(move || {
+            let aborted2 = AtomicBool::new(true);
+            rt_cancel.run_tinyasr_live_session(
+                &cfg_cancel,
+                "bn",
+                &[],
+                4,
+                true,
+                true,
+                &mut rx2,
+                &aborted2,
+                &|_| {},
+            )
+        })
+        .await
+        .unwrap()
+        .unwrap();
+        assert!(cancelled_text.is_empty());
+        assert!(tinyasr.cancelled.load(Ordering::SeqCst));
+
+        // Verify crash evicts dead slot.
+        let crash_rt = LocalWorkerRuntime::with_all_adapters(
+            FakeWhisperAdapter::new(Duration::ZERO),
+            FakeLlamaAdapter::new(Duration::ZERO, false),
+            FakeTinyAsrAdapter::new(true, Duration::ZERO),
+        );
+        let err = crash_rt
+            .transcribe_tinyasr(&fake_tinyasr_model(), &cfg, &[0.1], &[], 4)
+            .expect_err("simulated crash must return error");
+        assert!(err.contains("crash"));
+        assert!(!crash_rt.status().running);
     }
 }

@@ -22,6 +22,7 @@ pub enum ModelRole {
 pub enum ModelEngine {
     Whisper,
     Gemma4Audio,
+    TinyAsr,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -30,6 +31,7 @@ pub struct ModelInferenceProfile {
     pub engine: ModelEngine,
     pub language: Option<&'static str>,
     pub supports_timestamps: bool,
+    pub supports_live_streaming: bool,
     pub normalize_nfc: bool,
     pub default_prompt: Option<&'static str>,
 }
@@ -77,6 +79,16 @@ impl ResolvedLocalModel {
         }
         let mmproj = self.aux_paths.first()?;
         Some((self.path.as_path(), mmproj.as_path()))
+    }
+
+    /// Returns `(asr_tzf_path, silero_vad_onnx_path, optional_tinypar_tpar_path)` for `TinyAsr` profiles.
+    pub fn tinyasr_paths(&self) -> Option<(&Path, &Path, Option<&Path>)> {
+        if self.inference.engine != ModelEngine::TinyAsr {
+            return None;
+        }
+        let vad = self.aux_paths.first()?;
+        let para = self.aux_paths.get(1).map(|p| p.as_path());
+        Some((self.path.as_path(), vad.as_path(), para))
     }
 }
 
@@ -157,9 +169,45 @@ pub struct ModelDownloadProgress {
     pub percent: Option<u8>,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ArtifactFormat {
+    RawModel,
+    GzipTinyAsrTzf,
+    GzipSileroVad,
+    GzipTinyPar,
+}
+
+impl ArtifactFormat {
+    const fn is_gzip(self) -> bool {
+        !matches!(self, Self::RawModel)
+    }
+
+    fn validate_header(self, header: &[u8]) -> Result<(), String> {
+        match self {
+            Self::RawModel => validate_model_header_bytes(header).map(|_| ()),
+            Self::GzipTinyAsrTzf => validate_tinyasr_tzf_bytes(header),
+            Self::GzipSileroVad => validate_silero_vad_onnx_bytes(header),
+            Self::GzipTinyPar => validate_tinypar_bytes(header),
+        }
+    }
+}
+
 struct ArtifactSpec {
     filename: &'static str,
     url: &'static str,
+    format: ArtifactFormat,
+    shared: bool,
+}
+
+impl ArtifactSpec {
+    const fn raw(filename: &'static str, url: &'static str) -> Self {
+        Self {
+            filename,
+            url,
+            format: ArtifactFormat::RawModel,
+            shared: false,
+        }
+    }
 }
 
 struct CatalogSpec {
@@ -179,6 +227,7 @@ const CODE_SWITCH_INFERENCE: ModelInferenceProfile = ModelInferenceProfile {
     engine: ModelEngine::Whisper,
     language: None,
     supports_timestamps: true,
+    supports_live_streaming: false,
     normalize_nfc: false,
     default_prompt: Some("English and বাংলা mixed speech."),
 };
@@ -188,6 +237,7 @@ const CODE_SWITCH_DICTATION_INFERENCE: ModelInferenceProfile = ModelInferencePro
     engine: ModelEngine::Whisper,
     language: None,
     supports_timestamps: false,
+    supports_live_streaming: false,
     normalize_nfc: true,
     default_prompt: Some("English and বাংলা mixed speech."),
 };
@@ -197,6 +247,7 @@ const BENGALIAI_INFERENCE: ModelInferenceProfile = ModelInferenceProfile {
     engine: ModelEngine::Whisper,
     language: Some("bn"),
     supports_timestamps: false,
+    supports_live_streaming: false,
     normalize_nfc: true,
     default_prompt: None,
 };
@@ -206,6 +257,7 @@ const ENGLISH_INFERENCE: ModelInferenceProfile = ModelInferenceProfile {
     engine: ModelEngine::Whisper,
     language: Some("en"),
     supports_timestamps: true,
+    supports_live_streaming: false,
     normalize_nfc: false,
     default_prompt: None,
 };
@@ -215,54 +267,153 @@ const GEMMA4_AUDIO_INFERENCE: ModelInferenceProfile = ModelInferenceProfile {
     engine: ModelEngine::Gemma4Audio,
     language: None,
     supports_timestamps: false,
+    supports_live_streaming: false,
     normalize_nfc: true,
     default_prompt: None,
 };
 
-const TURBO_Q5_ARTIFACTS: &[ArtifactSpec] = &[ArtifactSpec {
-    filename: "ggml-large-v3-turbo-q5_0.bin",
-    url: "https://huggingface.co/ggerganov/whisper.cpp/resolve/main/ggml-large-v3-turbo-q5_0.bin",
-}];
+const TINYASR_INDIC_BN_INFERENCE: ModelInferenceProfile = ModelInferenceProfile {
+    role: ModelRole::CodeSwitch,
+    engine: ModelEngine::TinyAsr,
+    language: Some("bn"),
+    supports_timestamps: true,
+    supports_live_streaming: true,
+    normalize_nfc: true,
+    default_prompt: None,
+};
 
-const BN_EN_CS_Q8_ARTIFACTS: &[ArtifactSpec] = &[ArtifactSpec {
-    filename: "ggml-whisper-medium-bn-en-cs-q8_0.bin",
-    url: "https://github.com/enjin037/kotha-rust/releases/download/v0.6.0/ggml-whisper-medium-bn-en-cs-q8_0.bin",
-}];
+const TINYASR_BN_INFERENCE: ModelInferenceProfile = ModelInferenceProfile {
+    role: ModelRole::BanglaOnly,
+    engine: ModelEngine::TinyAsr,
+    language: Some("bn"),
+    supports_timestamps: true,
+    supports_live_streaming: true,
+    normalize_nfc: true,
+    default_prompt: None,
+};
 
-const LARGE_V3_Q5_ARTIFACTS: &[ArtifactSpec] = &[ArtifactSpec {
-    filename: "ggml-large-v3-q5_0.bin",
-    url: "https://huggingface.co/ggerganov/whisper.cpp/resolve/main/ggml-large-v3-q5_0.bin",
-}];
+const TINYASR_EN_INFERENCE: ModelInferenceProfile = ModelInferenceProfile {
+    role: ModelRole::EnglishOnly,
+    engine: ModelEngine::TinyAsr,
+    language: Some("en"),
+    supports_timestamps: true,
+    supports_live_streaming: true,
+    normalize_nfc: false,
+    default_prompt: None,
+};
 
-const BENGALIAI_Q8_ARTIFACTS: &[ArtifactSpec] = &[ArtifactSpec {
-    filename: "bengaliai-whisper-medium.bin",
-    url: "https://huggingface.co/SayedShaun/bengali-whisper-medium-ggml/resolve/main/ggml-model-q8_0.bin",
-}];
+const TINYASR_INDIC_F32_INFERENCE: ModelInferenceProfile = ModelInferenceProfile {
+    role: ModelRole::CodeSwitch,
+    engine: ModelEngine::TinyAsr,
+    language: Some("bn"),
+    supports_timestamps: true,
+    supports_live_streaming: false,
+    normalize_nfc: true,
+    default_prompt: None,
+};
 
-const BENGALIAI_F16_ARTIFACTS: &[ArtifactSpec] = &[ArtifactSpec {
-    filename: "bengaliai-whisper-medium-f16.bin",
-    url: "https://huggingface.co/SayedShaun/bengali-whisper-medium-ggml/resolve/main/ggml-model-f16.bin",
-}];
+const SILERO_VAD_ARTIFACT: ArtifactSpec = ArtifactSpec {
+    filename: "silero_vad.onnx",
+    url: "https://huggingface.co/TelegramMessenger/TinyASR/resolve/main/models/silero_vad.onnx.gz",
+    format: ArtifactFormat::GzipSileroVad,
+    shared: true,
+};
 
-const DISTIL_V35_ARTIFACTS: &[ArtifactSpec] = &[ArtifactSpec {
-    filename: "ggml-distil-large-v3.5.bin",
-    url: "https://huggingface.co/distil-whisper/distil-large-v3.5-ggml/resolve/main/ggml-model.bin",
-}];
+const TINYPAR_ARTIFACT: ArtifactSpec = ArtifactSpec {
+    filename: "tinypar.tpar",
+    url: "https://huggingface.co/TelegramMessenger/TinyASR/resolve/main/models/tinypar.tpar.gz",
+    format: ArtifactFormat::GzipTinyPar,
+    shared: true,
+};
 
-const SMALL_EN_ARTIFACTS: &[ArtifactSpec] = &[ArtifactSpec {
-    filename: "ggml-small.en-q5_1.bin",
-    url: "https://huggingface.co/ggerganov/whisper.cpp/resolve/main/ggml-small.en-q5_1.bin",
-}];
+const TURBO_Q5_ARTIFACTS: &[ArtifactSpec] = &[ArtifactSpec::raw(
+    "ggml-large-v3-turbo-q5_0.bin",
+    "https://huggingface.co/ggerganov/whisper.cpp/resolve/main/ggml-large-v3-turbo-q5_0.bin",
+)];
+
+const BN_EN_CS_Q8_ARTIFACTS: &[ArtifactSpec] = &[ArtifactSpec::raw(
+    "ggml-whisper-medium-bn-en-cs-q8_0.bin",
+    "https://github.com/enjin037/kotha-rust/releases/download/v0.6.0/ggml-whisper-medium-bn-en-cs-q8_0.bin",
+)];
+
+const LARGE_V3_Q5_ARTIFACTS: &[ArtifactSpec] = &[ArtifactSpec::raw(
+    "ggml-large-v3-q5_0.bin",
+    "https://huggingface.co/ggerganov/whisper.cpp/resolve/main/ggml-large-v3-q5_0.bin",
+)];
+
+const BENGALIAI_Q8_ARTIFACTS: &[ArtifactSpec] = &[ArtifactSpec::raw(
+    "bengaliai-whisper-medium.bin",
+    "https://huggingface.co/SayedShaun/bengali-whisper-medium-ggml/resolve/main/ggml-model-q8_0.bin",
+)];
+
+const BENGALIAI_F16_ARTIFACTS: &[ArtifactSpec] = &[ArtifactSpec::raw(
+    "bengaliai-whisper-medium-f16.bin",
+    "https://huggingface.co/SayedShaun/bengali-whisper-medium-ggml/resolve/main/ggml-model-f16.bin",
+)];
+
+const DISTIL_V35_ARTIFACTS: &[ArtifactSpec] = &[ArtifactSpec::raw(
+    "ggml-distil-large-v3.5.bin",
+    "https://huggingface.co/distil-whisper/distil-large-v3.5-ggml/resolve/main/ggml-model.bin",
+)];
+
+const SMALL_EN_ARTIFACTS: &[ArtifactSpec] = &[ArtifactSpec::raw(
+    "ggml-small.en-q5_1.bin",
+    "https://huggingface.co/ggerganov/whisper.cpp/resolve/main/ggml-small.en-q5_1.bin",
+)];
 
 const GEMMA4_E2B_ARTIFACTS: &[ArtifactSpec] = &[
+    ArtifactSpec::raw(
+        "gemma-4-E2B-it-Q4_0.gguf",
+        "https://huggingface.co/ggml-org/gemma-4-E2B-it-GGUF/resolve/main/gemma-4-E2B-it-Q4_0.gguf",
+    ),
+    ArtifactSpec::raw(
+        "mmproj-gemma-4-E2B-it-Q8_0.gguf",
+        "https://huggingface.co/ggml-org/gemma-4-E2B-it-GGUF/resolve/main/mmproj-gemma-4-E2B-it-Q8_0.gguf",
+    ),
+];
+
+const TINYASR_INDIC_BN_ARTIFACTS: &[ArtifactSpec] = &[
     ArtifactSpec {
-        filename: "gemma-4-E2B-it-Q4_0.gguf",
-        url: "https://huggingface.co/ggml-org/gemma-4-E2B-it-GGUF/resolve/main/gemma-4-E2B-it-Q4_0.gguf",
+        filename: "tinyasr-gu-bn-pa-si-or-as.tzf",
+        url: "https://huggingface.co/TelegramMessenger/TinyASR/resolve/main/models/gu-bn-pa-si-or-as.tzf.gz",
+        format: ArtifactFormat::GzipTinyAsrTzf,
+        shared: false,
     },
+    SILERO_VAD_ARTIFACT,
+    TINYPAR_ARTIFACT,
+];
+
+const TINYASR_BN_ARTIFACTS: &[ArtifactSpec] = &[
     ArtifactSpec {
-        filename: "mmproj-gemma-4-E2B-it-Q8_0.gguf",
-        url: "https://huggingface.co/ggml-org/gemma-4-E2B-it-GGUF/resolve/main/mmproj-gemma-4-E2B-it-Q8_0.gguf",
+        filename: "tinyasr-bn.tzf",
+        url: "https://huggingface.co/TelegramMessenger/TinyASR/resolve/main/models/bn.tzf.gz",
+        format: ArtifactFormat::GzipTinyAsrTzf,
+        shared: false,
     },
+    SILERO_VAD_ARTIFACT,
+    TINYPAR_ARTIFACT,
+];
+
+const TINYASR_EN_ARTIFACTS: &[ArtifactSpec] = &[
+    ArtifactSpec {
+        filename: "tinyasr-en-es-it-pt.tzf",
+        url: "https://huggingface.co/TelegramMessenger/TinyASR/resolve/main/models/en-es-it-pt.tzf.gz",
+        format: ArtifactFormat::GzipTinyAsrTzf,
+        shared: false,
+    },
+    SILERO_VAD_ARTIFACT,
+    TINYPAR_ARTIFACT,
+];
+
+const TINYASR_INDIC_F32_ARTIFACTS: &[ArtifactSpec] = &[
+    ArtifactSpec {
+        filename: "tinyasr-gu-bn-pa-si-or-as-f32.tzf",
+        url: "https://github.com/enjin037/kotha-rust/releases/download/v0.7.0/tinyasr-gu-bn-pa-si-or-as-f32.tzf.gz",
+        format: ArtifactFormat::GzipTinyAsrTzf,
+        shared: false,
+    },
+    SILERO_VAD_ARTIFACT,
+    TINYPAR_ARTIFACT,
 ];
 
 const CATALOG: &[CatalogSpec] = &[
@@ -354,6 +505,50 @@ const CATALOG: &[CatalogSpec] = &[
         artifacts: SMALL_EN_ARTIFACTS,
         inference: ENGLISH_INFERENCE,
     },
+    CatalogSpec {
+        id: "tinyasr-indic-bn",
+        name: "tinyasr indic bn (int4 cpu)",
+        size_label: "~37 mb",
+        description: "lightweight 0 mb vram cpu option for bangladeshi বাংলা + english mixed-script output (live local streaming, single-language bn mode).",
+        recommended: false,
+        estimated_vram_mb: 0,
+        heavy_on_battery: false,
+        artifacts: TINYASR_INDIC_BN_ARTIFACTS,
+        inference: TINYASR_INDIC_BN_INFERENCE,
+    },
+    CatalogSpec {
+        id: "tinyasr-bn",
+        name: "tinyasr bangla (int4 cpu)",
+        size_label: "~34 mb",
+        description: "compact 0 mb vram cpu option dedicated to clean বাংলা speech (live local streaming, single-language bn mode).",
+        recommended: false,
+        estimated_vram_mb: 0,
+        heavy_on_battery: false,
+        artifacts: TINYASR_BN_ARTIFACTS,
+        inference: TINYASR_BN_INFERENCE,
+    },
+    CatalogSpec {
+        id: "tinyasr-en",
+        name: "tinyasr english (int4 cpu)",
+        size_label: "~31 mb",
+        description: "fast 0 mb vram cpu english option with end-of-utterance detection (live local streaming).",
+        recommended: false,
+        estimated_vram_mb: 0,
+        heavy_on_battery: false,
+        artifacts: TINYASR_EN_ARTIFACTS,
+        inference: TINYASR_EN_INFERENCE,
+    },
+    CatalogSpec {
+        id: "tinyasr-indic-f32",
+        name: "tinyasr indic bn (f32 cpu)",
+        size_label: "~245 mb",
+        description: "opt-in unquantized f32 0 mb vram cpu build for বাংলা + english mixed-script output (full-utterance decode on stop).",
+        recommended: false,
+        estimated_vram_mb: 0,
+        heavy_on_battery: true,
+        artifacts: TINYASR_INDIC_F32_ARTIFACTS,
+        inference: TINYASR_INDIC_F32_INFERENCE,
+    },
 ];
 
 pub fn models_dir(data_dir: &Path) -> PathBuf {
@@ -425,6 +620,43 @@ pub fn validate_model_header_bytes(header: &[u8]) -> Result<ModelEngine, String>
     )
 }
 
+/// Validate decompressed TinyASR Zapformer/Zipformer header (`TZF1`..=`TZF7`).
+pub fn validate_tinyasr_tzf_bytes(header: &[u8]) -> Result<(), String> {
+    if header.len() >= 4 && &header[..3] == b"TZF" && (b'1'..=b'7').contains(&header[3]) {
+        return Ok(());
+    }
+    Err("invalid tinyasr model header (expected TZF1..TZF7 magic bytes).".to_string())
+}
+
+/// Validate decompressed `tinypar.tpar` header (`TPAR4\0\0\0`).
+pub fn validate_tinypar_bytes(header: &[u8]) -> Result<(), String> {
+    if header.len() >= 8 && &header[..8] == b"TPAR4\0\0\0" {
+        return Ok(());
+    }
+    Err("invalid tinypar header (expected TPAR4 magic bytes).".to_string())
+}
+
+/// Validate decompressed `tinylid.bin` header (`TLID\x01\0\0\0`).
+// Reserved for future tinylid language-routing profile (deferred from v1 catalog per ADR 0007).
+#[allow(dead_code)]
+pub fn validate_tinylid_bytes(header: &[u8]) -> Result<(), String> {
+    if header.len() >= 8 && &header[..8] == b"TLID\x01\0\0\0" {
+        return Ok(());
+    }
+    Err("invalid tinylid header (expected TLID v1 magic bytes).".to_string())
+}
+
+/// Validate decompressed Silero VAD ONNX header (`ir_version=8`, producer `"silero"`).
+pub fn validate_silero_vad_onnx_bytes(header: &[u8]) -> Result<(), String> {
+    if header.len() >= 10
+        && &header[..2] == b"\x08\x08"
+        && header.windows(6).any(|w| w == b"silero")
+    {
+        return Ok(());
+    }
+    Err("invalid silero vad onnx header (expected onnx ir v8 silero producer bytes).".to_string())
+}
+
 /// Inspect the first 16 bytes of a model binary on disk.
 pub fn validate_model_header(path: &Path) -> Result<ModelEngine, String> {
     let mut file = File::open(path)
@@ -477,6 +709,7 @@ fn inference_profile_for_custom(record: &CustomModelRecord) -> ModelInferencePro
         language,
         supports_timestamps: record.supports_timestamps
             && !matches!(record.engine, ModelEngine::Gemma4Audio),
+        supports_live_streaming: false,
         normalize_nfc,
         default_prompt,
     }
@@ -814,13 +1047,19 @@ pub fn lighter_battery_fallback(
     }
 
     let candidates: &[&str] = match spec.inference.role {
-        ModelRole::EnglishOnly => &["small-en-q5_1", "large-v3-turbo-q5_0"],
+        ModelRole::EnglishOnly => &["tinyasr-en", "small-en-q5_1", "large-v3-turbo-q5_0"],
         ModelRole::CodeSwitch => &[
             "large-v3-turbo-q5_0",
+            "tinyasr-indic-bn",
             "whisper-medium-bn-en-cs-q8_0",
             "bengaliai-whisper-medium",
         ],
-        ModelRole::BanglaOnly => &["bengaliai-whisper-medium", "large-v3-turbo-q5_0"],
+        ModelRole::BanglaOnly => &[
+            "tinyasr-indic-bn",
+            "tinyasr-bn",
+            "bengaliai-whisper-medium",
+            "large-v3-turbo-q5_0",
+        ],
     };
 
     candidates
@@ -1064,11 +1303,30 @@ pub fn delete_model(data_dir: &Path, model_id: &str) -> Result<(), String> {
     let spec =
         find_spec(model_id).ok_or_else(|| format!("Unknown model id '{model_id}'."))?;
     let dir = models_dir(data_dir);
-    for artifact in spec.artifacts {
+    for artifact in spec.artifacts.iter().filter(|a| !a.shared) {
         let path = dir.join(artifact.filename);
         if path.exists() {
             fs::remove_file(&path)
                 .map_err(|err| format!("Failed to delete {}: {err}", path.display()))?;
+        }
+    }
+    for artifact in spec.artifacts.iter().filter(|a| a.shared) {
+        let still_referenced = CATALOG.iter().any(|other| {
+            other.id != spec.id
+                && other
+                    .artifacts
+                    .iter()
+                    .any(|oa| oa.shared && oa.filename == artifact.filename)
+                && other.artifacts.first().is_some_and(|primary| {
+                    fs::metadata(dir.join(primary.filename)).is_ok_and(|m| m.is_file() && m.len() > 0)
+                })
+        });
+        if !still_referenced {
+            let path = dir.join(artifact.filename);
+            if path.exists() {
+                fs::remove_file(&path)
+                    .map_err(|err| format!("Failed to delete {}: {err}", path.display()))?;
+            }
         }
     }
     Ok(())
@@ -1117,7 +1375,34 @@ where
         return Ok(final_path);
     }
 
-    download_url_to_file_validated(dir, model_id, artifact.filename, artifact.url, on_progress)
+    if artifact.format == ArtifactFormat::RawModel {
+        return download_url_to_file_validated(
+            dir,
+            model_id,
+            artifact.filename,
+            artifact.url,
+            on_progress,
+        )
+        .await;
+    }
+
+    let model_id_owned = model_id.to_string();
+    let format = artifact.format;
+    let opts = DownloadOptions::default()
+        .with_github_release_auth(true)
+        .with_gzip_inflate(format.is_gzip())
+        .with_context_label(format!("Model download ({})", artifact.filename))
+        .with_header_validator(move |header| format.validate_header(header));
+
+    ArtifactDownloader::shared()
+        .download_to_file(artifact.url, &final_path, opts, move |p| {
+            on_progress(ModelDownloadProgress {
+                model_id: model_id_owned.clone(),
+                downloaded_bytes: p.downloaded_bytes,
+                total_bytes: p.total_bytes,
+                percent: p.percent,
+            });
+        })
         .await
 }
 
@@ -1216,7 +1501,8 @@ mod tests {
     fn every_catalog_model_is_directly_downloadable_with_explicit_role() {
         let dir = unique_temp_dir("catalog");
         let entries = list_models(&dir, GpuBackend::Vulkan);
-        assert_eq!(entries.len(), 8);
+        assert_eq!(entries.len(), 12);
+        assert_eq!(DEFAULT_LOCAL_MODEL_ID, "large-v3-turbo-q5_0");
         assert!(entries.iter().all(|m| {
             m.download_url.starts_with("https://huggingface.co/")
                 || m.download_url
@@ -1240,6 +1526,16 @@ mod tests {
             );
         }
 
+        let recommended_ids: Vec<&str> = entries
+            .iter()
+            .filter(|m| m.recommended)
+            .map(|m| m.id.as_str())
+            .collect();
+        assert_eq!(
+            recommended_ids,
+            vec!["large-v3-turbo-q5_0", "whisper-medium-bn-en-cs-q8_0"]
+        );
+
         let ids: Vec<&str> = entries.iter().map(|m| m.id.as_str()).collect();
         assert!(ids.contains(&"large-v3-turbo-q5_0"));
         assert!(ids.contains(&"whisper-medium-bn-en-cs-q8_0"));
@@ -1250,6 +1546,23 @@ mod tests {
         assert!(ids.contains(&"bengaliai-whisper-medium-f16"));
         assert!(ids.contains(&"distil-large-v3.5"));
         assert!(ids.contains(&"small-en-q5_1"));
+        assert!(ids.contains(&"tinyasr-indic-bn"));
+        assert!(ids.contains(&"tinyasr-bn"));
+        assert!(ids.contains(&"tinyasr-en"));
+        assert!(ids.contains(&"tinyasr-indic-f32"));
+
+        for id in [
+            "tinyasr-indic-bn",
+            "tinyasr-bn",
+            "tinyasr-en",
+            "tinyasr-indic-f32",
+        ] {
+            let entry = entries.iter().find(|m| m.id == id).unwrap();
+            assert!(!entry.recommended, "{id} must keep recommended: false");
+            assert_eq!(entry.engine, ModelEngine::TinyAsr);
+            assert!(entry.supports_timestamps);
+            assert_eq!(estimated_vram_mb(id), 0);
+        }
     }
 
     #[test]
@@ -1581,6 +1894,140 @@ mod tests {
         delete_model(&dir, &record.id).unwrap();
         assert!(!managed_file.exists(), "managed custom file should be deleted");
         assert!(load_custom_models(&dir).is_empty());
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn tinyasr_magic_validators_accept_valid_headers_and_reject_bad_bytes() {
+        for v in b'1'..=b'7' {
+            let hdr = [b'T', b'Z', b'F', v, 0, 0, 0, 0];
+            assert!(validate_tinyasr_tzf_bytes(&hdr).is_ok(), "TZF{v} should pass");
+        }
+        assert!(validate_tinyasr_tzf_bytes(b"TZF8\0\0\0\0").is_err());
+        assert!(validate_tinyasr_tzf_bytes(b"<!DOCTYPE html>").is_err());
+
+        assert!(validate_tinypar_bytes(b"TPAR4\0\0\0\x5e\x1b").is_ok());
+        assert!(validate_tinypar_bytes(b"TPAR3\0\0\0").is_err());
+
+        assert!(validate_tinylid_bytes(b"TLID\x01\0\0\0\x50\0").is_ok());
+        assert!(validate_tinylid_bytes(b"TLID\x02\0\0\0").is_err());
+
+        assert!(validate_silero_vad_onnx_bytes(b"\x08\x08\x12\x06silero\x1a\x02v5").is_ok());
+        assert!(validate_silero_vad_onnx_bytes(b"<!DOCTYPE html>404").is_err());
+
+        // Custom models stay strictly GGML/GGUF-only.
+        assert!(validate_model_header_bytes(b"TZF7\0\0\0\0").is_err());
+    }
+
+    #[test]
+    fn tinyasr_requires_shared_auxiliaries_and_ref_counts_delete() {
+        let dir = unique_temp_dir("tinyasr_aux_refcount");
+        let mdir = models_dir(&dir);
+        fs::create_dir_all(&mdir).unwrap();
+
+        let indic = mdir.join("tinyasr-gu-bn-pa-si-or-as.tzf");
+        let bn = mdir.join("tinyasr-bn.tzf");
+        let vad = mdir.join("silero_vad.onnx");
+        let para = mdir.join("tinypar.tpar");
+
+        // Primary .tzf without shared auxiliaries -> NOT installed
+        fs::write(&indic, b"TZF7-indic").unwrap();
+        assert!(resolve_dictation_model(&dir, "tinyasr-indic-bn", GpuBackend::Vulkan).is_err());
+
+        // Add only VAD without tinypar -> still NOT installed
+        fs::write(&vad, b"\x08\x08\x12\x06silero").unwrap();
+        assert!(resolve_dictation_model(&dir, "tinyasr-indic-bn", GpuBackend::Vulkan).is_err());
+
+        // Add tinypar -> installed and tinyasr_paths resolves all three
+        fs::write(&para, b"TPAR4\0\0\0").unwrap();
+        let resolved_indic =
+            resolve_dictation_model(&dir, "tinyasr-indic-bn", GpuBackend::Vulkan).unwrap();
+        let (p_asr, p_vad, p_para) = resolved_indic.tinyasr_paths().expect("tinyasr paths");
+        assert_eq!(p_asr, indic.as_path());
+        assert_eq!(p_vad, vad.as_path());
+        assert_eq!(p_para, Some(para.as_path()));
+        assert!(resolved_indic.inference.supports_live_streaming);
+        assert!(resolve_meeting_model(&dir, "tinyasr-indic-bn").is_ok());
+
+        // Install second TinyASR profile sharing the same auxiliaries
+        fs::write(&bn, b"TZF7-bn").unwrap();
+        assert!(resolve_dictation_model(&dir, "tinyasr-bn", GpuBackend::Vulkan).is_ok());
+
+        // Deleting first profile removes only its .tzf and keeps shared auxiliaries
+        delete_model(&dir, "tinyasr-indic-bn").unwrap();
+        assert!(!indic.exists());
+        assert!(vad.exists(), "shared silero_vad.onnx must stay while tinyasr-bn is installed");
+        assert!(para.exists(), "shared tinypar.tpar must stay while tinyasr-bn is installed");
+        assert!(resolve_dictation_model(&dir, "tinyasr-bn", GpuBackend::Vulkan).is_ok());
+
+        // Deleting last TinyASR profile removes both .tzf and shared auxiliaries
+        delete_model(&dir, "tinyasr-bn").unwrap();
+        assert!(!bn.exists());
+        assert!(!vad.exists(), "shared silero_vad.onnx must be removed after last TinyASR delete");
+        assert!(!para.exists(), "shared tinypar.tpar must be removed after last TinyASR delete");
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn tinyasr_f32_disables_live_streaming_and_uses_role_safe_battery_fallbacks() {
+        let dir = unique_temp_dir("tinyasr_f32");
+        let mdir = models_dir(&dir);
+        fs::create_dir_all(&mdir).unwrap();
+        fs::write(mdir.join("tinyasr-gu-bn-pa-si-or-as-f32.tzf"), b"TZF7-f32").unwrap();
+        fs::write(mdir.join("silero_vad.onnx"), b"\x08\x08\x12\x06silero").unwrap();
+        fs::write(mdir.join("tinypar.tpar"), b"TPAR4\0\0\0").unwrap();
+
+        let f32_model =
+            resolve_dictation_model(&dir, "tinyasr-indic-f32", GpuBackend::Vulkan).unwrap();
+        assert_eq!(f32_model.inference.engine, ModelEngine::TinyAsr);
+        assert_eq!(f32_model.inference.role, ModelRole::CodeSwitch);
+        assert_eq!(f32_model.inference.language, Some("bn"));
+        assert!(!f32_model.inference.supports_live_streaming);
+        assert!(f32_model.inference.supports_timestamps);
+        assert!(resolve_meeting_model(&dir, "tinyasr-indic-f32").is_ok());
+
+        let installed = vec![
+            "tinyasr-en".to_string(),
+            "tinyasr-bn".to_string(),
+            "tinyasr-indic-bn".to_string(),
+            "small-en-q5_1".to_string(),
+            "large-v3-turbo-q5_0".to_string(),
+            "bengaliai-whisper-medium".to_string(),
+        ];
+
+        assert_eq!(
+            lighter_battery_fallback("distil-large-v3.5", &installed).as_deref(),
+            Some("tinyasr-en")
+        );
+        assert_eq!(
+            lighter_battery_fallback("bengaliai-whisper-medium-f16", &installed).as_deref(),
+            Some("tinyasr-indic-bn")
+        );
+        assert_eq!(
+            lighter_battery_fallback(
+                "bengaliai-whisper-medium-f16",
+                &["tinyasr-bn".to_string(), "bengaliai-whisper-medium".to_string()]
+            )
+            .as_deref(),
+            Some("tinyasr-bn")
+        );
+        assert_eq!(
+            lighter_battery_fallback("tinyasr-indic-f32", &installed).as_deref(),
+            Some("large-v3-turbo-q5_0")
+        );
+        assert_eq!(
+            lighter_battery_fallback(
+                "tinyasr-indic-f32",
+                &[
+                    "tinyasr-indic-bn".to_string(),
+                    "whisper-medium-bn-en-cs-q8_0".to_string(),
+                ]
+            )
+            .as_deref(),
+            Some("tinyasr-indic-bn")
+        );
 
         let _ = fs::remove_dir_all(&dir);
     }

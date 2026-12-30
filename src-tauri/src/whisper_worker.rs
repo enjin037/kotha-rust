@@ -98,7 +98,7 @@ fn find_worker_binary() -> Result<PathBuf, String> {
     ))
 }
 
-fn encode_i16_le_b64(samples: &[f32]) -> String {
+pub(crate) fn encode_i16_le_b64(samples: &[f32]) -> String {
     let mut bytes = Vec::with_capacity(samples.len() * 2);
     for &s in samples {
         let scaled = (s.clamp(-1.0, 1.0) * 32_767.0) as i16;
@@ -107,7 +107,7 @@ fn encode_i16_le_b64(samples: &[f32]) -> String {
     BASE64.encode(&bytes)
 }
 
-fn write_temp_f32_file(samples: &[f32]) -> Result<PathBuf, String> {
+pub(crate) fn write_temp_f32_file(samples: &[f32]) -> Result<PathBuf, String> {
     let nanos = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map_err(|err| format!("Clock error: {err}"))?
@@ -416,6 +416,7 @@ mod tests {
             engine: crate::models::ModelEngine::Whisper,
             language: Some("bn"),
             supports_timestamps: false,
+            supports_live_streaming: false,
             normalize_nfc: true,
             default_prompt: None,
         };
